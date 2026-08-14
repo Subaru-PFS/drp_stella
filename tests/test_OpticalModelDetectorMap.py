@@ -11,6 +11,7 @@ from lsst.pex.exceptions import DomainError
 from pfs.datamodel import CalibIdentity
 from pfs.drp.stella.synthetic import SyntheticConfig, makeSyntheticDetectorMap
 from pfs.drp.stella import DetectorMap, PolynomialDistortion
+from pfs.drp.stella import LayeredDetectorMap, SplinedDetectorMap
 from pfs.drp.stella import ReferenceLineStatus
 from pfs.drp.stella import FiberProfile, FiberProfileSet
 from pfs.drp.stella import SpectrumSet
@@ -197,6 +198,49 @@ class OpticalModelDetectorMapTestCase(lsst.utils.tests.TestCase):
         # Now the values should have changed
         self.assertFloatsEqual(detMap.getSpatialOffsets(), value)
         self.assertFloatsEqual(detMap.getSpectralOffsets(), -value)
+
+    @methodParameters(flipX=(False, True))
+    def testFromLayered(self, flipX):
+        """Test conversion of a LayeredDetectorMap with slit offsets
+
+        The fiberPitch of the base can be negative, which affects how the
+        slit offsets are applied.
+
+        Parameters
+        ----------
+        flipX : `bool`
+            Make the fiberPitch negative (fiberId decreases with x)?
+        """
+        config = self.synthConfig
+        width, height = config.dims
+        knots = np.arange(height, dtype=float)
+        xCenter = []
+        wavelength = []
+        for ii in range(config.numFibers):
+            xx = (config.traceCenters[ii] + config.traceOffset).astype(float)
+            xCenter.append(width - 1 - xx if flipX else xx)
+            wavelength.append(np.linspace(self.minWl, self.maxWl, height, dtype=float))
+        numFibers = config.numFibers
+        base = SplinedDetectorMap(
+            self.base.bbox, config.fiberId, [knots]*numFibers, xCenter, [knots]*numFibers, wavelength
+        )
+
+        rng = np.random.RandomState(12345)
+        spatial = rng.uniform(-0.5, 0.5, size=numFibers)
+        spectral = rng.uniform(-0.5, 0.5, size=numFibers)
+        distortion = PolynomialDistortion(1, Box2D(base.bbox), np.zeros(3), np.zeros(3))
+        layered = LayeredDetectorMap(
+            base.bbox, spatial, spectral, base, [distortion], False, np.zeros(6, dtype=float)
+        )
+        converted = OpticalModelDetectorMap.fromDetectorMap(layered)
+
+        wavelength = np.linspace(self.minWl + 50, self.maxWl - 50, 7)
+        for fiberId in config.fiberId:
+            self.assertFloatsAlmostEqual(
+                converted.findPoint(fiberId, wavelength),
+                layered.findPoint(fiberId, wavelength),
+                atol=1.0e-3,
+            )
 
     def testSlitOffsetsAfterClone(self):
         """Test the slit offsets after cloning
