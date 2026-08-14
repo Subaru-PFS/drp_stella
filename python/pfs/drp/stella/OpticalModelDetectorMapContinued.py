@@ -60,7 +60,17 @@ class OpticalModelDetectorMap:  # noqa: F811 (redefinition)
             else:
                 detector = DetectorModel(bbox)
             new = cls(slit, optics, detector, visitInfo, metadata)
-            new.setSlitOffsets(detectorMap.getSpatialOffsets(), detectorMap.getSpectralOffsets())
+            # The LayeredDetectorMap applies the slit offsets using the signed fiberPitch and
+            # wavelengthDispersion of the base, but the SlitModel uses their absolute values (so the
+            # offsets need to be negated if the scale is negative).
+            base = detectorMap.base
+            row = bbox.getCenterY()
+            fiberPitch = np.median(np.diff(base.getXCenter(base.fiberId, np.full(len(base), row))))
+            middleFiberId = base.fiberId[len(base) // 2]
+            dispersion = base.findWavelength(middleFiberId, row + 1) - base.findWavelength(middleFiberId, row)
+            spatialOffsets = detectorMap.getSpatialOffsets() * np.sign(fiberPitch)
+            spectralOffsets = detectorMap.getSpectralOffsets() * np.sign(dispersion)
+            new.setSlitOffsets(spatialOffsets, spectralOffsets)
             return new
 
         raise RuntimeError(f"Unsupported DetectorMap type: {type(detectorMap)}")
@@ -81,10 +91,22 @@ class OpticalModelDetectorMap:  # noqa: F811 (redefinition)
         """
         if not isinstance(detMap, pfs.datamodel.OpticalModelDetectorMap):
             raise RuntimeError(f"Wrong type: {detMap}")
+
+        # Before PIPE2D-1823, the fiberPitch could be negative, and this leads to worse distortion fits
+        # because the normalized range is outside the expected bounds. If the fiberPitch is negative and
+        # there's a distortion, it was fit using the negative fiberPitch, so we'll leave it alone.
+        # But if there's no distortion, we can fix it without causing any problems, so long as we also
+        # change the sign of the spatial offsets (which are divided by the fiberPitch).
+        fiberPitch = detMap.fiberPitch
+        spatialOffsets = detMap.spatialOffsets.astype(np.float64)
+        if fiberPitch < 0 and not detMap.slitDistortions:
+            fiberPitch = abs(fiberPitch)
+            spatialOffsets = -spatialOffsets
+
         slit = SlitModel(
             detMap.fiberId.astype(np.int32),
-            detMap.fiberPitch, detMap.fiberMin, detMap.wavelengthDispersion, detMap.wavelengthMin,
-            detMap.spatialOffsets.astype(np.float64), detMap.spectralOffsets.astype(np.float64),
+            fiberPitch, detMap.fiberMin, detMap.wavelengthDispersion, detMap.wavelengthMin,
+            spatialOffsets, detMap.spectralOffsets.astype(np.float64),
             [Distortion.fromDatamodel(dd) for dd in detMap.slitDistortions],
         )
 
