@@ -65,6 +65,14 @@ class CoaddNoiseConnections(
         dimensions=("instrument", "visit", "arm", "spectrograph"),
         multiple=True,
     )
+    h4Persistence1D = InputConnection(
+        name="h4Persistence1D",
+        doc="H4RG detector persistence",
+        storageClass="H4Persistence1D",
+        dimensions=("instrument", "visit", "arm", "spectrograph"),
+        multiple=True,
+        minimum=0,  # n-arm may be absent.
+    )
     sky1d = InputConnection(
         name="sky1d",
         doc="1d sky model",
@@ -129,6 +137,12 @@ class CoaddNoiseTask(CoaddSpectraTask):
         pfsCoaddNoise : `PfsCoadd`
             Results of coadding noise spectra, indexed by target.
         """
+        if self.config.doSubtractPersistence:
+            for identity, dd in data.items():
+                if identity.arm == "n":
+                    dd.pfsArm.flux -= dd.h4Persistence1D.select(dd.pfsArm.fiberId).flux
+                    self.log.info("Persistence was subtracted: %s", identity)
+
         targetTypes = (TargetType.SCIENCE, TargetType.FLUXSTD, TargetType.SKY)
         targetSources = defaultdict(list)
         for identity, dd in data.items():
