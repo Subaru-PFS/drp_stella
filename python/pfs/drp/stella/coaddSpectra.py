@@ -32,6 +32,7 @@ from .modelWeights import ModelWeightsTask, resampleWeights
 from .spectraLsf import armFiberLsfs, combinedSpectraLsf
 from .combineSpectra import accumulateWeighted, calculateCoaddWeights
 from .gen3 import DatasetRefList, zipDatasetRefs
+from .inferPersistence1D import H4Persistence1DInputConnectionMixIn
 
 __all__ = ("CoaddSpectraConfig", "CoaddSpectraTask")
 
@@ -69,6 +70,7 @@ class SetWithNaN:
 
 
 class CoaddSpectraConnections(
+    H4Persistence1DInputConnectionMixIn,
     PipelineTaskConnections,
     dimensions=("instrument", "combination", "cat_id", "obj_group"),
 ):
@@ -100,6 +102,14 @@ class CoaddSpectraConnections(
         storageClass="LsfDict",
         dimensions=("instrument", "visit", "arm", "spectrograph"),
         multiple=True,
+    )
+    h4Persistence1D = InputConnection(
+        name="h4Persistence1D",
+        doc="H4RG detector persistence",
+        storageClass="H4Persistence1D",
+        dimensions=("instrument", "visit", "arm", "spectrograph"),
+        multiple=True,
+        minimum=0,  # n-arm may be absent.
     )
     sky1d = InputConnection(
         name="sky1d",
@@ -149,6 +159,7 @@ class CoaddSpectraConfig(PipelineTaskConfig, pipelineConnections=CoaddSpectraCon
         ),
     )
     modelWeights = ConfigurableField(target=ModelWeightsTask, doc="Model inverse-variance weights")
+    doSubtractPersistence = Field(dtype=bool, default=True, doc="Subtract persistent electrons?")
 
 
 class CoaddSpectraTask(PipelineTask):
@@ -174,6 +185,8 @@ class CoaddSpectraTask(PipelineTask):
             - ``identity`` (`Identity`): identity of the data.
             - ``pfsArm`` (`PfsArm`): extracted spectra from spectrograph arm.
             - ``pfsArmLsf`` (`LsfDict`): line-spread function for ``pfsArm``.
+            - ``h4Persistence1D`` (`H4Persistence1D`): H4RG persistence.
+                ``h4Persistence1D`` key exists only for ``n`` arm.
             - ``sky1d`` (`FocalPlaneFunction`): 1d sky subtraction model.
             - ``fluxCal`` (`FocalPlaneFunction`): flux calibration solution.
             - ``pfsConfig`` (`PfsConfig`): PFS fiber configuration.
@@ -185,6 +198,12 @@ class CoaddSpectraTask(PipelineTask):
         pfsCoaddLsf : `LsfDict`
             Line-spread functions for coadded spectra, indexed by target.
         """
+        if self.config.doSubtractPersistence:
+            for identity, dd in data.items():
+                if identity.arm == "n":
+                    dd.pfsArm.flux -= dd.h4Persistence1D.select(dd.pfsArm.fiberId).flux
+                    self.log.info("Persistence was subtracted: %s", identity)
+
         targetTypes = (TargetType.SCIENCE, TargetType.FLUXSTD, TargetType.SKY)
         targetSources = defaultdict(list)
         for identity, dd in data.items():
@@ -242,6 +261,11 @@ class CoaddSpectraTask(PipelineTask):
             return
         self.log.info("Processing %d objects for cat_id=%d, obj_group=%d", len(objId), catId, objGroup)
 
+        persistenceRefs = {
+            ref.dataId: ref
+            for ref in getattr(inputRefs, "h4Persistence1D", [])
+        }
+
         data: Dict[Identity, Struct] = {}
         for pfsConfigRef, pfsArmRef, pfsArmLsfRef, sky1dRef, fluxCalRef in zipDatasetRefs(
             DatasetRefList.fromList(inputRefs.pfsConfig),
@@ -263,6 +287,10 @@ class CoaddSpectraTask(PipelineTask):
                 fluxCal=butler.get(fluxCalRef),
                 pfsConfig=pfsConfig.select(fiberId=pfsArm.fiberId),
             )
+            if self.config.doSubtractPersistence and identity.arm == "n":
+                data[identity].h4Persistence1D = butler.get(
+                    persistenceRefs[pfsArmRef.dataId]
+                )
 
         outputs = self.run(data)
         butler.put(outputs, outputRefs)
