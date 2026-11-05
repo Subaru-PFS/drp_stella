@@ -53,7 +53,9 @@ def assertFitMetadata(testCase, task, results, lines):
     used = (lines.status & ReferenceLineStatus.DETECTORMAP_USED) != 0
     reserved = (lines.status & ReferenceLineStatus.DETECTORMAP_RESERVED) != 0
     testCase.assertEqual(metadata["fitNumLines"], used.sum())
-    testCase.assertEqual(metadata["reservedNumLines"], reserved.sum())
+    # Outliers are rejected from the reserved lines' statistics
+    testCase.assertEqual(metadata["reservedNumAvailable"], reserved.sum())
+    testCase.assertLessEqual(metadata["reservedNumLines"], metadata["reservedNumAvailable"])
 
     # The final statistics are those returned
     testCase.assertEqual(metadata["finalChi2"], results.chi2)
