@@ -8,7 +8,7 @@ import scipy.optimize
 import lsstDebug
 
 from lsst.utils import getPackageDir
-from lsst.pex.config import Config, Field, ListField, DictField
+from lsst.pex.config import Config, Field, ListField, DictField, ConfigurableField
 from lsst.pipe.base import Task, Struct
 from lsst.geom import Box2D, Box2I, Extent2I, Point2D, Extent2D, AffineTransform, LinearTransform
 from lsst.afw.image import VisitInfo
@@ -23,6 +23,7 @@ from .OpticalModelDetectorMapContinued import OpticalModelDetectorMap
 from .SplinedDetectorMapContinued import SplinedDetectorMap
 from .applyExclusionZone import getExclusionZone
 from .arcLine import ArcLineSet
+from .fitDetectorCorrection import FitDetectorCorrectionTask, addBSplineDistortions
 from .referenceLine import ReferenceLineStatus
 from .utils.math import robustRms
 from .table import Table
@@ -106,7 +107,7 @@ def calculateFitStatistics(
     fit: np.ndarray,
     lines: ArcLineSet,
     selection: np.ndarray,
-    numParameters: int,
+    numParameters: int | Tuple[float, float],
     soften: Tuple[float, float] = (0.0, 0.0),
     maxSoften: float = 1.0,
     **kwargs,
@@ -122,8 +123,10 @@ def calculateFitStatistics(
     selection : `numpy.ndarray` of `bool`
         Flags indicating which of the ``lines`` are to be used in the
         calculation.
-    numParameters : `int`
-        Number of parameters in fit.
+    numParameters : `int` or `tuple` (`float`, `float`)
+        Number of parameters in fit. If a single number, the parameters are
+        assumed to be shared equally between x and y; otherwise, the number
+        of parameters for x and y separately.
     soften : `tuple` (`float`, `float`), optional
         Systematic error in x and y to add in quadrature to measured errors
         (pixels).
@@ -146,7 +149,7 @@ def calculateFitStatistics(
         Degrees of freedom.
     num : `int`
         Number of points selected.
-    numParameters : `int`
+    numParameters : `float`
         Number of parameters in fit.
     selection : `numpy.ndarray` of `bool`
         Selection used in calculating statistics.
@@ -238,11 +241,16 @@ def calculateFitStatistics(
             return np.nan
         return scipy.optimize.bisect(softenChi2, 0.0, maxSoften)
 
+    if np.isscalar(numParameters):
+        # Assume equipartition of number of parameters between dimensions
+        xNumParameters = yNumParameters = numParameters/2
+    else:
+        xNumParameters, yNumParameters = numParameters
+    numParameters = xNumParameters + yNumParameters
     num = xNum + yNum
     dof = num - numParameters
-    # Assume equipartition of number of parameters between dimensions
-    xDof = xNum - numParameters/2
-    yDof = yNum - numParameters/2
+    xDof = xNum - xNumParameters
+    yDof = yNum - yNumParameters
     xSoften = calculateSoftening(xResid[xSelection], lines.xErr[xSelection], xDof)
     ySoften = calculateSoftening(yResid[ySelection], lines.yErr[ySelection], yDof)
 
@@ -383,6 +391,25 @@ class FitDetectorMapConfig(Config):
             "at the distorted position (only for MosaicPolynomialDistortion)"
         ),
     )
+    doDetectorCorrection = Field(
+        dtype=bool,
+        default=False,
+        doc="Fit an empirical correction for detector effects (e.g., epoxy bumps) from the traces?",
+    )
+    detectorCorrection = ConfigurableField(
+        target=FitDetectorCorrectionTask, doc="Fit empirical correction for detector effects"
+    )
+    detectorCorrectionIterations = Field(
+        dtype=int,
+        default=1,
+        doc="Number of iterations of fitting the detector correction and refitting the detectorMap",
+    )
+    correctionSlitOffsetIterations = Field(
+        dtype=int,
+        default=1,
+        doc="Number of iterations for measuring slit offsets when refitting the detectorMap after applying "
+        "the detector correction (starting from the previous slit offsets)",
+    )
 
 
 class FitDetectorMapTask(Task):
@@ -391,6 +418,7 @@ class FitDetectorMapTask(Task):
 
     def __init__(self, *args, **kwargs):
         Task.__init__(self, *args, **kwargs)
+        self.makeSubtask("detectorCorrection")
         self.debugInfo = lsstDebug.Info(__name__)
 
     def run(self, dataId, bbox, lines, visitInfo, metadata=None,
@@ -433,7 +461,7 @@ class FitDetectorMapTask(Task):
             Degrees of freedom.
         num : `int`
             Number of points selected.
-        numParameters : `int`
+        numParameters : `float`
             Number of parameters in fit.
         selection : `numpy.ndarray` of `bool`
             Selection used in calculating statistics.
@@ -463,24 +491,58 @@ class FitDetectorMapTask(Task):
         DistortionClass = self.getDistortionClass(dataId["arm"])
         if self.config.doSlitOffsets:
             self.initializeSlitOffsets(base, lines, dispersion)
-        for ii in range(self.config.traceIterations or 1):
-            self.log.debug("Commencing trace iteration %d", ii)
-            residuals = self.calculateBaseResiduals(base, lines)
+        if self.config.doDetectorCorrection:
+            # Fit the detector correction afresh, rather than on top of any existing correction
+            base = self.setDetectorDistortions(base, [])
+        numCorrectionIterations = (
+            self.config.detectorCorrectionIterations if self.config.doDetectorCorrection else 0
+        )
+        correction = None
+        for correctionIteration in range(numCorrectionIterations + 1):
+            for ii in range(self.config.traceIterations or 1):
+                self.log.debug("Commencing trace iteration %d", ii)
+                residuals = self.calculateBaseResiduals(base, lines)
 
-            weights = self.calculateWeights(lines)
-            results = self.fitDistortion(
-                base.bbox, residuals, weights, dispersion, seed=visitInfo.id, DistortionClass=DistortionClass
-            )
-            reserved = results.reserved
-            detectorMap = self.makeDetectorMap(base, bbox, results.distortion, visitInfo, metadata)
-            numParameters = results.numParameters
-            if self.config.doSlitOffsets:
-                for _ in range(self.config.slitOffsetIterations):
-                    offsets = self.measureSlitOffsets(detectorMap, lines, results.selection, weights)
-                numParameters += offsets.numParameters
-            if not self.updateTraceWavelengths(lines, detectorMap):
+                weights = self.calculateWeights(lines)
+                results = self.fitDistortion(
+                    base.bbox,
+                    residuals,
+                    weights,
+                    dispersion,
+                    seed=visitInfo.id,
+                    DistortionClass=DistortionClass,
+                )
+                reserved = results.reserved
+                detectorMap = self.makeDetectorMap(base, bbox, results.distortion, visitInfo, metadata)
+                numParameters = results.numParameters
+                if self.config.doSlitOffsets:
+                    numSlitOffsetIterations = (
+                        self.config.slitOffsetIterations
+                        if correctionIteration == 0
+                        else self.config.correctionSlitOffsetIterations
+                    )
+                    for _ in range(numSlitOffsetIterations):
+                        offsets = self.measureSlitOffsets(detectorMap, lines, results.selection, weights)
+                    numParameters += offsets.numParameters
+                if not self.updateTraceWavelengths(lines, detectorMap):
+                    break
+
+            if correctionIteration == numCorrectionIterations:
                 break
+            increment = self.fitDetectorCorrection(lines, detectorMap, results.selection)
+            if increment is None:
+                break
+            correction = addBSplineDistortions(correction, increment)
+            base = self.setDetectorDistortions(base, [correction])
+            if self.config.doSlitOffsets:
+                # Start from the slit offsets we've measured, so that the outlier rejection in the next fit
+                # isn't dominated by the slit offsets, and the slit offsets need less refinement.
+                base.setSlitOffsets(detectorMap.getSpatialOffsets(), detectorMap.getSpectralOffsets())
 
+        if correction is not None:
+            # The detector correction applies only to x. It is regularized, so this overestimates the
+            # effective number of parameters.
+            numParameters = (numParameters/2 + correction.getNumParameters(), numParameters/2)
         results = self.measureQuality(lines, detectorMap, results.selection, numParameters)
         results.detectorMap = detectorMap
         results.reserved = reserved
@@ -549,6 +611,77 @@ class FitDetectorMapTask(Task):
         detector = DetectorModel(jeg.getBBox())
         return OpticalModelDetectorMap(slit, optics, detector, jeg.getVisitInfo(), jeg.getMetadata())
 
+    def fitDetectorCorrection(
+        self, lines: ArcLineSet, detectorMap: OpticalModelDetectorMap, selection: np.ndarray
+    ) -> Optional[Distortion]:
+        """Fit an (incremental) empirical correction for detector effects
+
+        The correction is fit to the residuals in x of the trace measurements
+        used in the fit.
+
+        Parameters
+        ----------
+        lines : `pfs.drp.stella.ArcLineSet`
+            Line measurements.
+        detectorMap : `pfs.drp.stella.OpticalModelDetectorMap`
+            Current detectorMap.
+        selection : `numpy.ndarray` of `bool`
+            Which measurements were used in the fit.
+
+        Returns
+        -------
+        correction : `pfs.drp.stella.BSplineDistortion` or `None`
+            Correction to add to the current correction, or `None` if there are
+            no trace measurements.
+        """
+        isTrace = selection & (lines.description == "Trace")
+        if not np.any(isTrace):
+            self.log.warning("No trace measurements with which to fit the detector correction")
+            return None
+        fiberId = lines.fiberId[isTrace]
+        xx = lines.x[isTrace].astype(float)
+        yy = lines.y[isTrace].astype(float)
+        dx = xx - detectorMap.getXCenter(fiberId, yy)
+        correction = self.detectorCorrection.run(
+            detectorMap.bbox, detectorMap.detectorModel.getIsDivided(), fiberId, xx, yy, dx
+        )
+        values = correction(xx, yy)[:, 0]
+        self.log.info(
+            "Fit detector correction from %d traces: rms %f, max %f pixels",
+            isTrace.sum(), np.sqrt(np.mean(values**2)), np.max(np.abs(values)),
+        )
+        return correction
+
+    def setDetectorDistortions(
+        self, detectorMap: OpticalModelDetectorMap, distortions: list[Distortion]
+    ) -> OpticalModelDetectorMap:
+        """Return a copy of the detectorMap with different detector distortions
+
+        Parameters
+        ----------
+        detectorMap : `pfs.drp.stella.OpticalModelDetectorMap`
+            DetectorMap to copy.
+        distortions : `list` of `pfs.drp.stella.Distortion`
+            Distortions to apply in the detector model.
+
+        Returns
+        -------
+        detectorMap : `pfs.drp.stella.OpticalModelDetectorMap`
+            Copy of the detectorMap, with the new detector distortions.
+        """
+        model = detectorMap.detectorModel
+        if model.getIsDivided():
+            detector = DetectorModel(model.getBBox(), model.getRightCcd(), distortions)
+        else:
+            detector = DetectorModel(model.getBBox(), distortions)
+        return OpticalModelDetectorMap(
+            detectorMap.slitModel.copy(),
+            detectorMap.opticsModel.copy(),
+            detector,
+            detectorMap.visitInfo,
+            detectorMap.metadata,
+        )
+
     def getDistortionClass(self, arm: str) -> Type:
         """Return the class to use for the distortion
 
@@ -574,6 +707,9 @@ class FitDetectorMapTask(Task):
     ) -> DetectorMap:
         """Make a DetectorMap from a base and distortion
 
+        The detector distortions (e.g., the detector correction) of the base are
+        carried over to the new detectorMap.
+
         Parameters
         ----------
         base : `pfs.drp.stella.OpticalModelDetectorMap`
@@ -591,6 +727,8 @@ class FitDetectorMapTask(Task):
             DetectorMap with distortion applied.
         """
         slit = base.slitModel.copy()
+        # Detector distortions (e.g., the detector correction) are carried over from the base
+        detectorDistortions = [dd.clone() for dd in base.detectorModel.getDistortions()]
         if isinstance(distortion, MosaicPolynomialDistortion):
             # The MosaicPolynomialDistortion evaluates its affine transform
             # on positions normalized by the distortion range (the base
@@ -619,9 +757,9 @@ class FitDetectorMapTask(Task):
                 distortion.getXCoefficients(),
                 distortion.getYCoefficients(),
             )
-            detector = DetectorModel(bbox, rightCcd)
+            detector = DetectorModel(bbox, rightCcd, detectorDistortions)
         elif isinstance(distortion, PolynomialDistortion):
-            detector = DetectorModel(bbox)
+            detector = DetectorModel(bbox, detectorDistortions)
         else:
             raise RuntimeError(f"Unknown distortion type: {distortion}")
         optics = OpticsModel(
@@ -1603,8 +1741,8 @@ class FitDetectorMapTask(Task):
         selection : `numpy.ndarray` of `bool`
             Boolean array indicating which lines are good (not rejected during
             fit).
-        numParameters : `int`
-            Number of parameters in fitting.
+        numParameters : `int` or `tuple` (`float`, `float`)
+            Number of parameters in fitting: total, or for x and y separately.
 
         Returns
         -------
@@ -1620,7 +1758,7 @@ class FitDetectorMapTask(Task):
             Degrees of freedom.
         num : `int`
             Number of points selected.
-        numParameters : `int`
+        numParameters : `float`
             Number of parameters in fit.
         selection : `numpy.ndarray` of `bool`
             Selection used in calculating statistics.
