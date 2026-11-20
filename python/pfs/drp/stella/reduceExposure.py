@@ -41,6 +41,8 @@ from .DetectorMapContinued import DetectorMap
 from lsst.obs.pfs.utils import getLamps, isWindowed
 from pfs.datamodel import FiberStatus, TargetType, Identity
 from pfs.datamodel.pfsFiberNorms import PfsFiberNorms
+from pfs.datamodel.pfsThetaPhiFine import PfsThetaPhiFine
+from pfs.datamodel.pfsThetaPhiModel import PfsThetaPhiModel
 from .extractSpectraTask import ExtractSpectraTask
 from .armLsf import ArmLsf, GaussianArmLsf
 from .lsf import GaussianLsf, LsfDict
@@ -60,6 +62,7 @@ from .applyFluxCal import applyFiberNorms
 from .fitDetectorMap import FittingError
 from .scatteredLight import ScatteredLightTask
 from .PfiCorrection import PfiCorrectionTask
+from .thetaPhiCorrection import ThetaPhiCorrectionTask
 from .focalPlaneFunction import ConstantPerFiber
 
 __all__ = ["ReduceExposureConfig", "ReduceExposureTask"]
@@ -114,6 +117,21 @@ class ReduceExposureConnections(
         storageClass="ArmLsf",
         dimensions=("instrument", "arm", "spectrograph"),
         isCalibration=True,
+    )
+    thetaPhiModel = PrerequisiteConnection(
+        name="thetaPhiModel_calib",
+        doc="Smooth model of each fiber's throughput against its cobra's angles",
+        storageClass="PfsThetaPhiModel",
+        dimensions=("instrument",),
+        isCalibration=True,
+    )
+    thetaPhiFine = PrerequisiteConnection(
+        name="thetaPhiFine_calib",
+        doc="Each fiber's fine structure in throughput against its cobra's angles",
+        storageClass="PfsThetaPhiFine",
+        dimensions=("instrument", "arm"),
+        isCalibration=True,
+        minimum=0,
     )
     detectorMap = PrerequisiteConnection(
         name="detectorMap_calib",
@@ -184,6 +202,9 @@ class ReduceExposureConnections(
             self.prerequisiteInputs.remove("armLsf")
         if not self.config.centroidTraces.doCorrectPsf:
             self.prerequisiteInputs.remove("psf")
+        if not (self.config.doApplyPfiCorrection and self.config.doApplyThetaPhi):
+            self.prerequisiteInputs.remove("thetaPhiModel")
+            self.prerequisiteInputs.remove("thetaPhiFine")
 
 
 class ReduceExposureConfig(PipelineTaskConfig, pipelineConnections=ReduceExposureConnections):
@@ -234,11 +255,22 @@ class ReduceExposureConfig(PipelineTaskConfig, pipelineConnections=ReduceExposur
     spectralOffset = Field(dtype=float, default=0.0, doc="Spectral offset to add")
     doApplyFiberNorms = Field(dtype=bool, default=True, doc="Apply fiber norms to extracted spectra?")
     doCheckFiberNormsHashes = Field(dtype=bool, default=True, doc="Check hashes in fiberNorms?")
-    doApplySkyNorms = Field(dtype=bool, default=True, doc="Apply sky norms to extracted spectra?")
+    doApplySkyNorms = Field(
+        dtype=bool,
+        default=False,
+        doc="Apply sky norms (skyNorms_calib) to extracted spectra?  Superseded by doApplyThetaPhi",
+    )
     doScatteredLight = Field(dtype=bool, default=True, doc="Apply scattered light correction?")
     scatteredLight = ConfigurableField(target=ScatteredLightTask, doc="Scattered light correction")
     doApplyPfiCorrection = Field(dtype=bool, default=True, doc="Apply PFI correction?")
     pfiCorrection = ConfigurableField(target=PfiCorrectionTask, doc="PFI correction")
+    doApplyThetaPhi = Field(
+        dtype=bool,
+        default=False,
+        doc="Correct each fiber's throughput for its cobra's position (thetaPhiModel_calib, "
+            "thetaPhiFine_calib)?  Part of the PFI correction (requires doApplyPfiCorrection)",
+    )
+    thetaPhiCorrection = ConfigurableField(target=ThetaPhiCorrectionTask, doc="Cobra-position correction")
 
 
 class ReduceExposureTask(PipelineTask):
@@ -305,6 +337,7 @@ class ReduceExposureTask(PipelineTask):
         self.makeSubtask("blackSpotCorrection")
         self.makeSubtask("scatteredLight")
         self.makeSubtask("pfiCorrection")
+        self.makeSubtask("thetaPhiCorrection")
 
     def runQuantum(
         self,
@@ -323,6 +356,9 @@ class ReduceExposureTask(PipelineTask):
             inputs["skyNorms"] = None
         if not self.config.doArmLsf:
             inputs["armLsf"] = None
+        if not (self.config.doApplyPfiCorrection and self.config.doApplyThetaPhi):
+            inputs["thetaPhiModel"] = None
+            inputs["thetaPhiFine"] = None
         outputs = self.run(**inputs, dataId=dataId)
         if outputs.apCorr is None:  # e.g., for a quartz
             del outputRefs.apCorr
@@ -341,6 +377,8 @@ class ReduceExposureTask(PipelineTask):
         crMask: Mask | None = None,
         armLsf: ArmLsf | None = None,
         psf: Psf | None = None,
+        thetaPhiModel: PfsThetaPhiModel | None = None,
+        thetaPhiFine: PfsThetaPhiFine | None = None,
     ) -> Struct:
         """Process an arm exposure
 
@@ -366,6 +404,11 @@ class ReduceExposureTask(PipelineTask):
         psf : `lsst.afw.detection.Psf`, optional
             PSF model, for correcting trace centroids to the frame of the line
             peaks when adjusting the detectorMap.
+        thetaPhiModel : `pfs.datamodel.PfsThetaPhiModel`, optional
+            Smooth model of each fiber's throughput against its cobra's angles (required if
+            ``doApplyThetaPhi``).
+        thetaPhiFine : `pfs.datamodel.PfsThetaPhiFine`, optional
+            Each fiber's fine structure, for this arm.
 
         Returns
         -------
@@ -479,7 +522,17 @@ class ReduceExposureTask(PipelineTask):
                     self.log.warn("Missing fiberIds in fiberNorms: %s", list(missingFiberIds))
 
             if self.config.doApplyPfiCorrection:
-                self.pfiCorrection.run(pfsArm, pfsConfig, skyNorms)
+                thetaPhiFactor = None
+                if self.config.doApplyThetaPhi:
+                    if thetaPhiModel is None:
+                        raise RuntimeError("thetaPhiModel required but not provided")
+                    date = exposure.visitInfo.date.toPython().date().isoformat()
+                    thetaPhi = self.thetaPhiCorrection.run(
+                        pfsArm, pfsConfig, thetaPhiModel, thetaPhiFine, dataId["arm"], date
+                    )
+                    thetaPhiFactor = thetaPhi.factor
+                    pfsArm.metadata["PFS.HASH.THETAPHIMODEL"] = thetaPhiModel.hash
+                self.pfiCorrection.run(pfsArm, pfsConfig, skyNorms, thetaPhiFactor)
 
         return Struct(
             outputExposure=exposure,
