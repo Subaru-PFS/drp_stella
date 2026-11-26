@@ -18,14 +18,21 @@ import numpy as np
 import pandas as pd
 import scipy.interpolate
 import scipy.linalg
+import scipy.ndimage
 import scipy.optimize
 import scipy.sparse
 
+from pfs.datamodel import FiberStatus, TargetType
 from pfs.drp.stella.referenceLine import ReferenceLineSet, ReferenceLineStatus, ReferenceLineSource
 
 __all__ = ["fitLineIntensities", "combineArms", "updateLineIntensities", "report",
            "mergedExpTime", "perSecond", "combineFibres", "fitLinesFromData", "integratedFluxes",
-           "scaleUnmeasured", "largestResiduals", "measureLampIntensities"]
+           "scaleUnmeasured", "largestResiduals", "saturatedFraction", "measureLampIntensities",
+           "BAD_FIBER_STATUS"]
+
+# Fibres whose flux is to be ignored ("ignore any flux"), and BAD_PSF, as the fit needs the profile
+BAD_FIBER_STATUS = [FiberStatus.BROKENFIBER, FiberStatus.BLOCKED, FiberStatus.BLACKSPOT,
+                    FiberStatus.UNILLUMINATED, FiberStatus.BAD_PSF]
 
 
 def _computeProfile(lsfs, center, length):
@@ -580,8 +587,8 @@ def perSecond(result, expTime):
     return result
 
 
-def combineFibres(spec, *, fiberId=None, spectrograph=None, nClip=5, ignoreSaturatedFibers=True,
-                  normFrac=1e-2):
+def combineFibres(spec, *, fiberId=None, spectrograph=None, nClip=5, ignoreSaturatedFibers=False,
+                  saturationMargin=10, normFrac=1e-2):
     """Combine the fibres of a pfsMerged spectrum into one quartz-normalised spectrum
 
     Each fibre is divided by its ``norm`` (the quartz flat, which removes the fibre's throughput) and
@@ -599,7 +606,13 @@ def combineFibres(spec, *, fiberId=None, spectrograph=None, nClip=5, ignoreSatur
     nClip : `float`
         Clip pixels more than this many (robust) sigma from the median over fibres.
     ignoreSaturatedFibers : `bool`
-        Exclude fibres with any saturated pixel?
+        Exclude fibres with any saturated pixel?  Don't: in a bright arc that leaves only the fibres that
+        see the least light, e.g. 5 of 2394 (4 of them broken) for Kr visit 148320, in every arm.
+    saturationMargin : `int`
+        Otherwise, exclude the pixels within this many pixels of a saturated pixel in the same fibre.  A
+        saturated fibre's line wings are up to 1% of the peak too bright 4-10 pixels from the centre
+        (Xe 882.2, Ar 912.6; 30-100% of the wings themselves), which biases a fit that has only the
+        wings once the core is masked.
     normFrac : `float`
         Ignore pixels where ``norm`` is below this fraction of its median (band edges).
 
@@ -619,8 +632,11 @@ def combineFibres(spec, *, fiberId=None, spectrograph=None, nClip=5, ignoreSatur
         use &= (np.asarray(spec.spectrograph) == spectrograph)[:, np.newaxis]
     if fiberId is not None:
         use &= (spec.fiberId == fiberId)[:, np.newaxis]
+    saturated = (spec.mask & spec.flags["SAT"]) != 0
     if ignoreSaturatedFibers:
-        use &= (np.sum(spec.mask & spec.flags["SAT"], axis=1) == 0)[:, np.newaxis]
+        use &= ~saturated.any(axis=1)[:, np.newaxis]
+    elif saturationMargin > 0:
+        use &= ~scipy.ndimage.binary_dilation(saturated, np.ones((1, 2*saturationMargin + 1), dtype=bool))
 
     fluxMasked = np.where(use, specFlux, np.nan)
     with warnings.catch_warnings():
@@ -638,7 +654,7 @@ def combineFibres(spec, *, fiberId=None, spectrograph=None, nClip=5, ignoreSatur
 
 
 def fitLinesFromData(spec, lsfDict, lines, expTime, fid=-1, spectrograph=-1, nClip=5, defaultFid=1000,
-                     normFrac=1e-2, ignoreSaturatedFibers=True):
+                     normFrac=1e-2, ignoreSaturatedFibers=False, saturationMargin=10):
     """Fit line intensities to the combined fibres of a pfsMerged spectrum
 
     Kept with the signature the notebooks use.  The fitted fluxes are in as-measured counts;
@@ -652,7 +668,7 @@ def fitLinesFromData(spec, lsfDict, lines, expTime, fid=-1, spectrograph=-1, nCl
     wavelength, flux, variance = combineFibres(spec, fiberId=fid if fid > 0 else None,
                                                spectrograph=spectrograph if spectrograph > 0 else None,
                                                nClip=nClip, ignoreSaturatedFibers=ignoreSaturatedFibers,
-                                               normFrac=normFrac)
+                                               saturationMargin=saturationMargin, normFrac=normFrac)
     if fid <= 0 and defaultFid not in lsfDict:
         withLsf = np.intersect1d(spec.fiberId, list(lsfDict))
         if len(withLsf) == 0:
@@ -767,6 +783,21 @@ def largestResiduals(wavelength, flux, variance, model, result, lines, *, nPeak=
     return pd.DataFrame(rows)
 
 
+def saturatedFraction(spec, wavelengths, *, halfWidth=0.1):
+    """Return the fraction of fibres with a saturated pixel within ``halfWidth`` (nm) of each wavelength
+
+    A line saturated in most fibres is measured from the few that aren't, which may be unrepresentative
+    (e.g. the dimmest), so treat its intensity with suspicion.
+    """
+    saturated = (spec.mask & spec.flags["SAT"]) != 0
+    wl = spec.wavelength[0]
+    result = np.zeros(len(wavelengths))
+    for ii, ww in enumerate(wavelengths):
+        near = np.abs(wl - ww) <= halfWidth
+        result[ii] = saturated[:, near].any(axis=1).mean() if near.any() and len(spec) > 0 else np.nan
+    return result
+
+
 def measureLampIntensities(butler, visit, lines, *, engineering=False, integratedSN=None, previous=None):
     """Measure one lamp's line intensities (counts/s) from one visit
 
@@ -779,7 +810,8 @@ def measureLampIntensities(butler, visit, lines, *, engineering=False, integrate
     lines : `ReferenceLineSet`
         The lamp's line list.
     engineering : `bool`
-        Use only the engineering (IIS) fibres?  Otherwise all fibres.
+        Use only the engineering (IIS) fibres?  Otherwise all fibres.  Either way, fibres whose
+        ``fiberStatus`` says to ignore their flux (`BAD_FIBER_STATUS`) are dropped.
     integratedSN : `float`, optional
         Replace line groups with S/N above this by integrated fluxes (see `integratedFluxes`).
     previous : `ReferenceLineSet`, optional
@@ -794,17 +826,18 @@ def measureLampIntensities(butler, visit, lines, *, engineering=False, integrate
     info : `dict`
         ``expTime``, ``normBar`` (the median quartz ``norm`` the fibres were normalised to: intensities
         from visits with different ``normBar`` aren't on the same scale), ``result`` (per-line fit,
-        counts/s), ``scales``, ``unmeasured`` (wavelengths of the lines that weren't measured and kept
-        their intensity), ``residuals`` and the combined spectrum (``wavelength``, ``flux``, ``variance``,
-        ``model``, ``continuum``).  N.b. the spectrum and model are in counts, not counts/s like
-        ``result``: divide by ``expTime`` to compare.
+        counts/s, with ``saturatedFrac`` from `saturatedFraction`), ``scales``, ``unmeasured``
+        (wavelengths of the lines that weren't measured and kept their intensity), ``residuals`` and the
+        combined spectrum (``wavelength``, ``flux``, ``variance``, ``model``, ``continuum``).  N.b. the
+        spectrum and model are in counts, not counts/s like ``result``: divide by ``expTime`` to compare.
     """
     spec = butler.get("pfsMerged", visit=visit)
     lsfDict = butler.get("pfsMergedLsf", visit=visit)
+    config = butler.get("pfsConfig", visit=visit)
+    usable = np.intersect1d(spec.fiberId, config.fiberId[~np.isin(config.fiberStatus, BAD_FIBER_STATUS)])
+    spec = spec.select(fiberId=usable)
     defaultFid = 1000
     if engineering:
-        from pfs.datamodel import TargetType
-        config = butler.get("pfsConfig", visit=visit)
         eng = config.fiberId[config.targetType == TargetType.ENGINEERING]
         eng = np.intersect1d(np.intersect1d(eng, spec.fiberId), list(lsfDict))
         if len(eng) == 0:
@@ -815,6 +848,7 @@ def measureLampIntensities(butler, visit, lines, *, engineering=False, integrate
     wl, flux, var, _, _, result, model, cont, _ = fitLinesFromData(spec, lsfDict, lines, expTime,
                                                                    defaultFid=defaultFid)
     residuals = largestResiduals(wl, flux, var, model, result, lines)
+    result["saturatedFrac"] = saturatedFraction(spec, result.wavelength.to_numpy())
     if integratedSN is not None:
         result = integratedFluxes(result, wl, flux, var, cont, minSN=integratedSN)
     result = perSecond(result, expTime)

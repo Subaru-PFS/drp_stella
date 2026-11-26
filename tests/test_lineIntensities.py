@@ -11,7 +11,7 @@ from pfs.drp.stella.lsf import GaussianLsf
 from pfs.drp.stella.referenceLine import ReferenceLineSet, ReferenceLineSource
 from pfs.drp.stella.lineLists.intensities import (fitLineIntensities, updateLineIntensities, combineFibres,
                                                   integratedFluxes, scaleUnmeasured, mergedExpTime,
-                                                  perSecond)
+                                                  perSecond, saturatedFraction)
 from pfs.drp.stella.tests.utils import runTests
 
 display = None
@@ -125,6 +125,30 @@ class LineIntensitiesTestCase(lsst.utils.tests.TestCase):
         _, combined, _ = combineFibres(spec)
         normBar = np.median(norm)
         self.assertFloatsAlmostEqual(combined, intrinsic*normBar, rtol=2e-4)   # the outlier fibre is clipped
+
+    def testCombineFibresSaturated(self):
+        """A saturated fibre is used away from its saturated pixels, but not within saturationMargin"""
+        nFiber, length, margin = 10, 100, 3
+        wavelength = np.tile(np.linspace(600, 610, length), (nFiber, 1))
+        flux = np.full((nFiber, length), 100.0)
+        flux[:5] = 200.0                         # bright fibres, saturated at pixel 50 (and spoiled near it)
+        flux[:5, 50 - margin:50 + margin + 1] = 1e6
+        flux *= 1 + 1e-6*self.rng.normal(size=flux.shape)   # the clipping needs a non-zero spread
+        mask = np.zeros_like(flux, dtype=np.int32)
+        flags = MaskHelper(SAT=1)
+        mask[:5, 50] = flags["SAT"]
+        spec = PfsMerged(Identity(visit=1), np.arange(nFiber) + 1, wavelength, flux, mask,
+                         np.zeros_like(flux), np.ones_like(flux),
+                         np.stack([np.ones_like(flux), np.zeros_like(flux), np.zeros_like(flux)], axis=1),
+                         flags, {})
+        _, combined, _ = combineFibres(spec, saturationMargin=margin, nClip=1e3)
+        self.assertFloatsAlmostEqual(combined[:50 - margin], 150.0, rtol=1e-5)   # all fibres
+        self.assertFloatsAlmostEqual(combined[50 - margin:50 + margin + 1], 100.0, rtol=1e-5)  # unsaturated
+        self.assertFloatsAlmostEqual(combined[50 + margin + 1:], 150.0, rtol=1e-5)
+        _, combined, _ = combineFibres(spec, ignoreSaturatedFibers=True)
+        self.assertFloatsAlmostEqual(combined, 100.0, rtol=1e-5)   # the old behaviour: fibres dropped
+        frac = saturatedFraction(spec, wavelength[0, [10, 50]], halfWidth=0.05)
+        self.assertFloatsAlmostEqual(frac, np.array([0.0, 0.5]), rtol=1e-12)
 
     def testIntegratedFluxes(self):
         """Bright groups get the integrated flux (split by fitted ratio); faint lines keep the fit"""
