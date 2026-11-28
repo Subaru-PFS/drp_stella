@@ -343,6 +343,30 @@ class LsfModelTestCase(lsst.utils.tests.TestCase):
         mean = (truth["1"] + 0.5*(truth["2"] + truth["3"]) + truth["4"])/3
         self.assertFloatsAlmostEqual(surface(0.0, 0.0), mean, atol=5.0e-3)
 
+    def testZeroMeanOffsets(self):
+        """Claude: per-visit offsets fitted with a zero weighted mean; a visit with no weight has no offset"""
+        rng = np.random.default_rng(54321)
+        visits = np.repeat(["1", "2", "3", "4", "5"], [60, 50, 50, 50, 20])
+        truth = {"1": 1.0, "2": 1.2, "3": 1.3, "4": 1.1}
+        weights = {"1": 1.0, "2": 0.5, "3": 0.5, "4": 1.0}       # visit 5 (too few lines) has no weight
+        mean = sum(ww*truth[vis] for vis, ww in weights.items())/sum(weights.values())
+        truth["5"] = mean
+        uu, vv = rng.uniform(-1, 1, (2, visits.size))
+        value = np.array([truth[vis] for vis in visits]) + rng.normal(0.0, 0.01, visits.size)
+        surface, _, _ = fitSmoothSurface(uu, vv, value, np.full(visits.size, 0.01), 0,
+                                         domain=((-1, 1), (-1, 1)), groups=dict(visit=visits),
+                                         zeroMean=dict(visit=weights))
+        self.assertIsNone(surface.reference["visit"])
+        self.assertNotIn("5", surface.offsets["visit"])
+        self.assertEqual(surface.getOffset("visit", "5"), 0.0)
+        self.assertFloatsAlmostEqual(sum(ww*surface.getOffset("visit", vis) for vis, ww in weights.items()),
+                                     0.0, atol=1.0e-12)
+        self.assertFloatsAlmostEqual(surface(0.0, 0.0), mean, atol=3.0e-3)
+        for vis in weights:
+            self.assertFloatsAlmostEqual(surface(0.0, 0.0) + surface.getOffset("visit", vis), truth[vis],
+                                         atol=5.0e-3)
+            self.assertGreater(surface.offsets["visit"][vis][1], 0.0)
+
     def testAddBlur(self):
         """Claude: cumulants add under convolution"""
         # A top hat of width w (variance w^2/12, kappa4 -w^4/120) convolved with a Gaussian of rms g

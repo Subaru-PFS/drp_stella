@@ -271,7 +271,7 @@ def supportedDegree(values, domain, degree, factor=1.0):
 
 
 def fitSmoothSurface(u, v, value, error, degree, *, domain=None, name="", errFloor=0.0, nIter=3, nSigma=4.0,
-                     groups=None, reference=None, traceFactor="fiberId"):
+                     groups=None, reference=None, traceFactor="fiberId", zeroMean=None):
     """Weighted, clipped least-squares fit of a 2-D Chebyshev series with group offsets
 
     The per-point errors are statistical only and the scatter about any smooth
@@ -310,6 +310,13 @@ def fitSmoothSurface(u, v, value, error, degree, *, domain=None, name="", errFlo
         Reference group per ordinary factor; defaults to the most populous.
     traceFactor : `str`, optional
         Name of the per-trace factor, see ``groups``.
+    zeroMean : `dict` [`str`, `dict` [`str`, `float`]], optional
+        Ordinary factors whose offsets are constrained to have a weighted mean
+        of zero, with the weight of each group; the surface is then the
+        weighted average group's. Groups with no (or zero) weight get no
+        offset: their points lie on the surface (e.g. a lamp with too few
+        lines to measure its own offset gets the average lamp's). No group is
+        the reference.
 
     Returns
     -------
@@ -333,20 +340,34 @@ def fitSmoothSurface(u, v, value, error, degree, *, domain=None, name="", errFlo
     keepPoly = np.ones(A.shape[1], dtype=bool)
     groups = {f: np.asarray(g).astype(str) for f, g in (groups or {}).items()}
     reference = reference or {}
-    columns = []                       # (factor, label) of each offset column
+    zeroMean = zeroMean or {}
+    columns = []                       # (factor, label, design column) of each offset
+    constrained = {}                   # factor: (label with no column, {label: -w/w_ref})
     refs = {}
     for factor, labels in groups.items():
         values, counts = np.unique(labels[good], return_counts=True)
         if factor == traceFactor:
             refs[factor] = None
             keepPoly &= (np.arange(A.shape[1]) % (degree[1] + 1)) != 0      # drop the v-independent terms
-            columns += [(factor, str(g)) for g in values]
+            columns += [(factor, str(g), (labels == g).astype(float)) for g in values]
+        elif factor in zeroMean:
+            # Claude: sum-to-zero coding: offset[last] = -sum_g w_g offset_g/w_last, so the weighted mean is 0
+            refs[factor] = None
+            weights = {str(g): float(zeroMean[factor].get(str(g), 0.0)) for g in values}
+            weighted = [g for g in weights if weights[g] > 0]
+            if not weighted:
+                continue
+            last = max(weighted, key=lambda g: (counts[values == g][0], g))
+            other = [g for g in weighted if g != last]
+            constrained[factor] = (last, {g: -weights[g]/weights[last] for g in other})
+            columns += [(factor, g, (labels == g).astype(float) - weights[g]/weights[last]*(labels == last))
+                        for g in other]
         else:
             ref = reference.get(factor) or str(values[np.argmax(counts)])
             refs[factor] = ref
-            columns += [(factor, str(g)) for g in values if g != ref]
+            columns += [(factor, str(g), (labels == g).astype(float)) for g in values if g != ref]
     nPoly = int(keepPoly.sum())
-    A = np.hstack([A[:, keepPoly]] + [(groups[f] == g).astype(float)[:, None] for f, g in columns])
+    A = np.hstack([A[:, keepPoly]] + [col[:, None] for _, _, col in columns])
     nCoeff = A.shape[1]
 
     weight = np.where(good, 1.0/np.sqrt(np.where(good, error, 1.0)**2 + errFloor**2), 0.0)
@@ -372,12 +393,18 @@ def fitSmoothSurface(u, v, value, error, degree, *, domain=None, name="", errFlo
     if columns:
         Aw = A[used]*weight[used, None]
         try:
-            err = np.sqrt(np.clip(np.diag(np.linalg.pinv(Aw.T @ Aw)), 0, np.inf))
-            err *= np.sqrt(max(1.0, chi2/max(1, ndof)))
+            cov = np.linalg.pinv(Aw.T @ Aw)*max(1.0, chi2/max(1, ndof))
         except np.linalg.LinAlgError:
-            err = np.full(nCoeff, np.nan)
-        for j, (f, g) in enumerate(columns):
+            cov = np.full((nCoeff, nCoeff), np.nan)
+        err = np.sqrt(np.clip(np.diag(cov), 0, np.inf))
+        for j, (f, g, _) in enumerate(columns):
             offsets[f][g] = (float(coeffs[nPoly + j]), float(err[nPoly + j]))
+        for f, (last, factors) in constrained.items():
+            vec = np.zeros(nCoeff)
+            for j, (ff, g, _) in enumerate(columns):
+                if ff == f:
+                    vec[nPoly + j] = factors[g]
+            offsets[f][last] = (float(vec @ coeffs), float(np.sqrt(max(0.0, vec @ cov @ vec))))
     full = np.zeros(keepPoly.size)
     full[keepPoly] = coeffs[:nPoly]
     surface = SmoothSurface(name=name, degree=degree, domain=domain, coeffs=full, offsets=offsets,
