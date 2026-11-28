@@ -236,6 +236,12 @@ class FitLsfConfig(PipelineTaskConfig, pipelineConnections=FitLsfConnections):
                                "smooth fit, with a warning, if any of its groups has fewer distinct fibres "
                                "than this: with one fibre per group the offsets are degenerate with the "
                                "surface's x terms (e.g. with a large fiberStep)")
+    minVisitLines = Field(dtype=int, default=3,
+                          doc="A visit (lamp) gets its own per-visit offsets only if its lines include at "
+                              "least this many distinct catalogue lines; otherwise its lines lie on the "
+                              "average lamp's surface. One or two lines can't separate a lamp's offset from "
+                              "the surface's variation along the trace (e.g. b's only Xe and Kr lines, at "
+                              "S/N ~30)")
     nIter = Field(dtype=int, default=3, doc="Clip-and-refit iterations of the smooth fits")
     nSigma = Field(dtype=float, default=4.0, doc="Clipping threshold (robust sigma) of the smooth fits")
     doCoverageGuard = Field(dtype=bool, default=True,
@@ -835,7 +841,17 @@ class FitLsfTask(PipelineTask):
             params["haloFrac"] = ([ff.haloFrac for ff in fits], [ff.haloFracErr for ff in fits])
             params["haloWidth"] = ([ff.haloWidth for ff in fits], [ff.haloWidthErr for ff in fits])
 
-        lampWeights = self.lampWeights(labels["visit"], lamps or {})
+        # Claude: a visit with too few catalogue lines gets no offset of its own (minVisitLines)
+        numLines = defaultdict(set)
+        for (visit, ff) in rows:
+            numLines[str(visit)].add(round(float(ff.catWavelength), 4))
+        thin = sorted(vv for vv, ll in numLines.items() if len(ll) < self.config.minVisitLines)
+        lampWeights = self.lampWeights([vv for vv in labels["visit"] if vv not in thin], lamps or {})
+        if thin:
+            self.log.info("Visits with fewer than %d catalogue lines lie on the average lamp's surfaces "
+                          "(no per-visit offsets): %s", self.config.minVisitLines,
+                          ", ".join(f"{vv} ({(lamps or {}).get(int(vv), '?')}, {len(numLines[vv])} line(s))"
+                                    for vv in thin))
 
         surfaces = {}
         rejected = defaultdict(int)
@@ -880,9 +896,9 @@ class FitLsfTask(PipelineTask):
             surface, used, residual = fitSmoothSurface(
                 u, v, value, error, degree, domain=domain, name=name, nIter=self.config.nIter,
                 nSigma=self.config.nSigma, groups=groups,
+                zeroMean=dict(visit=lampWeights) if "visit" in groups else None,
             )
             if "visit" in groups:
-                surface.recentre("visit", lampWeights)
                 self.log.info("%s: per-visit offsets about the average lamp: %s", name,
                               ", ".join(f"{vv} ({(lamps or {}).get(int(vv), '?')}) {off:+.3f}"
                                         for vv, (off, _) in sorted(surface.offsets["visit"].items())))
