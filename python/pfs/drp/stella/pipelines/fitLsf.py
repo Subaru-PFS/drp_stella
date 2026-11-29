@@ -242,6 +242,11 @@ class FitLsfConfig(PipelineTaskConfig, pipelineConnections=FitLsfConnections):
                               "average lamp's surface. One or two lines can't separate a lamp's offset from "
                               "the surface's variation along the trace (e.g. b's only Xe and Kr lines, at "
                               "S/N ~30)")
+    equalWeights = ListField(dtype=str, default=["haloFrac", "haloWidth"],
+                             doc="Parameters whose smooth fits give every line equal weight (still clipped). "
+                                 "A line's measured halo is less certain the larger it is, so inverse-"
+                                 "variance weights pull the halo surfaces, and each lamp's offset, below the "
+                                 "lines' typical halo (b1 Ne: 0.024, against a median of 0.032)")
     nIter = Field(dtype=int, default=3, doc="Clip-and-refit iterations of the smooth fits")
     nSigma = Field(dtype=float, default=4.0, doc="Clipping threshold (robust sigma) of the smooth fits")
     doCoverageGuard = Field(dtype=bool, default=True,
@@ -861,6 +866,10 @@ class FitLsfTask(PipelineTask):
             if name == "radius" and self.config.doPfiRadiusModel:
                 # The radii are the model's: fit them (equal weights) as a surface, for the model to evaluate
                 error = np.ones_like(np.asarray(value, dtype=float))
+            elif name in self.config.equalWeights:
+                # Claude: equal weights (the clipping uses a robust scale, so it is unchanged); keep the
+                # lines without a finite error out, as the weighted fit would
+                error = np.where(np.isfinite(np.asarray(error, dtype=float)), 1.0, np.nan)
             elif name == "radius" and self.config.pfiRadius is not None:
                 surfaces[name] = SmoothSurface(name=name, degree=(0, 0), domain=domain,
                                                coeffs=np.array([self.config.pfiRadius]), offsets={},
