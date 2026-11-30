@@ -135,6 +135,11 @@ class FitLsfConfig(PipelineTaskConfig, pipelineConnections=FitLsfConnections):
     haloMinSN = Field(dtype=float, default=300.0,
                       doc="The halo is measured from lines with at least this median S/N, and then held "
                           "fixed (at its smooth fit) in the second fits of all the lines")
+    haloMaxPeak = Field(dtype=float, default=None, optional=True,
+                        doc="Don't measure the halo from catalogue lines whose median peak is more than this "
+                            "fraction of the 99.5th percentile of the used lines' peaks (a proxy for the "
+                            "saturation level): the brightest unsaturated lines show larger halos (b Ne at "
+                            "0.5-0.85: 0.035-0.11, against 0.026-0.046). None: no limit")
     doIisRadius = Field(dtype=bool, default=True,
                         doc="Measure the engineering (IIS) fibres' disk radius from any IIS arcs (lamps "
                             "'*_eng') among the inputs, with the science fibres' blur kernel held fixed?")
@@ -433,6 +438,20 @@ class FitLsfTask(PipelineTask):
         if self.config.fitHalo:
             bright = {self.lineKey(ff) for ff in allFree if isUsed(ff)
                       and medianSN[self.lineKey(ff)] >= self.config.haloMinSN}
+            if self.config.haloMaxPeak is not None:
+                # Claude: per catalogue line (a cut on each fibre's peak would select on the halo itself)
+                peaks = defaultdict(list)
+                for ff in allFree:
+                    if isUsed(ff):
+                        peaks[self.lineKey(ff)].append(ff.peak)
+                maxPeak = self.config.haloMaxPeak*np.nanpercentile(np.concatenate(list(peaks.values())), 99.5)
+                tooBright = {key for key in bright if np.nanmedian(peaks[key]) > maxPeak}
+                if tooBright:
+                    self.log.info("Not measuring the halo from %d catalogue lines with median peak > %.0f "
+                                  "(haloMaxPeak=%g): %s", len(tooBright), maxPeak, self.config.haloMaxPeak,
+                                  ", ".join(f"{kk[0]} {kk[1]:.3f}"
+                                            for kk in sorted(tooBright, key=lambda kk: kk[1])))
+                bright -= tooBright
             haloRows = [(key[0], ff) for key, ffs in free.fits.items() for ff in ffs
                         if isUsed(ff) and self.lineKey(ff) in bright]
             self.log.info("Fitting the halo to %d bright lines (%d catalogue lines with median S/N >= %g)",
