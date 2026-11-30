@@ -13,7 +13,7 @@ from .DistortionContinued import Distortion
 from .OpticalModelDetectorMapContinued import OpticalModelDetectorMap
 from .PolynomialDistortionContinued import PolynomialDistortion
 from .fitDetectorMap import (
-    ArcLineResidualsSet, FitDetectorMapTask, FitDetectorMapConfig
+    ArcLineResidualsSet, FitDetectorMapTask, FitDetectorMapConfig, FittingError
 )
 
 if TYPE_CHECKING:
@@ -118,7 +118,7 @@ class AdjustDetectorMapTask(FitDetectorMapTask):
         numGoodLines = good.sum()
 
         if numGoodLines < needNumLines:
-            raise RuntimeError(f"Insufficient good lines: {numGoodLines} vs {needNumLines}")
+            raise FittingError(f"Insufficient good lines: {numGoodLines} vs {needNumLines}")
         for ii in range(self.config.traceIterations or 1):
             self.log.debug("Commencing trace iteration %d", ii)
             residuals = self.calculateBaseResiduals(base, lines)
