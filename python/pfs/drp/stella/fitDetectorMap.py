@@ -323,7 +323,7 @@ class FittingError(RuntimeError):
 class FitDetectorMapConfig(Config):
     """Configuration for FitDetectorMapTask"""
     lineFlags = ListField(dtype=str, default=["BAD"], doc="ReferenceLineStatus flags for lines to ignore")
-    traceIterations = Field(dtype=int, default=1, doc="Number of iterations for updating trace wavleengths")
+    traceIterations = Field(dtype=int, default=2, doc="Number of iterations for updating trace wavelengths")
     iterations = Field(dtype=int, default=3, doc="Number of rejection iterations")
     rejection = Field(dtype=float, default=4.0, doc="Rejection threshold (stdev)")
     order = Field(dtype=int, default=7, doc="Distortion order")
