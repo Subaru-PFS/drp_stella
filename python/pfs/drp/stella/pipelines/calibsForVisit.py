@@ -1,3 +1,4 @@
+from lsst.pex.config import Field
 from lsst.pipe.base import PipelineTask, PipelineTaskConfig, PipelineTaskConnections
 from lsst.pipe.base import QuantumContext
 from lsst.pipe.base.connections import InputQuantizedConnection, OutputQuantizedConnection
@@ -14,7 +15,9 @@ class CalibsForVisitConnections(
 
     The calibs are prerequisites, so they are looked up for the visit in the
     usual way. The ``fiberProfiles`` and ``imagePsf`` are optional (e.g., the
-    target of `PsfMatchCalibsTask` needs only the ``detectorMap``).
+    target of `PsfMatchCalibsTask` needs only the ``detectorMap``), and can be
+    disabled entirely (``doFiberProfiles``, ``doPsf``; e.g., in a pipeline that
+    produces them).
     """
 
     detectorMap = PrerequisiteConnection(
@@ -62,11 +65,22 @@ class CalibsForVisitConnections(
         dimensions=("instrument", "visit", "arm", "spectrograph"),
     )
 
+    def __init__(self, *, config=None):
+        super().__init__(config=config)
+        if config is not None:
+            if not config.doFiberProfiles:
+                self.prerequisiteInputs.remove("fiberProfiles")
+                self.outputs.remove("outputFiberProfiles")
+            if not config.doPsf:
+                self.prerequisiteInputs.remove("psf")
+                self.outputs.remove("outputPsf")
+
 
 class CalibsForVisitConfig(PipelineTaskConfig, pipelineConnections=CalibsForVisitConnections):
     """Configuration for CalibsForVisitTask"""
 
-    pass
+    doFiberProfiles = Field(dtype=bool, default=True, doc="Copy the fiberProfiles (if available)?")
+    doPsf = Field(dtype=bool, default=True, doc="Copy the imagePsf (if available)?")
 
 
 class CalibsForVisitTask(PipelineTask):
@@ -106,6 +120,8 @@ class CalibsForVisitTask(PipelineTask):
         """
         butler.put(butler.get(inputRefs.detectorMap), outputRefs.outputDetectorMap)
         for name, outputName in (("fiberProfiles", "outputFiberProfiles"), ("psf", "outputPsf")):
+            if not hasattr(outputRefs, outputName):
+                continue  # Disabled
             refs = getattr(inputRefs, name, [])
             if len(refs) > 1:
                 dataId = butler.quantum.dataId
