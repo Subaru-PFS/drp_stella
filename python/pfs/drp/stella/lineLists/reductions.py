@@ -99,7 +99,7 @@ def compareReductions(oldButler, newButler, visit, lines, arms=ARMS, spectrograp
                 detectorMap = oldButler.get("detectorMap", dataId)
             except LookupError:
                 continue
-            # No mask bits are rejected: the damage being measured is unflagged (PIPE2D-2003)
+            # No mask bits are rejected: the damage being measured is mostly unflagged (PIPE2D-2003)
             perFiber = [[integratedLineFluxes(spectra.wavelength[ii], spectra.flux[ii], spectra.mask[ii], 0,
                                               brightest) for ii in range(len(spectra))]
                         for spectra in (old, new)]
@@ -126,7 +126,7 @@ def compareLineLists(old, new, minSN=30, tolerance=0.02):
     old, new : `pfs.drp.stella.ReferenceLineSet` or `str`
         The two versions (or their paths), with the same lines in the same order.
     minSN : `float`
-        Lines with ``new`` intensity / ``old`` intensityErr above this are ``bright``.
+        Lines with ``old`` intensity / ``old`` intensityErr above this are ``bright``.
     tolerance : `float`
         Lines whose intensities differ by more than this fraction are ``changed``.
 
@@ -151,7 +151,7 @@ def compareLineLists(old, new, minSN=30, tolerance=0.02):
         raise ValueError("The line lists' wavelengths differ")
     table = table[np.isfinite(table.oldErr) & (table.oldErr > 0) & (table.old > 0) & (table.new > 0)].copy()
     table["ratio"] = table.old/table.new
-    table["sn"] = table.new/table.oldErr
+    table["sn"] = table.old/table.oldErr
     table["bright"] = table.sn > minSN
     table["changed"] = np.abs(table.ratio - 1) > tolerance
     return table.drop(columns="oldErr").reset_index(drop=True)

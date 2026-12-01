@@ -8,7 +8,8 @@ pfsMerged spectrum, fits, optionally replaces bright lines by integrated fluxes,
 time (`mergedExpTime`), and optionally scales lines it could not measure from a previous list.
 
 Intensities are in counts/s, quartz-normalised, on one global scale for all the PFI lamps; the IIS
-(engineering-fibre) lamps are on their own scale.  Used for PIPE2D-1890, PIPE2D-1958 and PIPE2D-1959;
+(engineering-fibre) lamps are on their own scale.  Used for PIPE2D-1890, PIPE2D-1958, PIPE2D-1959 and
+PIPE2D-2004;
 the ``measureLineIntensities.py`` script is the command-line front end.
 """
 from collections.abc import Sequence

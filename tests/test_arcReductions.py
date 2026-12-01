@@ -92,6 +92,7 @@ class ArcReductionsTestCase(lsst.utils.tests.TestCase):
         table = compareLineLists(old, new).set_index("wavelength")
         self.assertEqual(list(table.index), [600.0, 610.0, 620.0])   # 630 has no error: unmeasured
         self.assertFloatsAlmostEqual(table.ratio.to_numpy(), [1.0, 1.25, 10/10.5])
+        self.assertFloatsAlmostEqual(table.sn.to_numpy(), [100.0, 50.0, 10.0])   # old/oldErr
         np.testing.assert_array_equal(table.bright, [True, True, False])
         np.testing.assert_array_equal(table.changed, [False, True, True])
         with self.assertRaises(ValueError):
