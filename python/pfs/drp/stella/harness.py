@@ -89,7 +89,7 @@ def resolveClass(dottedPath: str) -> type:
     ----------
     dottedPath : `str`
         Fully-qualified dotted path to a class, e.g.
-        ``"pfs.drp.stella.centroidSolar.CentroidSolarTask"``.
+        ``"pfs.drp.stella.fitDetectorMap.FitDetectorMapTask"``.
 
     Returns
     -------
