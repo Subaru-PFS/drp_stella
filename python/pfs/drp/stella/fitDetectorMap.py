@@ -3,7 +3,6 @@ from collections import defaultdict, Counter
 from typing import Optional, Tuple, Type
 
 import numpy as np
-import scipy.optimize
 
 import lsstDebug
 
@@ -25,7 +24,7 @@ from .applyExclusionZone import getExclusionZone
 from .arcLine import ArcLineSet
 from .fitDetectorCorrection import FitDetectorCorrectionTask, addBSplineDistortions
 from .referenceLine import ReferenceLineStatus
-from .utils.math import robustRms
+from .utils.math import robustRms, calculateSoftening
 from .table import Table
 
 
@@ -109,7 +108,6 @@ def calculateFitStatistics(
     selection: np.ndarray,
     numParameters: int | Tuple[float, float],
     soften: Tuple[float, float] = (0.0, 0.0),
-    maxSoften: float = 1.0,
     **kwargs,
 ):
     """Calculate statistics of the distortion fit
@@ -130,8 +128,6 @@ def calculateFitStatistics(
     soften : `tuple` (`float`, `float`), optional
         Systematic error in x and y to add in quadrature to measured errors
         (pixels).
-    maxSoften : `float`
-        Maximum softening value to consider.
     **kwargs
         Additional elements to add to results.
 
@@ -192,54 +188,6 @@ def calculateFitStatistics(
         yWeightedRms = np.sqrt(np.sum(yWeight*yResid2)/np.sum(yWeight))
 
     chi2 = np.sum(xResid2/xErr2) + np.sum(yResid2/yErr2)
-
-    def calculateSoftening(residuals, errors, dof):
-        """Calculate systematic error that softens chi^2/dof to 1
-
-        Parameters
-        ----------
-        residuals : `numpy.ndarray` of `float`
-            Residual values.
-        errors : `numpy.ndarray` of `float`
-            Estimated error values.
-        dof : `int`
-            Number of degrees of freedom.
-
-        Returns
-        -------
-        softenChi2 : callable
-            Function that calculates chi^2 given a softening parameter.
-        """
-        if residuals.size == 0:
-            return 0.0
-        residuals2 = residuals**2
-        errors2 = errors**2
-
-        def softenChi2(soften):
-            """Return chi^2/dof (minus 1) with the softening applied
-
-            This allows us to find the softening parameter that results in
-            chi^2/dof = 1 by bisection.
-
-            Parameters
-            ----------
-            soften : `float`
-                Systematic error to add in quadrature to measured errors
-                (pixels).
-
-            Returns
-            -------
-            chi2 : `float`
-                chi^2/dof - 1
-            """
-            with np.errstate(invalid="ignore", divide="ignore"):
-                return np.sum(residuals2/(soften**2 + errors2))/dof - 1
-
-        if softenChi2(0.0) < 0:
-            return 0.0
-        if softenChi2(maxSoften) > 0:
-            return np.nan
-        return scipy.optimize.bisect(softenChi2, 0.0, maxSoften)
 
     if np.isscalar(numParameters):
         # Assume equipartition of number of parameters between dimensions
