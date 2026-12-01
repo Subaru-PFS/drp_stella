@@ -19,6 +19,7 @@ from .spline import *
 from .lsf import *
 from .combinedLsf import *
 from .buildFiberProfiles import *
+from .psfMatch import *
 from .centroidBias import *
 from .fiberProfile import *
 from .fiberProfileSet import *
