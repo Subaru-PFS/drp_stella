@@ -37,6 +37,11 @@ def main():
     print(f"visit {args.visit}: expTime {info['expTime']:.3f} s (mean over pfsArms); "
           f"{int(result.fitted.sum())} lines fitted -> {args.output}")
     print(f"median quartz norm {info['normBar']:.4g} (intensities scale with it)")
+    saturated = result[result.fitted & (result.saturatedFrac > 0.5)]
+    if len(saturated):
+        print("Lines saturated in most fibres (measured from the others; treat with suspicion): "
+              + ", ".join(f"{ww:.3f} ({ff:.0%})"
+                          for ww, ff in zip(saturated.wavelength, saturated.saturatedFrac)))
     for species, scale in info["scales"].items():
         print(f"{species}: unmeasured lines scaled from {args.previous} by {scale:.3g}")
     if len(info["unmeasured"]):
