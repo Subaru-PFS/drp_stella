@@ -13,7 +13,7 @@ from pfs.datamodel import FiberStatus
 from pfs.drp.stella import ReferenceLine, ReferenceLineSet, ReferenceLineStatus, ReferenceLineSource
 from pfs.drp.stella.fitImagePsf import FitImagePsfTask, FitImagePsfConfig, maskNeighboringFibers
 from pfs.drp.stella.fitImagePsf import FitImagePsfQaConfig, excludeNearBrighterInvisibleLines
-from pfs.drp.stella.fitImagePsf import getNeighborMaskParameters
+from pfs.drp.stella.fitImagePsf import getNeighborMaskParameters, stackResiduals
 from pfs.drp.stella.fitImagePsf import selectReserved
 from pfs.drp.stella.synthetic import (
     SyntheticConfig,
@@ -302,6 +302,22 @@ class ExcludeNearBrighterInvisibleLinesTestCase(lsst.utils.tests.TestCase):
         )
         # No exclusion radius means no exclusion
         self.assertEqual(excludeNearBrighterInvisibleLines(lines, 0.0), 0)
+
+
+class StackResidualsTestCase(lsst.utils.tests.TestCase):
+    """Tests of `stackResiduals`"""
+
+    def testStack(self):
+        """Pixels unmasked in too few stamps are NaN"""
+        numStacked = 100
+        stackCount = np.array([[100, 50], [9, 0]], dtype=float)
+        stackSum = 0.5 * stackCount
+        mean = stackResiduals(stackSum, stackCount, numStacked, 0.1)
+        np.testing.assert_array_equal(np.isfinite(mean), [[True, True], [False, False]])
+        self.assertFloatsAlmostEqual(mean[np.isfinite(mean)], 0.5, atol=1.0e-12)
+        # Without a minimum fraction, only pixels that are never unmasked are NaN
+        mean = stackResiduals(stackSum, stackCount, numStacked, 0.0)
+        np.testing.assert_array_equal(np.isfinite(mean), [[True, True], [True, False]])
 
 
 class NeighborMaskParametersTestCase(lsst.utils.tests.TestCase):
