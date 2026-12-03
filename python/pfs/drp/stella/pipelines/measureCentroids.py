@@ -1,4 +1,5 @@
 import lsstDebug
+from lsst.afw.detection import Psf
 from lsst.afw.display import Display
 from lsst.afw.image import ExposureF, Mask
 from lsst.pex.config import ConfigurableField, Field
@@ -51,6 +52,15 @@ class MeasureCentroidsConnections(
         dimensions=("instrument", "arm", "spectrograph"),
         isCalibration=True,
     )
+    psf = PrerequisiteConnection(
+        name="imagePsf",
+        doc="PSF model, for correcting trace centroids to the frame of the line peaks",
+        storageClass="Psf",
+        dimensions=("instrument", "arm", "spectrograph"),
+        isCalibration=True,
+        multiple=True,  # So it can be optional
+        minimum=0,
+    )
 
     centroids = OutputConnection(
         name="centroids",
@@ -66,6 +76,29 @@ class MeasureCentroidsConnections(
             return
         if not self.config.doApplyCrMask:
             self.prerequisiteInputs.remove("crMask")
+        if not self.config.centroidTraces.doCorrectPsf:
+            self.prerequisiteInputs.remove("psf")
+
+
+def getOptionalPsf(inputs: dict) -> Psf | None:
+    """Get the optional PSF model from the inputs
+
+    The ``psf`` connection is ``multiple`` so that it can be optional.
+
+    Parameters
+    ----------
+    inputs : `dict`
+        Inputs read from the butler; modified in-place.
+
+    Returns
+    -------
+    psf : `lsst.afw.detection.Psf` or `None`
+        PSF model, or `None` if not available.
+    """
+    psfs = inputs.pop("psf", None) or []
+    if len(psfs) > 1:
+        raise RuntimeError(f"Expected at most one PSF model; got {len(psfs)}")
+    return psfs[0] if psfs else None
 
 
 class MeasureCentroidsConfig(PipelineTaskConfig, pipelineConnections=MeasureCentroidsConnections):
@@ -101,6 +134,7 @@ class MeasureCentroidsTask(PipelineTask):
     ):
         inputs = butler.get(inputRefs)
         inputs["detectorMap"] = inputs.pop("calibDetectorMap")
+        inputs["psf"] = getOptionalPsf(inputs)
 
         arm = inputRefs.exposure.dataId.arm.name
         assert arm in ("b", "r", "n", "m")
@@ -116,6 +150,7 @@ class MeasureCentroidsTask(PipelineTask):
         detectorMap: DetectorMap,
         arm: str | None = None,
         crMask: Mask | None = None,
+        psf: Psf | None = None,
     ):
         """Measure (both line and trace) centroids on an exposure
 
@@ -131,6 +166,9 @@ class MeasureCentroidsTask(PipelineTask):
             Spectrograph arm in use (``b``, ``r``, ``n``, ``m``).
         crMask : `Mask`, optional
             Cosmic-ray mask.
+        psf : `lsst.afw.detection.Psf`, optional
+            PSF model, for correcting trace centroids to the frame of the line
+            peaks.
 
         Returns
         -------
@@ -146,7 +184,9 @@ class MeasureCentroidsTask(PipelineTask):
         refLines = self.readLineList.run(detectorMap, exposure.getMetadata(), arm=arm)
         lines = self.centroidLines.run(exposure, refLines, detectorMap, pfsConfig, seed=exposure.visitInfo.id)
         if self.config.doForceTraces or not lines:
-            traces = self.centroidTraces.run(exposure, detectorMap, pfsConfig)
+            traces = self.centroidTraces.run(
+                exposure, detectorMap, pfsConfig, psf=psf, lineConfig=self.config.centroidLines
+            )
             lines.extend(traces)
         return Struct(exposure=exposure, refLines=refLines, centroids=lines)
 
@@ -189,6 +229,7 @@ class MeasureDetectorMapTask(MeasureCentroidsTask):
     ):
         inputs = butler.get(inputRefs)
         inputs["detectorMap"] = inputs.pop("calibDetectorMap")
+        inputs["psf"] = getOptionalPsf(inputs)
 
         arm = inputRefs.exposure.dataId.arm.name
         assert arm in ("b", "r", "n", "m")
@@ -205,6 +246,7 @@ class MeasureDetectorMapTask(MeasureCentroidsTask):
         detectorMap: DetectorMap,
         arm: str,
         crMask: Mask | None = None,
+        psf: Psf | None = None,
     ):
         """Measure centroids on a single exposure and adjust the detectorMap
 
@@ -220,6 +262,9 @@ class MeasureDetectorMapTask(MeasureCentroidsTask):
             Spectrograph arm in use (``b``, ``r``, ``n``, ``m``).
         crMask : `Mask`, optional
             Cosmic-ray mask.
+        psf : `lsst.afw.detection.Psf`, optional
+            PSF model, for correcting trace centroids to the frame of the line
+            peaks.
 
         Returns
         -------
@@ -230,7 +275,7 @@ class MeasureDetectorMapTask(MeasureCentroidsTask):
         detectorMap : `DetectorMap`
             Adjusted mapping of fiberId,wavelength to x,y.
         """
-        data = super().run(exposure, pfsConfig, detectorMap, arm=arm, crMask=crMask)
+        data = super().run(exposure, pfsConfig, detectorMap, arm=arm, crMask=crMask, psf=psf)
 
         if self.debugInfo.detectorMap:
             display = Display(frame=1)
