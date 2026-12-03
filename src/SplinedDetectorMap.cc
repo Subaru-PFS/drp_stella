@@ -177,6 +177,9 @@ void SplinedDetectorMap::setWavelength(
 
 
 void SplinedDetectorMap::_set_xToFiberId() {
+    if (getNumFibers() == 0) {
+        throw LSST_EXCEPT(lsst::pex::exceptions::LengthError, "SplinedDetectorMap requires at least one fiber");
+    }
     int const iy = getBBox().getHeight()/2;
 
     double lastCenter = -1e30;            // center of the last fibre we passed scanning to the right
