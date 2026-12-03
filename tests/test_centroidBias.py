@@ -3,11 +3,22 @@ import numpy as np
 import lsst.utils.tests
 
 from lsst.afw.detection import GaussianPsf
-from lsst.afw.image import ImageD
+from lsst.afw.image import ImageD, ImageF, MaskedImageF, makeExposure
 from lsst.afw.math import FixedKernel
+from lsst.geom import Point2D
+from lsst.meas.algorithms import KernelPsf
 
-from pfs.drp.stella.centroidBias import calculatePeakToCentroidBias
+from pfs.drp.stella.centroidBias import (
+    TracePeakCorrection,
+    calculatePeakToCentroidBias,
+    calculatePsfPeakOffsets,
+    makeFiberRowGrid,
+)
+from pfs.drp.stella.centroidLines import CentroidLinesConfig
+from pfs.drp.stella.centroidTraces import CentroidTracesTask
+from pfs.drp.stella.synthetic import SyntheticConfig, makeSyntheticDetectorMap
 from pfs.drp.stella.tests import runTests
+from pfs.drp.stella.utils.psf import makeGaussianPsf
 
 
 class PsfBiasTestCase(lsst.utils.tests.TestCase):
@@ -92,8 +103,10 @@ class PsfBiasTestCase(lsst.utils.tests.TestCase):
         halfWidth = 8
         shift = 6  # Larger than peakSearch
         array = self.makeAsymmetricKernel(halfWidth)
-        shifted = np.zeros((2*halfWidth + 1 + 2*shift, 2*halfWidth + 1))
-        shifted[2*shift:, :] = array  # Kernel center is now offset by +shift in y: shifts the PSF by -shift
+        shifted = np.zeros((2 * halfWidth + 1 + 2 * shift, 2 * halfWidth + 1))
+        shifted[2 * shift :, :] = (
+            array  # Kernel center is now offset by +shift in y: shifts the PSF by -shift
+        )
 
         psf = GaussianPsf(25, 25, 1.5)
         x = np.array([100.0, 200.3])
@@ -128,6 +141,209 @@ class PsfBiasTestCase(lsst.utils.tests.TestCase):
             calculatePeakToCentroidBias(psf, x, y, kernel=array)  # Not an lsst.afw.math.Kernel
         with self.assertRaises(ValueError):
             calculatePeakToCentroidBias(psf, x, y, kernel=self.makeKernel(array[:-1, :-1]))  # Even size
+
+
+def makeSkewedPsf(
+    halfWidth: int = 10,
+    sigma: float = 1.2,
+    wingAmplitude: float = 0.15,
+    wingSigma: float = 1.5,
+    wingX: float = 2.5,
+    wingY: float = 3.0,
+) -> KernelPsf:
+    """Make a PSF whose asymmetry in x differs between rows
+
+    The wing is offset in both x and y, so it barely affects the peak of the
+    2D image (as measured for lines), but it is added to the core when the PSF
+    is collapsed in y (as for traces).
+    """
+    offset = np.arange(-halfWidth, halfWidth + 1)
+    xx, yy = np.meshgrid(offset, offset)
+    array = np.exp(-0.5 * (xx**2 + yy**2) / sigma**2)
+    array += wingAmplitude * np.exp(-0.5 * ((xx - wingX) ** 2 + (yy - wingY) ** 2) / wingSigma**2)
+    array /= array.sum()
+    image = ImageD(array.shape[1], array.shape[0])
+    image.array[:] = array
+    return KernelPsf(FixedKernel(image))
+
+
+class PsfPeakOffsetsTestCase(lsst.utils.tests.TestCase):
+    """Tests of `pfs.drp.stella.centroidBias.calculatePsfPeakOffsets`"""
+
+    def testGaussian(self):
+        """For a symmetric Gaussian PSF, there are no offsets"""
+        psf = GaussianPsf(25, 25, 1.3)
+        x = np.array([100.0, 200.0, 300.0])
+        y = np.array([150.0, 250.0, 50.0])
+        offsets = calculatePsfPeakOffsets(psf, x, y)
+        for name in ("xLineBias", "yLineBias", "xTraceBias", "traceToLineX"):
+            self.assertFloatsAlmostEqual(getattr(offsets, name), 0.0, atol=1.0e-6, msg=name)
+        self.assertFloatsAlmostEqual(offsets.xCentroid, x, atol=1.0e-6)
+        self.assertFloatsAlmostEqual(offsets.yCentroid, y, atol=1.0e-6)
+
+        # The line bias is the same as from calculatePeakToCentroidBias
+        x = np.array([100.3, 200.7])
+        y = np.array([150.2, 250.6])
+        offsets = calculatePsfPeakOffsets(psf, x, y)
+        xBias, yBias = calculatePeakToCentroidBias(psf, x, y)
+        self.assertFloatsEqual(offsets.xLineBias, xBias)
+        self.assertFloatsEqual(offsets.yLineBias, yBias)
+        self.assertTrue(np.all(np.abs(offsets.traceToLineX) < 0.02))
+
+    def testMatchesCentroidTraces(self):
+        """The predicted trace peak matches CentroidTracesTask on a continuum
+
+        We render a continuum from a skewed PSF (by adding the PSF at
+        finely-spaced positions along the trace), and measure it with
+        `CentroidTracesTask`.
+        """
+        psf = makeSkewedPsf()
+        config = SyntheticConfig()
+        config.width = 180
+        config.height = 100
+        config.separation = 60
+        config.slope = 0.0
+        detMap = makeSyntheticDetectorMap(config)
+        self.assertEqual(len(detMap), 1)
+        fiberId = int(detMap.fiberId[0])
+
+        flux = 1.0e4
+        step = 0.25
+        image = ImageF(config.width, config.height)
+        bbox = image.getBBox()
+        for yy in np.arange(-20, config.height + 20, step):
+            stamp = psf.computeImage(Point2D(detMap.getXCenter(fiberId, float(yy)), yy))
+            overlap = stamp.getBBox()
+            overlap.clip(bbox)
+            if not overlap.isEmpty():
+                image[overlap].array += step * flux * stamp[overlap].array
+        maskedImage = MaskedImageF(image)
+        maskedImage.variance.array[:] = np.maximum(image.array, 1.0)
+        task = CentroidTracesTask()
+        lines = task.run(makeExposure(maskedImage), detMap)
+        self.assertGreater(len(lines), 50)
+        measured = np.median(lines.x)
+
+        xx = detMap.getXCenter(fiberId, 50.0)
+        offsets = calculatePsfPeakOffsets(psf, np.array([xx]), np.array([50.0]))
+        predicted = offsets.xCentroid[0] + offsets.xTraceBias[0]
+        self.assertFloatsAlmostEqual(measured, predicted, atol=1.0e-3)
+
+        # The skewed PSF has a significant difference between the line and trace peaks. The wing is at
+        # +x, and it pulls the trace peak more than the line peak.
+        self.assertLess(offsets.traceToLineX[0], -0.05)
+        self.assertFloatsAlmostEqual(
+            offsets.traceToLineX, offsets.xLineBias - offsets.xTraceBias, atol=1.0e-12
+        )
+
+        # With the PSF, CentroidTracesTask corrects the traces to the frame of the line peaks. We use the
+        # same line centroider configuration as CentroidTracesTask (CentroidLinesConfig defaults).
+        lineConfig = CentroidLinesConfig()
+        offsets = calculatePsfPeakOffsets(
+            psf,
+            np.array([xx]),
+            np.array([50.0]),
+            footprintHeight=lineConfig.footprintHeight,
+            footprintWidth=lineConfig.footprintWidth,
+            centroidControl=lineConfig.centroider.makeControl(),
+            centroidPsf=makeGaussianPsf(lineConfig.fwhm, lineConfig.kernelSize),
+            peakSearch=lineConfig.peakSearch,
+        )
+        task.config.psfNumRows = 5
+        corrected = task.run(makeExposure(maskedImage), detMap, psf=psf)
+        self.assertEqual(len(corrected), len(lines))
+        # The correction preserves the column type (x,y arrays must be of the same type for C++ functions)
+        self.assertEqual(corrected.x.dtype, lines.x.dtype)
+        self.assertEqual(corrected.x.dtype, corrected.y.dtype)
+        self.assertFloatsAlmostEqual(corrected.x - lines.x, offsets.traceToLineX[0], atol=2.0e-3)
+        self.assertFloatsAlmostEqual(
+            np.median(corrected.x), offsets.xCentroid[0] + offsets.xLineBias[0], atol=2.0e-3
+        )
+
+        # Without correction
+        task.config.doCorrectPsf = False
+        uncorrected = task.run(makeExposure(maskedImage), detMap, psf=psf)
+        self.assertFloatsEqual(uncorrected.x, lines.x)
+
+    def testNonFinite(self):
+        """Non-finite positions give NaN"""
+        psf = GaussianPsf(25, 25, 1.3)
+        offsets = calculatePsfPeakOffsets(psf, np.array([np.nan, 100.0]), np.array([100.0, 100.0]))
+        self.assertTrue(np.isnan(offsets.traceToLineX[0]))
+        self.assertTrue(np.isfinite(offsets.traceToLineX[1]))
+        offsets = calculatePsfPeakOffsets(psf, np.array([]), np.array([]))
+        self.assertEqual(len(offsets.traceToLineX), 0)
+
+
+class TracePeakCorrectionTestCase(lsst.utils.tests.TestCase):
+    """Tests of `pfs.drp.stella.centroidBias.TracePeakCorrection`"""
+
+    def setUp(self):
+        self.fiberId = np.array([1, 11, 21, 51])
+        self.rows = np.linspace(10.0, 1990.0, 10)
+
+    def function(self, fiberId, row):
+        """Linear in fiberId and cubic in row: reproduced by the interpolation"""
+        rr = row / 2000.0
+        return 0.01 + 1.0e-3 * fiberId + 0.02 * rr - 0.03 * rr**2 + 0.01 * rr**3
+
+    def testInterpolation(self):
+        """Interpolation reproduces a function that is linear/cubic"""
+        fiberGrid, rowGrid = np.meshgrid(self.fiberId, self.rows, indexing="ij")
+        correction = TracePeakCorrection(self.fiberId, self.rows, self.function(fiberGrid, rowGrid))
+        rng = np.random.RandomState(12345)
+        fiberId = rng.randint(1, 52, size=100)
+        row = rng.uniform(10.0, 1990.0, size=100)
+        self.assertFloatsAlmostEqual(correction(fiberId, row), self.function(fiberId, row), atol=1.0e-10)
+
+        # Beyond the grid, we use the value at the edge
+        self.assertFloatsAlmostEqual(correction(100, 1000.0), self.function(51, 1000.0), atol=1.0e-10)
+        self.assertFloatsAlmostEqual(correction(11, 0.0), self.function(11, 10.0), atol=1.0e-10)
+
+        # Broadcasting
+        self.assertEqual(correction(np.array([1, 11]), 500.0).shape, (2,))
+        self.assertEqual(correction(np.array([[1, 11]]), np.array([[500.0, 600.0]])).shape, (1, 2))
+
+    def testFill(self):
+        """Non-finite values are filled"""
+        fiberGrid, rowGrid = np.meshgrid(self.fiberId, self.rows, indexing="ij")
+        dx = self.function(fiberGrid, rowGrid)
+        dx[1, :] = np.nan  # A whole fiber: interpolated linearly between fibers
+        dx[2, 0] = np.nan  # End of a fiber: nearest value
+        dx[3, 4] = np.nan  # Middle of a fiber: linear interpolation in row
+        correction = TracePeakCorrection(self.fiberId, self.rows, dx)
+        # Fiber 11 is interpolated from fibers 1 and 21, so skip the first row (filled for fiber 21)
+        self.assertFloatsAlmostEqual(
+            correction(11, self.rows[1:]), self.function(11, self.rows[1:]), atol=1.0e-10
+        )
+        self.assertFloatsAlmostEqual(correction(21, self.rows[0]), dx[2, 1], atol=1.0e-10)
+        self.assertFloatsAlmostEqual(correction(51, self.rows[4]), 0.5 * (dx[3, 3] + dx[3, 5]), atol=1.0e-10)
+
+        with self.assertRaises(RuntimeError):
+            TracePeakCorrection(self.fiberId, self.rows, np.full_like(dx, np.nan))
+        with self.assertRaises(ValueError):
+            TracePeakCorrection(self.fiberId, self.rows, dx[:, :-1])
+
+    def testFromPsf(self):
+        """Construction from a PSF model"""
+        psf = makeSkewedPsf()
+        config = SyntheticConfig()
+        config.width = 300
+        config.height = 200
+        detMap = makeSyntheticDetectorMap(config)
+        correction = TracePeakCorrection.fromPsf(psf, detMap, numFibers=3, numRows=5, margin=20)
+        self.assertEqual(len(correction.fiberId), 3)
+        self.assertEqual(len(correction.rows), 5)
+        # The PSF doesn't vary, so neither does the correction, except for the sub-pixel phase
+        expected = calculatePsfPeakOffsets(psf, np.array([100.0]), np.array([100.0])).traceToLineX[0]
+        values = correction(detMap.fiberId, 100.0)
+        self.assertFloatsAlmostEqual(values, expected, atol=0.02)
+
+        grid = makeFiberRowGrid(detMap, 3, 5, 20, roundRows=True)
+        self.assertFloatsEqual(grid.fiberId, correction.fiberId)
+        self.assertFloatsEqual(grid.rows, correction.rows)
+        self.assertEqual(grid.xx.shape, (3, 5))
+        self.assertFloatsAlmostEqual(grid.xx[:, 0], detMap.getXCenter(grid.fiberId, np.full(3, grid.rows[0])))
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

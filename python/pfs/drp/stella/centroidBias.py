@@ -1,20 +1,31 @@
+import warnings
+from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import numpy as np
-import scipy.signal
+import scipy.interpolate
 
 import lsst.afw.math as afwMath
 from lsst.afw.detection import Psf
-from lsst.afw.image import ExposureF, ImageD, MaskedImageF, PARENT
+from lsst.afw.image import ExposureF, MaskedImageF, PARENT
 from lsst.afw.table import SourceCatalog, SourceTable
 from lsst.geom import Box2D, Box2I, Extent2I, Point2D, Point2I
 from lsst.meas.base import SdssCentroidAlgorithm, SdssCentroidControl
+from lsst.pipe.base import Struct
 
+from .convolvedPsf import correlateWithKernel
+from .DetectorMapContinued import DetectorMap
 from .images import calculateCentroid
 from .makeFootprint import makeFootprint
-from .utils.psf import CENTROID_FWHM, makeGaussianPsf
+from .traces import TracePeak, centroidPeak
+from .utils.psf import CENTROID_FWHM, fwhmToSigma, makeGaussianPsf
 
-__all__ = ("calculatePeakToCentroidBias",)
+__all__ = (
+    "calculatePeakToCentroidBias",
+    "calculatePsfPeakOffsets",
+    "makeFiberRowGrid",
+    "TracePeakCorrection",
+)
 
 
 def calculatePeakToCentroidBias(
@@ -133,11 +144,242 @@ def calculatePeakToCentroidBias(
     same truncation a real source near a detector edge would suffer), so
     the bias is still meaningful, if based on less information.
     """
+    offsets = _measurePsfPeaks(
+        psf,
+        x,
+        y,
+        kernel=kernel,
+        footprintHeight=footprintHeight,
+        footprintWidth=footprintWidth,
+        centroidControl=centroidControl,
+        allowSubPixels=allowSubPixels,
+        centroidPsf=centroidPsf,
+        peakSearch=peakSearch,
+        doTrace=False,
+    )
+    return offsets.xLineBias, offsets.yLineBias
+
+
+def calculatePsfPeakOffsets(
+    psf: Psf,
+    x: np.ndarray,
+    y: np.ndarray,
+    kernel: Optional[afwMath.Kernel] = None,
+    footprintHeight: int = 11,
+    footprintWidth: float = 3.0,
+    centroidControl: Optional[SdssCentroidControl] = None,
+    allowSubPixels: bool = True,
+    centroidPsf: Optional[Psf] = None,
+    peakSearch: int = 2,
+    traceFwhm: float = CENTROID_FWHM,
+    traceExtent: float = 3.0,
+    traceAmpAst4: float = 1.33,
+) -> Struct:
+    """Calculate the offsets of the line and trace peaks from the centroid
+
+    The arc-line centroider (`pfs.drp.stella.centroidLines.CentroidLinesTask`)
+    measures the peak of the 2D image of a line, after smoothing in 2D. The
+    trace centroider (`pfs.drp.stella.centroidTraces.CentroidTracesTask`)
+    measures the peak of a single row of a continuum (i.e., the PSF summed
+    over y), after smoothing in x only (``pfs.drp.stella.traces.centroidPeak``).
+    When the PSF's asymmetry in x varies with y, the two peaks differ, and the
+    difference varies over the detector with the PSF. Because detectorMaps
+    are referenced to the line peaks, trace positions need to be corrected
+    by ``traceToLineX`` (line peak minus trace peak) before being combined
+    with line positions.
+
+    The trace peak is measured on the y-collapsed realization of the PSF at
+    each position. This neglects the slope of the trace (the PSFs of a
+    continuum at neighboring rows are offset in x by the slope), the
+    variation of the PSF over its own height, and the light of neighboring
+    fibers.
+
+    Parameters
+    ----------
+    psf : `lsst.afw.detection.Psf`
+        Point-spread function to evaluate.
+    x, y : `numpy.ndarray`
+        Nominated positions (pixels) at which to calculate the offsets.
+    kernel : `lsst.afw.math.Kernel`, optional
+        Spatially varying PSF-matching kernel to apply to the realized PSF;
+        see `calculatePeakToCentroidBias`.
+    footprintHeight, footprintWidth, centroidControl, allowSubPixels, \
+    centroidPsf, peakSearch
+        Parameters for measuring the line peak; see
+        `calculatePeakToCentroidBias`.
+    traceFwhm : `float`
+        FWHM (pixels) of the Gaussian used to smooth the trace in x; should
+        match `pfs.drp.stella.centroidTraces.CentroidTracesConfig.fwhmCol`.
+    traceExtent : `float`
+        Extent of the trace smoothing kernel, relative to its sigma; matches
+        the default of ``pfs.drp.stella.traces.centroidPeak``.
+    traceAmpAst4 : `float`
+        Amplitude of the quartic correction for the trace peak; matches the
+        default of ``pfs.drp.stella.traces.centroidPeak``.
+
+    Returns
+    -------
+    xLineBias, yLineBias : `numpy.ndarray` of `float`
+        Line peak minus centroid (pixels).
+    xTraceBias : `numpy.ndarray` of `float`
+        Trace peak minus centroid in x (pixels).
+    traceToLineX : `numpy.ndarray` of `float`
+        Line peak minus trace peak in x (pixels): the correction to add to a
+        trace position to put it in the frame of the line peaks.
+    xCentroid, yCentroid : `numpy.ndarray` of `float`
+        Centroid (flux-weighted first moment) of the realized PSF (pixels).
+
+    Values are NaN where they could not be measured.
+    """
+    offsets = _measurePsfPeaks(
+        psf,
+        x,
+        y,
+        kernel=kernel,
+        footprintHeight=footprintHeight,
+        footprintWidth=footprintWidth,
+        centroidControl=centroidControl,
+        allowSubPixels=allowSubPixels,
+        centroidPsf=centroidPsf,
+        peakSearch=peakSearch,
+        doTrace=True,
+        traceSigma=fwhmToSigma(traceFwhm),
+        traceExtent=traceExtent,
+        traceAmpAst4=traceAmpAst4,
+    )
+    offsets.traceToLineX = offsets.xLineBias - offsets.xTraceBias
+    return offsets
+
+
+def _realizePsf(psf: Psf, xPos: float, yPos: float, kernel: Optional[afwMath.Kernel] = None):
+    """Realize the PSF at a position, optionally convolved by a kernel
+
+    Parameters
+    ----------
+    psf : `lsst.afw.detection.Psf`
+        Point-spread function to evaluate.
+    xPos, yPos : `float`
+        Position at which to realize the PSF.
+    kernel : `lsst.afw.math.Kernel`, optional
+        Kernel to apply (as a correlation, following `lsst.afw.math.convolve`).
+
+    Returns
+    -------
+    model : `lsst.afw.image.Image`
+        Realized PSF, in the parent frame.
+    """
+    model = psf.computeImage(Point2D(xPos, yPos))
+    if kernel is None:
+        return model
+    # Use the "full" correlation, so it doesn't truncate the model, which would bias its centroid (the
+    # kernel's first moment is calculated over the full kernel).
+    return correlateWithKernel(model, kernel, Point2D(xPos, yPos))
+
+
+def _measureTracePeak(
+    model,
+    xStart: float,
+    peakSearch: int,
+    sigma: float,
+    extent: float,
+    ampAst4: float,
+) -> float:
+    """Measure the trace peak of a realized PSF
+
+    The PSF is collapsed in y to a single row, and the peak of that row is
+    measured with ``pfs.drp.stella.traces.centroidPeak``, as
+    `pfs.drp.stella.centroidTraces.CentroidTracesTask` does for a row of a
+    continuum.
+
+    Parameters
+    ----------
+    model : `lsst.afw.image.Image`
+        Realized PSF, in the parent frame.
+    xStart : `float`
+        Position (parent frame) about which to search for the peak pixel.
+    peakSearch : `int`
+        Half-size (pixels) of the search for the peak pixel.
+    sigma : `float`
+        Gaussian sigma (pixels) for smoothing in x.
+    extent : `float`
+        Extent of the smoothing kernel, relative to ``sigma``.
+    ampAst4 : `float`
+        Amplitude of the quartic correction.
+
+    Returns
+    -------
+    xPeak : `float`
+        Trace peak position (parent frame), or NaN if it couldn't be measured.
+    """
+    row = model.array.astype(float).sum(axis=0)
+    # Pad with zeros, so the smoothing isn't truncated by the edge of the realization
+    padding = int(sigma * extent + 0.5) + 2
+    width = len(row) + 2 * padding
+    image = MaskedImageF(width, 1)
+    image.image.array[0, padding : padding + len(row)] = row
+    image.variance.array[:] = 1.0  # arbitrary, finite: feeds only the (unused) error estimate
+    image.mask.array[:] = 0
+    offset = model.getBBox().getMinX() - padding  # parent = local + offset
+
+    center = int(round(xStart)) - offset
+    low = max(0, center - peakSearch)
+    high = min(width - 1, center + peakSearch)
+    if high < low:
+        return np.nan
+    start = low + int(np.argmax(image.image.array[0, low : high + 1]))
+    peak = TracePeak(0, 0, float(start), width - 1)
+    centroidPeak(peak, image, sigma, 0, extent, ampAst4)
+    return peak.peak + offset
+
+
+def _measurePsfPeaks(
+    psf: Psf,
+    x: np.ndarray,
+    y: np.ndarray,
+    kernel: Optional[afwMath.Kernel] = None,
+    footprintHeight: int = 11,
+    footprintWidth: float = 3.0,
+    centroidControl: Optional[SdssCentroidControl] = None,
+    allowSubPixels: bool = True,
+    centroidPsf: Optional[Psf] = None,
+    peakSearch: int = 2,
+    doTrace: bool = False,
+    traceSigma: float = fwhmToSigma(CENTROID_FWHM),
+    traceExtent: float = 3.0,
+    traceAmpAst4: float = 1.33,
+) -> Struct:
+    """Measure the line (and, optionally, trace) peaks of a realized PSF
+
+    This is the implementation of `calculatePeakToCentroidBias` and
+    `calculatePsfPeakOffsets`; see those for details of the parameters.
+
+    Returns
+    -------
+    xLineBias, yLineBias : `numpy.ndarray` of `float`
+        Line peak minus centroid (pixels).
+    xTraceBias : `numpy.ndarray` of `float`
+        Trace peak minus centroid in x (pixels); all NaN unless ``doTrace``.
+    xCentroid, yCentroid : `numpy.ndarray` of `float`
+        Centroid of the realized PSF (pixels).
+    """
     if len(x) != len(y):
         raise ValueError(f"x and y must have the same length; got {len(x)} and {len(y)}")
-    if len(x) == 0:
-        return np.array([]), np.array([])
+    numPoints = len(x)
+    result = Struct(
+        xLineBias=np.full(numPoints, np.nan),
+        yLineBias=np.full(numPoints, np.nan),
+        xTraceBias=np.full(numPoints, np.nan),
+        xCentroid=np.full(numPoints, np.nan),
+        yCentroid=np.full(numPoints, np.nan),
+    )
+    if numPoints == 0:
+        return result
     good = np.isfinite(x) & np.isfinite(y)
+    if not np.any(good):
+        return result
+
+    if kernel is not None and not isinstance(kernel, afwMath.Kernel):
+        raise TypeError(f"kernel must be an lsst.afw.math.Kernel; got {type(kernel)}")
 
     if centroidControl is None:
         centroidControl = SdssCentroidControl()
@@ -147,13 +389,11 @@ def calculatePeakToCentroidBias(
     centroidAlgorithm = SdssCentroidAlgorithm(centroidControl, "centroid", schema)
     schema.getAliasMap().set("slot_Centroid", "centroid")
 
-    if kernel is not None and not isinstance(kernel, afwMath.Kernel):
-        raise TypeError(f"kernel must be an lsst.afw.math.Kernel; got {type(kernel)}")
-
     # Margin (beyond the PSF's own kernel footprint) that SdssCentroidAlgorithm's internal
-    # smoothing needs around each position; estimated once, from the first position, on the
+    # smoothing needs around each position; estimated once, from the first good position, on the
     # assumption that the PSF's kernel footprint size does not vary drastically across the field.
-    stampBBox = psf.computeImage(Point2D(float(x[0]), float(y[0]))).getBBox()
+    first = int(np.argmax(good))
+    stampBBox = psf.computeImage(Point2D(float(x[first]), float(y[first]))).getBBox()
     margin = max(stampBBox.getWidth(), stampBBox.getHeight())  # one more full kernel-width of padding
     if kernel is not None:
         margin += max(kernel.getWidth(), kernel.getHeight()) // 2
@@ -171,28 +411,11 @@ def calculatePeakToCentroidBias(
     exposure = ExposureF(working)
     exposure.setPsf(centroidPsf)
 
-    xBias = np.full(len(x), np.nan)
-    yBias = np.full(len(y), np.nan)
     for index, (xPos, yPos, gg) in enumerate(zip(x, y, good)):
         if not gg:
             continue
         xPos, yPos = (float(xPos), float(yPos)) if allowSubPixels else (round(xPos), round(yPos))
-        model = psf.computeImage(Point2D(xPos, yPos))
-
-        if kernel is not None:
-            # Use the "full" mode, so the convolution doesn't truncate the model, which would bias its
-            # centroid (the kernel's first moment is calculated over the full kernel).
-            kernelImage = ImageD(kernel.getDimensions())
-            kernel.computeImage(kernelImage, False, xPos, yPos)
-            kernelArray = kernelImage.array
-            if any(size % 2 == 0 for size in kernelArray.shape):
-                raise ValueError(f"Kernel dimensions must be odd; got {kernelArray.shape}")
-            convolvedBBox = model.getBBox()
-            convolvedBBox.grow(Extent2I(kernelArray.shape[1] // 2, kernelArray.shape[0] // 2))
-            convolved = ImageD(convolvedBBox)
-            # lsst.afw.math.convolve is actually a correlation
-            convolved.array[:] = scipy.signal.correlate2d(model.array, kernelArray, mode="full")
-            model = convolved
+        model = _realizePsf(psf, xPos, yPos, kernel)
 
         # A position close to the working image's edge may have its PSF realization extend past
         # it; crop to the overlap so both measurements below see consistent (if incomplete) data.
@@ -206,6 +429,8 @@ def calculatePeakToCentroidBias(
             continue  # e.g., kernel sums to zero here
         if not Box2D(modelBBox).contains(Point2D(centroid.x, centroid.y)):
             continue  # e.g., kernel sum is close to zero, so the centroid is meaningless
+        result.xCentroid[index] = centroid.x
+        result.yCentroid[index] = centroid.y
 
         paddedBBox = Box2I(modelBBox)
         paddedBBox.grow(margin)
@@ -232,7 +457,225 @@ def calculatePeakToCentroidBias(
         )
         centroidAlgorithm.measure(source, exposure)
 
-        xBias[index] = source["centroid_x"] - centroid.x
-        yBias[index] = source["centroid_y"] - centroid.y
+        result.xLineBias[index] = source["centroid_x"] - centroid.x
+        result.yLineBias[index] = source["centroid_y"] - centroid.y
 
-    return xBias, yBias
+        if doTrace:
+            xTrace = _measureTracePeak(
+                croppedModel, centroid.x, peakSearch, traceSigma, traceExtent, traceAmpAst4
+            )
+            result.xTraceBias[index] = xTrace - centroid.x
+
+    return result
+
+
+def makeFiberRowGrid(
+    detectorMap: DetectorMap,
+    numFibers: int,
+    numRows: int,
+    margin: int,
+    fiberId: Optional[np.ndarray] = None,
+    roundRows: bool = False,
+) -> Struct:
+    """Make a grid of fibers and rows covering the detector
+
+    Parameters
+    ----------
+    detectorMap : `pfs.drp.stella.DetectorMap`
+        Mapping from fiberId,wavelength to x,y.
+    numFibers : `int`
+        Maximum number of fibers in the grid. The fibers are evenly spaced in
+        index, and include the first and last.
+    numRows : `int`
+        Number of rows in the grid.
+    margin : `int`
+        Margin (pixels) from the top and bottom of the detector.
+    fiberId : `numpy.ndarray` of `int`, optional
+        Fibers from which to select (sorted). Defaults to all fibers in the
+        ``detectorMap``.
+    roundRows : `bool`, optional
+        Round the rows to integers (removing duplicates)?
+
+    Returns
+    -------
+    fiberId : `numpy.ndarray` of `int`, shape ``(F,)``
+        Fibers in the grid.
+    rows : `numpy.ndarray` of `float`, shape ``(R,)``
+        Rows in the grid.
+    xx : `numpy.ndarray` of `float`, shape ``(F, R)``
+        Trace position of each fiber at each row. NaN where the trace is
+        off the detector.
+    """
+    allFiberId = np.sort(np.asarray(detectorMap.fiberId if fiberId is None else fiberId, dtype=np.int32))
+    numFibers = min(numFibers, len(allFiberId))
+    fiberIndices = np.unique(np.linspace(0, len(allFiberId) - 1, numFibers).round().astype(int))
+    gridFiberId = allFiberId[fiberIndices]
+    bbox = detectorMap.bbox
+    rows = np.linspace(bbox.getMinY() + margin, bbox.getMaxY() - margin, numRows)
+    if roundRows:
+        rows = np.unique(np.round(rows))
+    fiberGrid, rowGrid = np.meshgrid(gridFiberId, rows, indexing="ij")
+    xx = detectorMap.getXCenter(fiberGrid.flatten(), rowGrid.flatten().astype(float)).reshape(fiberGrid.shape)
+    with np.errstate(invalid="ignore"):
+        xx[~((xx >= bbox.getMinX()) & (xx <= bbox.getMaxX()))] = np.nan
+    return Struct(fiberId=gridFiberId, rows=rows, xx=xx)
+
+
+@dataclass
+class TracePeakCorrection:
+    """Correction to trace positions for the difference from the line peaks
+
+    The correction (line peak minus trace peak, in x) is calculated from a PSF
+    model on a grid of fibers and rows (see `calculatePsfPeakOffsets`), and
+    interpolated: cubic spline in row, linear in fiberId. Outside the grid,
+    the value at the nearest edge of the grid is used.
+
+    Parameters
+    ----------
+    fiberId : `numpy.ndarray` of `int`, shape ``(F,)``
+        Fibers in the grid (sorted).
+    rows : `numpy.ndarray` of `float`, shape ``(R,)``
+        Rows in the grid (sorted).
+    dx : `numpy.ndarray` of `float`, shape ``(F, R)``
+        Correction (pixels) to add to trace positions: line peak minus trace
+        peak. May contain NaNs, which are filled by interpolation.
+    """
+
+    fiberId: np.ndarray
+    rows: np.ndarray
+    dx: np.ndarray
+
+    def __post_init__(self):
+        self.fiberId = np.asarray(self.fiberId, dtype=int)
+        self.rows = np.asarray(self.rows, dtype=float)
+        self.dx = np.asarray(self.dx, dtype=float)
+        if self.dx.shape != (len(self.fiberId), len(self.rows)):
+            raise ValueError(
+                f"Shape mismatch: dx is {self.dx.shape}; expected ({len(self.fiberId)}, {len(self.rows)})"
+            )
+        if len(self.rows) < 4:
+            raise ValueError(f"Need at least 4 rows for cubic interpolation; got {len(self.rows)}")
+        filled = self._fill(self.dx)
+        if len(self.fiberId) == 1:
+            # Duplicate the single fiber, so we can interpolate (trivially) in fiberId
+            fiberId = np.array([self.fiberId[0] - 0.5, self.fiberId[0] + 0.5])
+            filled = np.concatenate([filled, filled])
+        else:
+            fiberId = self.fiberId.astype(float)
+        self._spline = scipy.interpolate.RectBivariateSpline(fiberId, self.rows, filled, kx=1, ky=3, s=0)
+        self._fiberRange = (fiberId[0], fiberId[-1])
+
+    def _fill(self, dx: np.ndarray) -> np.ndarray:
+        """Fill non-finite values by interpolation
+
+        Within each fiber, values are interpolated linearly in row (with the
+        nearest value beyond the ends). Fibers with no finite values are
+        interpolated linearly in fiberId from the other fibers.
+
+        Parameters
+        ----------
+        dx : `numpy.ndarray` of `float`, shape ``(F, R)``
+            Values to fill.
+
+        Returns
+        -------
+        filled : `numpy.ndarray` of `float`, shape ``(F, R)``
+            Filled values.
+        """
+        filled = dx.copy()
+        goodFiber = np.zeros(len(self.fiberId), dtype=bool)
+        for ii in range(len(self.fiberId)):
+            good = np.isfinite(filled[ii])
+            if not np.any(good):
+                continue
+            goodFiber[ii] = True
+            if not np.all(good):
+                filled[ii] = np.interp(self.rows, self.rows[good], filled[ii][good])
+        if not np.any(goodFiber):
+            raise RuntimeError("No finite values in trace peak correction")
+        for jj in range(len(self.rows)):
+            filled[~goodFiber, jj] = np.interp(
+                self.fiberId[~goodFiber], self.fiberId[goodFiber], filled[goodFiber, jj]
+            )
+        return filled
+
+    @classmethod
+    def fromPsf(
+        cls,
+        psf: Psf,
+        detectorMap: DetectorMap,
+        numFibers: int = 40,
+        numRows: int = 40,
+        margin: int = 20,
+        fiberId: Optional[np.ndarray] = None,
+        numPhases: int = 4,
+        **kwargs,
+    ) -> "TracePeakCorrection":
+        """Calculate the correction from a PSF model
+
+        Traces are measured at integer rows, so the grid uses integer rows.
+        Lines are measured at all sub-pixel phases, and the line peak depends
+        on the phase, so we average over ``numPhases`` sub-pixel phases in y
+        (following the trace in x). The trace peak (measured on the PSF
+        summed over y) hardly depends on the phase in y.
+
+        Parameters
+        ----------
+        psf : `lsst.afw.detection.Psf`
+            Point-spread function model.
+        detectorMap : `pfs.drp.stella.DetectorMap`
+            Mapping from fiberId,wavelength to x,y, for the trace positions.
+        numFibers : `int`
+            Maximum number of fibers in the grid.
+        numRows : `int`
+            Number of rows in the grid.
+        margin : `int`
+            Margin (pixels) from the top and bottom of the detector.
+        fiberId : `numpy.ndarray` of `int`, optional
+            Fibers from which to select the grid. Defaults to all fibers in
+            the ``detectorMap``.
+        numPhases : `int`
+            Number of sub-pixel phases in y over which to average.
+        **kwargs
+            Additional parameters for `calculatePsfPeakOffsets`.
+
+        Returns
+        -------
+        self : `TracePeakCorrection`
+            Correction to trace positions.
+        """
+        if numPhases < 1:
+            raise ValueError(f"numPhases must be positive; got {numPhases}")
+        grid = makeFiberRowGrid(detectorMap, numFibers, numRows, margin, fiberId, roundRows=True)
+        fiberGrid, rowGrid = np.meshgrid(grid.fiberId, grid.rows, indexing="ij")
+        dx = np.zeros((numPhases,) + grid.xx.shape, dtype=float)
+        for ii, phase in enumerate(np.arange(numPhases) / numPhases):
+            yy = rowGrid + phase
+            xx = grid.xx if phase == 0 else detectorMap.getXCenter(fiberGrid.flatten(), yy.flatten())
+            xx = np.where(np.isfinite(grid.xx), np.reshape(xx, grid.xx.shape), np.nan)
+            offsets = calculatePsfPeakOffsets(psf, xx.flatten(), yy.flatten(), **kwargs)
+            dx[ii] = offsets.traceToLineX.reshape(grid.xx.shape)
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", category=RuntimeWarning)  # All-NaN slices
+            mean = np.nanmean(dx, axis=0)
+        return cls(grid.fiberId, grid.rows, mean)
+
+    def __call__(self, fiberId: np.ndarray, row: np.ndarray) -> np.ndarray:
+        """Evaluate the correction
+
+        Parameters
+        ----------
+        fiberId : array_like of `int`
+            Fiber identifiers.
+        row : array_like of `float`
+            Rows (pixels).
+
+        Returns
+        -------
+        dx : `numpy.ndarray` of `float`
+            Correction (pixels) to add to trace positions.
+        """
+        fiberId, row = np.broadcast_arrays(np.asarray(fiberId, dtype=float), np.asarray(row, dtype=float))
+        ff = np.clip(fiberId, *self._fiberRange)
+        rr = np.clip(row, self.rows[0], self.rows[-1])
+        return self._spline.ev(ff.ravel(), rr.ravel()).reshape(fiberId.shape)
