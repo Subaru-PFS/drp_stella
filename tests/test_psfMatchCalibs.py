@@ -6,12 +6,13 @@ import lsst.utils.tests
 import lsst.afw.image as afwImage
 import lsst.afw.math as afwMath
 from lsst.afw.detection import GaussianPsf
-from lsst.geom import Box2D, Point2I
+from lsst.geom import Box2D, Point2D, Point2I
 
 from pfs.datamodel import CalibIdentity
 from pfs.drp.stella import PolynomialDistortion
 from pfs.drp.stella import ReferenceLine, ReferenceLineSet, ReferenceLineSource, ReferenceLineStatus
 from pfs.drp.stella.centroidLines import CentroidLinesTask
+from pfs.drp.stella.convolvedPsf import ConvolvedPsf
 from pfs.drp.stella.fiberProfile import FiberProfile
 from pfs.drp.stella.fiberProfileSet import FiberProfileSet
 from pfs.drp.stella.pipelines.lookups import lookupDatasetsForArm
@@ -408,6 +409,19 @@ class PsfMatchCalibsTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(diff[:, 1], 0.0, atol=2.0e-3)
         self.assertEqual(set(result.fiberProfiles.fiberId), set(profiles.fiberId))
 
+        # The PSF model for the target is the reference PSF convolved with the kernel. The kernel is a
+        # shifted delta function, so the PSF is unchanged (the shift isn't part of the PSF).
+        self.assertIsInstance(result.psf, ConvolvedPsf)
+        self.assertIs(result.psf.kernel, kernel)
+        point = Point2D(123.0, 456.0)
+        self.assertFloatsAlmostEqual(result.psf.getKernelShift(point).getX(), 1.0, atol=1.0e-12)
+        convolved = result.psf.computeImage(point)
+        original = self.psf.computeImage(point)
+        self.assertFloatsAlmostEqual(
+            convolved[original.getBBox()].array, original.array, atol=1.0e-12
+        )
+        self.assertFloatsAlmostEqual(convolved.array.sum(), original.array.sum(), atol=1.0e-12)
+
     def testRunWithDrift(self):
         """The fiberProfiles follow the adjustment of the reference detectorMap
 
@@ -651,6 +665,9 @@ class PsfMatchCalibsTestCase(lsst.utils.tests.TestCase):
         self.assertNotIn("visitDetectorMaps", connections.prerequisiteInputs)
         self.assertEqual(connections.outputDetectorMap.name, "detectorMap_candidate")
         self.assertEqual(connections.outputFiberProfiles.name, "fiberProfiles_candidate")
+        self.assertEqual(connections.outputPsf.name, "imagePsf_candidate")
+        self.assertTrue(connections.outputPsf.isCalibration)
+        self.assertNotIn("visit", connections.outputPsf.dimensions)
 
         # The calibs are written with the visit dimension
         calibConnections = CalibsForVisitConnections(config=CalibsForVisitConfig())

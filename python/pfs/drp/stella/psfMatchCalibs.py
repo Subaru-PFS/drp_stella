@@ -26,6 +26,7 @@ from .arcLine import ArcLineSet
 from .calibs import setCalibHeader
 from .centroidLines import CentroidLinesTask
 from .centroidTraces import CentroidTracesTask
+from .convolvedPsf import ConvolvedPsf
 from .datamodel import PfsConfig
 from .DetectorMapContinued import DetectorMap
 from .fiberProfile import FiberProfile
@@ -35,7 +36,7 @@ from .OpticalModel import OpticsModel
 from .OpticalModelDetectorMapContinued import OpticalModelDetectorMap
 from .pipelines.lookups import lookupDatasetsForArm
 from .PolynomialDistortionContinued import PolynomialDistortion
-from .centroidBias import calculatePeakToCentroidBias
+from .centroidBias import calculatePeakToCentroidBias, makeFiberRowGrid
 from .psfMatch import PsfMatchTask, calculateFirstMoments, calculateWarpShifts
 from .readLineList import ReadLineListTask
 from .referenceLine import ReferenceLineStatus
@@ -334,6 +335,13 @@ class PsfMatchCalibsConnections(PipelineTaskConnections, dimensions=("instrument
         dimensions=("instrument", "arm", "spectrograph"),
         isCalibration=True,
     )
+    outputPsf = OutputConnection(
+        name="imagePsf_candidate",
+        doc="PSF model for the target: the reference PSF convolved with the PSF-matching kernel",
+        storageClass="Psf",
+        dimensions=("instrument", "arm", "spectrograph"),
+        isCalibration=True,
+    )
     outputKernel = OutputConnection(
         name="psfMatchKernel",
         doc="PSF-matching kernel from the reference to the target",
@@ -493,7 +501,14 @@ class PsfMatchCalibsTask(PipelineTask):
     fit with a polynomial distortion that is added to the optics model of the
     detectorMap (which is referenced to peak positions). The fiberProfiles are
     convolved with the kernel, and shifted to be relative to the new (peak)
-    trace positions.
+    trace positions. The PSF model for the target is the reference PSF model
+    convolved with the kernel (`pfs.drp.stella.convolvedPsf.ConvolvedPsf`).
+
+    The PSF model is also used to correct the trace centroids (which are
+    measured differently from the line centroids) to the frame of the line
+    peaks, when adjusting the detectorMap to the reference (with the
+    reference PSF model) and when checking the target (with the target PSF
+    model); see ``CentroidTracesConfig.doCorrectPsf``.
 
     The shift between the reference and the target can be large (several
     pixels) and vary over the detector, which a kernel of reasonable size
@@ -520,7 +535,8 @@ class PsfMatchCalibsTask(PipelineTask):
     slowly. This assumes that the change since the calib detectorMaps for the
     target were made (focus and position) is the same in both arms, and that
     those detectorMaps are equally good in both arms. The kernel is not
-    written for this arm in that case.
+    written for this arm in that case; the PSF model for the target is this
+    arm's reference PSF model convolved with the other arm's kernel.
 
     With ``config.doCheckTarget``, lines and traces are measured on the
     target using the new detectorMap and fiberProfiles, and their residuals
@@ -532,8 +548,10 @@ class PsfMatchCalibsTask(PipelineTask):
     calibs valid for each visit are provided by `CalibsForVisitTask`: the
     detectorMap, fiberProfiles and PSF model for the reference, and the
     detectorMap for the target. The outputs are written as candidates
-    (``detectorMap_candidate``, ``fiberProfiles_candidate``), which can be
-    certified using ``certifyDetectorMaps.py`` and ``certifyFiberProfiles.py``.
+    (``detectorMap_candidate``, ``fiberProfiles_candidate``,
+    ``imagePsf_candidate``), which can be certified using
+    ``certifyDetectorMaps.py``, ``certifyFiberProfiles.py`` and
+    ``certifyImagePsfs.py``.
     """
 
     ConfigClass = PsfMatchCalibsConfig
@@ -643,6 +661,7 @@ class PsfMatchCalibsTask(PipelineTask):
         )
         butler.put(outputs.detectorMap, outputRefs.outputDetectorMap)
         butler.put(outputs.fiberProfiles, outputRefs.outputFiberProfiles)
+        butler.put(outputs.psf, outputRefs.outputPsf)
         if self.config.kernelArm is not None:
             return  # No kernel output
         kernelRefs = [ref for ref in outputRefs.outputKernel if ref.dataId["visit"] == targetVisit]
@@ -710,6 +729,8 @@ class PsfMatchCalibsTask(PipelineTask):
             Mapping from fiberId,wavelength to x,y for the reference.
         fiberProfiles : `pfs.drp.stella.FiberProfileSet`
             Profiles of fibers for the target.
+        psf : `pfs.drp.stella.convolvedPsf.ConvolvedPsf`
+            PSF model for the target.
         kernel : `lsst.afw.math.Kernel`
             PSF-matching kernel from the reference to the target.
         psfMatch : `PsfMatchResult` or `None`
@@ -730,7 +751,7 @@ class PsfMatchCalibsTask(PipelineTask):
         referenceDetectorMap = detectorMap
         if self.config.doAdjustReference:
             referenceDetectorMap = self.adjustReferenceDetectorMap(
-                reference, detectorMap, fiberProfiles, referencePfsConfig, identity.arm
+                reference, detectorMap, fiberProfiles, referencePfsConfig, identity.arm, psf
             )
         warpDetectorMaps = (referenceDetectorMap, targetDetectorMap) if self.config.doWarp else None
 
@@ -753,6 +774,7 @@ class PsfMatchCalibsTask(PipelineTask):
             )
         if psfMatch is not None:
             kernel = psfMatch.psfMatchingKernel
+        newPsf = ConvolvedPsf(psf, kernel)
 
         shifts = self.measurePeakShifts(kernel, psf, referenceDetectorMap, warpDetectorMaps)
         fit = self.fitDistortion(referenceDetectorMap, shifts)
@@ -779,13 +801,14 @@ class PsfMatchCalibsTask(PipelineTask):
         targetLines = None
         if self.config.doCheckTarget:
             targetLines = self.checkTarget(
-                target, newDetectorMap, newFiberProfiles, targetPfsConfig, identity.arm
+                target, newDetectorMap, newFiberProfiles, targetPfsConfig, identity.arm, newPsf
             )
 
         return Struct(
             detectorMap=newDetectorMap,
             referenceDetectorMap=referenceDetectorMap,
             fiberProfiles=newFiberProfiles,
+            psf=newPsf,
             kernel=kernel,
             psfMatch=psfMatch,
             shifts=shifts,
@@ -800,6 +823,7 @@ class PsfMatchCalibsTask(PipelineTask):
         fiberProfiles: FiberProfileSet,
         pfsConfig: Optional[PfsConfig],
         arm: str,
+        psf: Optional[Psf] = None,
     ) -> DetectorMap:
         """Adjust the detectorMap to the reference exposure
 
@@ -822,6 +846,9 @@ class PsfMatchCalibsTask(PipelineTask):
             Top-end configuration for the reference, for selecting fibers.
         arm : `str`
             Spectrograph arm in use (``b``, ``r``, ``n``, ``m``).
+        psf : `lsst.afw.detection.Psf`, optional
+            PSF model for the reference, for correcting the trace centroids
+            to the frame of the line peaks.
 
         Returns
         -------
@@ -837,7 +864,11 @@ class PsfMatchCalibsTask(PipelineTask):
                 reference, refLines, detectorMap, pfsConfig, fiberTraces, seed=seed
             )
         if self.config.doForceTraces or not lines:
-            lines.extend(self.centroidTraces.run(reference, detectorMap, pfsConfig))
+            lines.extend(
+                self.centroidTraces.run(
+                    reference, detectorMap, pfsConfig, psf=psf, lineConfig=self.config.centroidLines
+                )
+            )
         return self.adjustReference.run(detectorMap, lines, arm, reference.visitInfo, seed=seed).detectorMap
 
     def measurePeakShifts(
@@ -885,22 +916,14 @@ class PsfMatchCalibsTask(PipelineTask):
             Shift of the warp (included in ``dx``, ``dy``, ``dxCentroid``
             and ``dyCentroid``); zero if not warped.
         """
-        allFiberId = detectorMap.fiberId
-        numFibers = min(self.config.numFibers, len(allFiberId))
-        fiberIndices = np.unique(np.linspace(0, len(allFiberId) - 1, numFibers).round().astype(int))
-        bbox = detectorMap.bbox
-        rows = np.linspace(
-            bbox.getMinY() + self.config.gridMargin,
-            bbox.getMaxY() - self.config.gridMargin,
-            self.config.numRows,
+        grid = makeFiberRowGrid(
+            detectorMap, self.config.numFibers, self.config.numRows, self.config.gridMargin
         )
-        fiberId, row = np.meshgrid(allFiberId[fiberIndices], rows, indexing="ij")
-        fiberId = fiberId.flatten()
-        row = row.flatten()
-        xx = detectorMap.getXCenter(fiberId, row)
-        select = np.isfinite(xx) & (xx >= bbox.getMinX()) & (xx <= bbox.getMaxX())
-        fiberId = fiberId[select]
-        row = row[select]
+        fiberId, row = np.meshgrid(grid.fiberId, grid.rows, indexing="ij")
+        xx = grid.xx.flatten()
+        select = np.isfinite(xx)
+        fiberId = fiberId.flatten()[select]
+        row = row.flatten()[select]
         xx = xx[select]
         yy = row.copy()
 
@@ -1173,6 +1196,7 @@ class PsfMatchCalibsTask(PipelineTask):
         fiberProfiles: FiberProfileSet,
         pfsConfig: Optional[PfsConfig],
         arm: str,
+        psf: Optional[Psf] = None,
     ) -> ArcLineSet:
         """Compare lines and traces measured on the target with the new
         detectorMap
@@ -1200,6 +1224,9 @@ class PsfMatchCalibsTask(PipelineTask):
             Top-end configuration for the target, for selecting fibers.
         arm : `str`
             Spectrograph arm in use (``b``, ``r``, ``n``, ``m``).
+        psf : `lsst.afw.detection.Psf`, optional
+            PSF model for the target, for correcting the trace centroids to
+            the frame of the line peaks.
 
         Returns
         -------
@@ -1212,7 +1239,11 @@ class PsfMatchCalibsTask(PipelineTask):
         lines = ArcLineSet.empty()
         if len(refLines) > 0:
             lines = self.centroidLines.run(target, refLines, detectorMap, pfsConfig, fiberTraces, seed=seed)
-        lines.extend(self.centroidTraces.run(target, detectorMap, pfsConfig))
+        lines.extend(
+            self.centroidTraces.run(
+                target, detectorMap, pfsConfig, psf=psf, lineConfig=self.config.centroidLines
+            )
+        )
 
         isTrace = lines.description == "Trace"
         numLinesMeasured = int((~isTrace).sum())
