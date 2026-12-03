@@ -6,6 +6,7 @@ except ImportError:
 
 import pfs.drp.stella.astropyFix  # noqa: monkey-patch astropy's lazyproperty to avoid deadlocks
 import pfs.drp.stella.pickleUtils  # noqa: register pickle functions
+import pfs.drp.stella.piffFix  # noqa: monkey-patch PiffPsf's bbox at half-integer positions
 from .datamodel import *
 from .SpectrumContinued import *
 from .SpectrumSetContinued import *
