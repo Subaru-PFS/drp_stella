@@ -485,7 +485,7 @@ class FitImagePsfConnections(PipelineTaskConnections, dimensions=("instrument", 
         multiple=True,
     )
     psf = OutputConnection(
-        name="imagePsf",
+        name="imagePsf_candidate",
         doc="PSF fit from isolated fiber images, treating the data as ordinary imaging data",
         storageClass="Psf",
         dimensions=("instrument", "arm", "spectrograph"),
@@ -1075,7 +1075,7 @@ class FitImagePsfQaConnections(PipelineTaskConnections, dimensions=("instrument"
         multiple=True,
     )
     psf = InputConnection(
-        name="imagePsf",
+        name="imagePsf_candidate",
         doc="Fitted PSF to assess",
         storageClass="Psf",
         dimensions=("instrument", "arm", "spectrograph"),
