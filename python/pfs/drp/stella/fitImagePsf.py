@@ -249,8 +249,9 @@ class FitImagePsfConnections(PipelineTaskConnections, dimensions=("instrument", 
     """Connections for FitImagePsfTask"""
 
     exposures = InputConnection(
-        name="postISRCCD",
-        doc="Input ISR-corrected exposures, one per visit, with different fibers lit",
+        name="calexp",
+        doc="Calibrated exposures (from ReduceExposureTask, with scattered light subtracted), one per "
+        "visit, with different fibers lit",
         storageClass="Exposure",
         dimensions=("instrument", "visit", "arm", "spectrograph"),
         multiple=True,
@@ -478,8 +479,8 @@ class FitImagePsfTask(PipelineTask):
         Parameters
         ----------
         exposures : iterable of `lsst.afw.image.ExposureF`
-            ISR-corrected exposures, one per visit, each with a different
-            subset of fibers lit. All must be of the same detector (arm,
+            Calibrated exposures (with scattered light subtracted), one per
+            visit, each with a different subset of fibers lit. All must be of the same detector (arm,
             spectrograph).
         pfsConfigs : iterable of `pfs.datamodel.PfsConfig`
             Top-end fiber configuration for each exposure, aligned 1:1 with
@@ -814,8 +815,9 @@ class FitImagePsfQaConnections(PipelineTaskConnections, dimensions=("instrument"
     """Connections for FitImagePsfQaTask"""
 
     exposures = InputConnection(
-        name="postISRCCD",
-        doc="Input ISR-corrected exposures, one per visit, with different fibers lit",
+        name="calexp",
+        doc="Calibrated exposures (from ReduceExposureTask, with scattered light subtracted), one per "
+        "visit, with different fibers lit",
         storageClass="Exposure",
         dimensions=("instrument", "visit", "arm", "spectrograph"),
         multiple=True,
@@ -984,7 +986,7 @@ class FitImagePsfQaTask(PipelineTask):
         Parameters
         ----------
         exposures : iterable of `lsst.afw.image.ExposureF`
-            The same ISR-corrected exposures used to fit ``psf``.
+            The same calibrated exposures used to fit ``psf``.
         pfsConfigs : iterable of `pfs.datamodel.PfsConfig`
             Top-end fiber configuration for each exposure, aligned 1:1 with
             ``exposures``.
