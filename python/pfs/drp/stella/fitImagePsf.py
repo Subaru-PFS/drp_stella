@@ -27,7 +27,13 @@ from .readLineList import ReadLineListTask
 from .referenceLine import ReferenceLineStatus
 
 __all__ = (
-    "FitImagePsfTask", "FitImagePsfQaTask", "selectGoodSources", "selectReserved", "maskNeighboringFibers"
+    "FitImagePsfTask",
+    "FitImagePsfQaTask",
+    "selectGoodSources",
+    "selectReserved",
+    "maskNeighboringFibers",
+    "excludeNearBrighterInvisibleLines",
+    "measureLitFiberSeparation",
 )
 
 # Size (pixels) of PSF candidate stamps; the fit and QA must use the same size
@@ -101,7 +107,7 @@ def maskNeighboringFibers(
     exposureHeight: int,
     halfWidth: float,
     halfHeight: float,
-    threshold: float,
+    threshold: float | None,
     log=None,
 ) -> None:
     """Mask out neighboring fibers' arc lines that fall in a stamp
@@ -117,7 +123,11 @@ def maskNeighboringFibers(
     a real peak there (not just noise), we mask the overlap. If there's no
     significant peak, that fiber is taken to be genuinely dark there, and
     nothing is masked -- so this only ever removes pixels that show actual
-    signal, not whole trace columns.
+    signal, not whole trace columns. If ``threshold`` is `None`, there is no
+    test for a peak, and every neighboring fiber's line is masked: in sparse
+    exposures, the unlit fibers carry a little of the arc light (of order 2% of
+    the peak), which is too faint to detect in an individual stamp but
+    contaminates the fit.
 
     The test for a peak must not be fooled by the candidate's own wings,
     which (for a bright line) are significant at the inner edge of a
@@ -155,11 +165,11 @@ def maskNeighboringFibers(
         around a neighboring fiber's arc line.
     halfHeight : `float`
         Half-height (pixels, dispersion direction) of the local box.
-    threshold : `float`
+    threshold : `float` or `None`
         Signal-to-noise threshold for a neighboring fiber's arc line to be
         considered a real peak: the significance of the excess in the
         neighbor's column over the column two pixels closer to the
-        candidate.
+        candidate. If `None`, every neighboring fiber's line is masked.
     log : optional
         Logger (with a ``debug`` method) to report how many stamps/positions
         were affected. If not provided, nothing is logged.
@@ -220,18 +230,23 @@ def maskNeighboringFibers(
                 rowHi[overlaps],
             ):
                 numChecked += 1
-                # Compare the neighbor's column with the column two pixels closer to the candidate
-                peakCol = int(np.clip(cc, 0, width - 1))
-                innerCol = int(np.clip(peakCol - 2 * np.sign(cc - targetCol), 0, width - 1))
-                if innerCol == peakCol:
-                    continue
-                rows = slice(int(np.clip(rr - 1, 0, height - 1)), int(np.clip(rr + 1, 0, height - 1)) + 1)
-                excess = np.sum(imageArray[rows, peakCol]) - np.sum(imageArray[rows, innerCol])
-                noise = np.sqrt(np.sum(varianceArray[rows, peakCol]) + np.sum(varianceArray[rows, innerCol]))
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    snr = excess / noise
-                if not np.isfinite(snr) or snr < threshold:
-                    continue  # no significant peak here: this fiber is genuinely dark, nothing to mask
+                if threshold is not None:
+                    # Compare the neighbor's column with the column two pixels closer to the candidate
+                    peakCol = int(np.clip(cc, 0, width - 1))
+                    innerCol = int(np.clip(peakCol - 2 * np.sign(cc - targetCol), 0, width - 1))
+                    if innerCol == peakCol:
+                        continue
+                    rows = slice(
+                        int(np.clip(rr - 1, 0, height - 1)), int(np.clip(rr + 1, 0, height - 1)) + 1
+                    )
+                    excess = np.sum(imageArray[rows, peakCol]) - np.sum(imageArray[rows, innerCol])
+                    noise = np.sqrt(
+                        np.sum(varianceArray[rows, peakCol]) + np.sum(varianceArray[rows, innerCol])
+                    )
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        snr = excess / noise
+                    if not np.isfinite(snr) or snr < threshold:
+                        continue  # no significant peak here: this fiber is genuinely dark, nothing to mask
                 maskArray[rLo:rHi, cLo:cHi] |= badBit
                 stampWasMasked = True
         if stampWasMasked:
@@ -243,6 +258,108 @@ def maskNeighboringFibers(
             len(candidates),
             numChecked,
         )
+
+
+def excludeNearBrighterInvisibleLines(lines, exclusionRadius: float) -> int:
+    """Flag lines that have a brighter ``NOT_VISIBLE`` line nearby
+
+    `ReferenceLineSet.applyExclusionZone` ignores lines flagged
+    ``NOT_VISIBLE``, but that flag is applied to some very bright lines (e.g.,
+    NeI 837.99 nm, which saturates) as well as to faint ones. A faint line
+    next to such a bright line is a poor PSF candidate, as its stamp contains
+    the bright line. We flag as ``BLEND`` any line that is not ``NOT_VISIBLE``
+    and has a brighter ``NOT_VISIBLE`` line within ``exclusionRadius``. Lines
+    that are not visible because they're faint don't exclude anything, as
+    they're fainter than the lines we use.
+
+    Parameters
+    ----------
+    lines : `pfs.drp.stella.ReferenceLineSet`
+        Reference lines; modified in-place.
+    exclusionRadius : `float`
+        Radius in wavelength (nm) around each line.
+
+    Returns
+    -------
+    numExcluded : `int`
+        Number of lines newly flagged.
+    """
+    if len(lines) == 0 or exclusionRadius <= 0:
+        return 0
+    status = np.asarray(lines.status)
+    wavelength = np.asarray(lines.wavelength, dtype=float)
+    intensity = np.asarray(lines.intensity, dtype=float)
+    isInvisible = (status & ReferenceLineStatus.NOT_VISIBLE) != 0
+    bright = isInvisible & np.isfinite(intensity) & (intensity > 0)
+    if not np.any(bright):
+        return 0
+    order = np.argsort(wavelength[bright])
+    brightWavelength = wavelength[bright][order]
+    brightIntensity = intensity[bright][order]
+    low = np.searchsorted(brightWavelength, wavelength - exclusionRadius, side="left")
+    high = np.searchsorted(brightWavelength, wavelength + exclusionRadius, side="right")
+    numExcluded = 0
+    for ii in np.flatnonzero(~isInvisible & (high > low)):
+        neighbors = brightIntensity[low[ii]:high[ii]]
+        # A line of unknown intensity is excluded by any bright neighbor
+        if np.isfinite(intensity[ii]) and not np.any(neighbors > intensity[ii]):
+            continue
+        if (status[ii] & ReferenceLineStatus.BLEND) == 0:
+            numExcluded += 1
+        status[ii] |= ReferenceLineStatus.BLEND
+    lines.status[:] = status
+    return numExcluded
+
+
+def measureLitFiberSeparation(detectorMap: DetectorMap, fiberId: np.ndarray | None = None) -> float:
+    """Measure the median separation between adjacent lit fibers
+
+    Parameters
+    ----------
+    detectorMap : `pfs.drp.stella.DetectorMap`
+        Mapping of fiberId,wavelength to x,y.
+    fiberId : `numpy.ndarray` of `int`, optional
+        Lit fibers. If not provided, all fibers in the ``detectorMap`` are
+        taken to be lit.
+
+    Returns
+    -------
+    separation : `float`
+        Median separation (pixels) between the traces of adjacent lit
+        fibers, at the middle row of the detector; infinite if there are
+        fewer than two lit fibers.
+    """
+    lit = detectorMap.fiberId
+    if fiberId is not None:
+        lit = lit[np.isin(lit, fiberId)]
+    if len(lit) < 2:
+        return np.inf
+    row = np.full(len(lit), detectorMap.bbox.getCenterY(), dtype=float)
+    xCenter = np.sort(detectorMap.getXCenter(lit, row))
+    separation = np.diff(xCenter[np.isfinite(xCenter)])
+    return float(np.median(separation)) if len(separation) > 0 else np.inf
+
+
+def getNeighborMaskParameters(config, isDense: bool) -> tuple[float, float | None]:
+    """Get the parameters for masking neighboring fibers' lines
+
+    Parameters
+    ----------
+    config : `FitImagePsfConfig` or `FitImagePsfQaConfig`
+        Configuration, with the neighbor-masking parameters.
+    isDense : `bool`
+        Is the exposure dense (lit fibers closer together than the stamp)?
+
+    Returns
+    -------
+    halfWidth : `float`
+        Half-width (pixels) of the box to mask.
+    threshold : `float` or `None`
+        Signal-to-noise threshold for masking, or `None` to mask regardless.
+    """
+    if not isDense and config.doMaskSparseNeighbors:
+        return config.sparseNeighborMaskHalfWidth, None
+    return config.neighborMaskHalfWidth, config.neighborPeakThreshold
 
 
 class FitImagePsfConnections(PipelineTaskConnections, dimensions=("instrument", "arm", "spectrograph")):
@@ -299,6 +416,27 @@ class FitImagePsfConfig(PipelineTaskConfig, pipelineConnections=FitImagePsfConne
     adjustDetectorMap = ConfigurableField(
         target=AdjustDetectorMapTask,
         doc="Adjust the (possibly different-visit) calib detectorMap to each individual exposure",
+    )
+    doMaskSparseNeighbors = Field(
+        dtype=bool,
+        default=True,
+        doc="In sparse exposures, mask every neighboring (unlit) fiber's arc lines in a stamp, without "
+        "requiring a significant peak? The unlit fibers carry a little of the arc light (of order 2% of "
+        "the peak), which is too faint to detect in an individual stamp, but contaminates the fit.",
+    )
+    sparseNeighborMaskHalfWidth = Field(
+        dtype=float,
+        default=2.0,
+        doc="Half-width (pixels, cross-dispersion) of the box masked around a neighboring fiber's arc line "
+        "in sparse exposures, if doMaskSparseNeighbors. Narrower than neighborMaskHalfWidth, to preserve "
+        "more of the candidate's own wings, as the light in the unlit fibers is faint.",
+    )
+    doExcludeNearInvisible = Field(
+        dtype=bool,
+        default=True,
+        doc="Exclude lines that have a brighter NOT_VISIBLE line within the exclusion radius? Some very "
+        "bright lines are flagged NOT_VISIBLE (e.g., because they saturate), which the exclusion zone "
+        "otherwise ignores.",
     )
     computeExclusionRadius = Field(
         dtype=bool,
@@ -538,6 +676,16 @@ class FitImagePsfTask(PipelineTask):
             refLines = self.readLineList.run(
                 visitDetectorMap, exposure.getMetadata(), exclusionRadius=exclusionRadius, arm=arm or None
             )
+            if self.config.doExcludeNearInvisible:
+                radius = exclusionRadius
+                if radius is None:
+                    radius = self.readLineList.config.exclusionRadius
+                numExcluded = excludeNearBrighterInvisibleLines(refLines, radius)
+                self.log.info(
+                    "Visit %d: excluded %d lines with a brighter NOT_VISIBLE line nearby",
+                    exposure.visitInfo.id,
+                    numExcluded,
+                )
             if len(refLines) == 0:
                 self.log.warn("No reference lines for visit %d; skipping", exposure.visitInfo.id)
                 continue
@@ -569,15 +717,16 @@ class FitImagePsfTask(PipelineTask):
                 referenceExposure = exposure
 
             candidates = self.makePsfCandidates.run(selected, exposure)
+            halfWidth, threshold = getNeighborMaskParameters(self.config, isDense)
             maskNeighboringFibers(
                 candidates.psfCandidates,
                 candidates.goodStarCat,
                 visitDetectorMap,
                 refLines,
                 exposure.getBBox().getHeight(),
-                self.config.neighborMaskHalfWidth,
+                halfWidth,
                 self.config.neighborMaskHalfHeight,
-                self.config.neighborPeakThreshold,
+                threshold,
                 log=self.log,
             )
             groups.append(
@@ -652,16 +801,8 @@ class FitImagePsfTask(PipelineTask):
             fibers, at the middle row of the detector; infinite if there are
             fewer than two lit fibers.
         """
-        fiberId = detectorMap.fiberId
-        if pfsConfig is not None:
-            selected = self.centroidLines.selectFibers.run(pfsConfig).fiberId
-            fiberId = fiberId[np.isin(fiberId, selected)]
-        if len(fiberId) < 2:
-            return np.inf
-        row = np.full(len(fiberId), detectorMap.bbox.getCenterY(), dtype=float)
-        xCenter = np.sort(detectorMap.getXCenter(fiberId, row))
-        separation = np.diff(xCenter[np.isfinite(xCenter)])
-        return float(np.median(separation)) if len(separation) > 0 else np.inf
+        selected = None if pfsConfig is None else self.centroidLines.selectFibers.run(pfsConfig).fiberId
+        return measureLitFiberSeparation(detectorMap, selected)
 
     def limitDenseCandidates(self, groups: List[Struct], seed: int = 0) -> None:
         """Limit the number of candidates from dense exposures
@@ -762,30 +903,6 @@ class FitImagePsfTask(PipelineTask):
         """
         return selectGoodSources(catalog, self.badLineStatus)
 
-    def maskNeighboringFibers(
-        self,
-        candidates: List,
-        catalog: SourceCatalog,
-        detectorMap: DetectorMap,
-        referenceLines,
-        exposureHeight: int,
-    ) -> None:
-        """Mask out neighboring fibers' arc lines that leak into a stamp
-
-        See the module-level `maskNeighboringFibers` function.
-        """
-        maskNeighboringFibers(
-            candidates,
-            catalog,
-            detectorMap,
-            referenceLines,
-            exposureHeight,
-            self.config.neighborMaskHalfWidth,
-            self.config.neighborMaskHalfHeight,
-            self.config.neighborPeakThreshold,
-            log=self.log,
-        )
-
     def makeDummyWcs(self, exposure: ExposureF):
         """Construct a trivial, synthetic pixel-scale Wcs
 
@@ -878,14 +995,36 @@ class FitImagePsfQaConfig(PipelineTaskConfig, pipelineConnections=FitImagePsfQaC
         default="NOT_VISIBLE,BLEND,SUSPECT,REJECTED",
         doc="Comma-separated ReferenceLineStatus names that disqualify a line from use in these QA checks",
     )
+    # The masking of neighboring fibers should match FitImagePsfConfig, so the candidates are the same.
     neighborMaskHalfWidth = Field(
-        dtype=float, default=2.0, doc="Half-width (pixels, cross-dispersion) of the neighbor-fiber mask box"
+        dtype=float, default=3.0, doc="Half-width (pixels, cross-dispersion) of the neighbor-fiber mask box"
     )
     neighborMaskHalfHeight = Field(
         dtype=float, default=5.0, doc="Half-height (pixels, dispersion direction) of the neighbor-fiber mask"
     )
     neighborPeakThreshold = Field(
-        dtype=float, default=5.0, doc="Signal-to-noise threshold for masking a neighboring fiber's line"
+        dtype=float, default=3.0, doc="Signal-to-noise threshold for masking a neighboring fiber's line"
+    )
+    doMaskSparseNeighbors = Field(
+        dtype=bool,
+        default=True,
+        doc="In sparse exposures, mask every neighboring (unlit) fiber's arc lines in a stamp, without "
+        "requiring a significant peak? The unlit fibers carry a little of the arc light (of order 2% of "
+        "the peak), which is too faint to detect in an individual stamp, but contaminates the fit.",
+    )
+    sparseNeighborMaskHalfWidth = Field(
+        dtype=float,
+        default=2.0,
+        doc="Half-width (pixels, cross-dispersion) of the box masked around a neighboring fiber's arc line "
+        "in sparse exposures, if doMaskSparseNeighbors. Narrower than neighborMaskHalfWidth, to preserve "
+        "more of the candidate's own wings, as the light in the unlit fibers is faint.",
+    )
+    doExcludeNearInvisible = Field(
+        dtype=bool,
+        default=True,
+        doc="Exclude lines that have a brighter NOT_VISIBLE line within the exclusion radius? Some very "
+        "bright lines are flagged NOT_VISIBLE (e.g., because they saturate), which the exclusion zone "
+        "otherwise ignores.",
     )
     computeExclusionRadius = Field(
         dtype=bool,
@@ -1030,6 +1169,11 @@ class FitImagePsfQaTask(PipelineTask):
             refLines = self.readLineList.run(
                 detectorMap, exposure.getMetadata(), exclusionRadius=exclusionRadius, arm=arm
             )
+            if self.config.doExcludeNearInvisible:
+                radius = exclusionRadius
+                if radius is None:
+                    radius = self.readLineList.config.exclusionRadius
+                excludeNearBrighterInvisibleLines(refLines, radius)
             visitCandidates: List = []
             if len(refLines) > 0:
                 catalog = self.centroidLines.measureCatalog(
@@ -1042,15 +1186,21 @@ class FitImagePsfQaTask(PipelineTask):
                     nextId += 1
                 if len(selected) > 0:
                     candidates = self.makePsfCandidates.run(selected, exposure)
+                    selectedFibers = None
+                    if pfsConfig is not None:
+                        selectedFibers = self.centroidLines.selectFibers.run(pfsConfig).fiberId
+                    separation = measureLitFiberSeparation(detectorMap, selectedFibers)
+                    isDense = separation < self.config.makePsfCandidates.kernelSize
+                    halfWidth, threshold = getNeighborMaskParameters(self.config, isDense)
                     maskNeighboringFibers(
                         candidates.psfCandidates,
                         candidates.goodStarCat,
                         detectorMap,
                         refLines,
                         exposure.getBBox().getHeight(),
-                        self.config.neighborMaskHalfWidth,
+                        halfWidth,
                         self.config.neighborMaskHalfHeight,
-                        self.config.neighborPeakThreshold,
+                        threshold,
                         log=self.log,
                     )
                     visitCandidates = candidates.psfCandidates

@@ -12,6 +12,8 @@ from lsst.pipe.base import Struct
 from pfs.datamodel import FiberStatus
 from pfs.drp.stella import ReferenceLine, ReferenceLineSet, ReferenceLineStatus, ReferenceLineSource
 from pfs.drp.stella.fitImagePsf import FitImagePsfTask, FitImagePsfConfig, maskNeighboringFibers
+from pfs.drp.stella.fitImagePsf import FitImagePsfQaConfig, excludeNearBrighterInvisibleLines
+from pfs.drp.stella.fitImagePsf import getNeighborMaskParameters
 from pfs.drp.stella.fitImagePsf import selectReserved
 from pfs.drp.stella.synthetic import (
     SyntheticConfig,
@@ -250,6 +252,92 @@ class MaskNeighboringFibersTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(np.all(bad[half, half + 7 :] != 0))
         self.assertTrue(np.all(bad[:, half - 2 : half + 3] == 0))
 
+    def testNoThreshold(self):
+        """Without a threshold, neighbors are masked even without flux"""
+        self.threshold = None
+        self.halfWidth = 2.0
+        bad = self.runMasking(self.makeCandidate(0.0, targetAmplitude=1.0e5))
+        half = self.stampSize // 2
+        # Columns within halfWidth of the neighbors' lines (7 pixels either side of the target) are masked
+        self.assertTrue(np.all(bad[half, half + 5 : half + 9] != 0))
+        self.assertTrue(np.all(bad[half, half - 8 : half - 4] != 0))
+        # ... but not the target's core and inner wings
+        self.assertTrue(np.all(bad[:, half - 4 : half + 5] == 0))
+
+
+class ExcludeNearBrighterInvisibleLinesTestCase(lsst.utils.tests.TestCase):
+    """Tests of `excludeNearBrighterInvisibleLines`"""
+
+    def makeLine(self, wavelength, intensity, status=ReferenceLineStatus.GOOD):
+        return ReferenceLine(
+            description="NeI",
+            wavelength=wavelength,
+            intensity=intensity,
+            status=status,
+            transition="UNKNOWN",
+            source=ReferenceLineSource.NONE,
+        )
+
+    def testExclusion(self):
+        notVisible = ReferenceLineStatus.NOT_VISIBLE
+        lines = ReferenceLineSet.fromRows(
+            [
+                self.makeLine(836.80, 5672.0),  # Bright invisible neighbor: excluded
+                self.makeLine(837.99, 179000.0, notVisible),
+                self.makeLine(850.00, 1000.0),  # Faint invisible neighbor: kept
+                self.makeLine(850.50, 50.0, notVisible),
+                self.makeLine(860.00, np.nan),  # Unknown intensity, bright invisible neighbor: excluded
+                self.makeLine(860.50, 1000.0, notVisible),
+                self.makeLine(870.00, 1000.0),  # Bright invisible line beyond the radius: kept
+                self.makeLine(871.60, 1.0e5, notVisible),
+                self.makeLine(880.00, 1000.0, ReferenceLineStatus.BLEND),  # Already flagged: not counted
+                self.makeLine(880.50, 1.0e5, notVisible),
+            ]
+        )
+        numExcluded = excludeNearBrighterInvisibleLines(lines, 1.5)
+        self.assertEqual(numExcluded, 2)
+        blend = (np.asarray(lines.status) & ReferenceLineStatus.BLEND) != 0
+        np.testing.assert_array_equal(
+            blend, [True, False, False, False, True, False, False, False, True, False]
+        )
+        # No exclusion radius means no exclusion
+        self.assertEqual(excludeNearBrighterInvisibleLines(lines, 0.0), 0)
+
+
+class NeighborMaskParametersTestCase(lsst.utils.tests.TestCase):
+    """Tests of `getNeighborMaskParameters`"""
+
+    def testParameters(self):
+        for configClass in (FitImagePsfConfig, FitImagePsfQaConfig):
+            config = configClass()
+            self.assertEqual(
+                getNeighborMaskParameters(config, isDense=False), (config.sparseNeighborMaskHalfWidth, None)
+            )
+            self.assertEqual(
+                getNeighborMaskParameters(config, isDense=True),
+                (config.neighborMaskHalfWidth, config.neighborPeakThreshold),
+            )
+            config.doMaskSparseNeighbors = False
+            self.assertEqual(
+                getNeighborMaskParameters(config, isDense=False),
+                (config.neighborMaskHalfWidth, config.neighborPeakThreshold),
+            )
+
+    def testConsistent(self):
+        """The fit and QA select and mask candidates in the same way"""
+        fitConfig = FitImagePsfConfig()
+        qaConfig = FitImagePsfQaConfig()
+        for name in (
+            "neighborMaskHalfWidth",
+            "neighborMaskHalfHeight",
+            "neighborPeakThreshold",
+            "doMaskSparseNeighbors",
+            "sparseNeighborMaskHalfWidth",
+            "doExcludeNearInvisible",
+            "computeExclusionRadius",
+        ):
+            self.assertEqual(getattr(qaConfig, name), getattr(fitConfig, name), name)
+
 
 class DenseExposureTestCase(lsst.utils.tests.TestCase):
     """Tests of the handling of dense exposures in `FitImagePsfTask`"""
@@ -370,20 +458,27 @@ class DenseExposureTestCase(lsst.utils.tests.TestCase):
             [sparseExposure, denseExposure], [sparsePfsConfig, densePfsConfig], self.detMap, arm="r"
         )
 
-        sparseFiberId = set(int(ff) for ff in self.detMap.fiberId[sparseIndices])
-        isSparse = np.array([int(ff) in sparseFiberId for ff in result.usedCatalog["fiberId"]])
-        # The sparse fibers are also lit in the dense exposure, so distinguish by the stamp masking
+        # Identify the exposure each candidate came from by its pixels
+        fromDense = []
+        for cand in result.allCandidates:
+            stamp = cand.getMaskedImage()
+            bbox = stamp.getBBox()
+            isDense = np.array_equal(stamp.image.array, denseExposure.image[bbox].array)
+            isSparse = np.array_equal(stamp.image.array, sparseExposure.image[bbox].array)
+            self.assertNotEqual(isDense, isSparse)
+            fromDense.append(isDense)
+        fromDense = np.array(fromDense)
+        numDense = np.sum(fromDense)
+        numSparse = np.sum(~fromDense)
+        self.assertGreater(numSparse, 0)
+        self.assertGreater(numDense, 0)
+        self.assertLessEqual(numDense, task.config.denseCandidateRatio * numSparse)
+        # Candidates from the dense exposure have their neighbors masked
         badBit = denseExposure.mask.getPlaneBitMask("BAD")
         masked = np.array(
             [np.any(cand.getMaskedImage().mask.array & badBit) for cand in result.allCandidates]
         )
-        numSparseOnlyFibers = np.sum(isSparse & ~masked)
-        self.assertGreater(numSparseOnlyFibers, 0)
-        # Candidates from the dense exposure have their neighbors masked
-        numDense = np.sum(masked)
-        self.assertGreater(numDense, 0)
-        self.assertEqual(len(result.allCandidates), numSparseOnlyFibers + numDense)
-        self.assertLessEqual(numDense, task.config.denseCandidateRatio * numSparseOnlyFibers)
+        self.assertTrue(np.all(masked[fromDense]))
 
         sigma = fwhmToSigma(self.synthConfig.fwhm)
         shape = result.psf.computeShape(result.psf.getAveragePosition())
