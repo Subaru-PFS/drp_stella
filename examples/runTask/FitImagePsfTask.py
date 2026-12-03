@@ -23,7 +23,7 @@ INPUTS = {"detectorMap": "DetectorMap"}  # name:type=filename on the command lin
 # ---- Edit these ----
 ARM = "r"  # Spectrograph arm: b, r, n, m
 SPECTROGRAPH = 1  # Spectrograph module: 1-4
-EXPOSURES = ["postISRCCD.fits"]  # Filenames of the exposures (ISR-corrected), one per visit
+EXPOSURES = ["calexp.fits"]  # Filenames of the calexps (scattered light subtracted), one per visit
 PFS_CONFIGS = ["pfsConfig.fits"]  # Filenames of the pfsConfig for each exposure, in the same order
 # --------------------
 

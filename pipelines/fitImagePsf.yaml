@@ -3,11 +3,22 @@ description: >
   with a different subset of fibers lit, e.g. every 4th fiber), treating the
   isolated fiber images as ordinary imaging data, and produce QA diagnostics
   (fit-quality and spatial-variation figures, and a per-visit subtracted
-  residual image).
+  residual image). The exposures are reduced with reduceExposure.yaml, so the
+  PSF is fit to calexps, which have scattered light subtracted.
+instrument: lsst.obs.pfs.PrimeFocusSpectrograph
+imports:
+  -
+    location: $DRP_STELLA_DIR/pipelines/reduceExposure.yaml
+    exclude: mergeArms  # Spectra aren't needed
 
 tasks:
-  isr:
-    class: lsst.obs.pfs.isrTask.PfsIsrTask
+  reduceExposure:
+    class: pfs.drp.stella.reduceExposure.ReduceExposureTask
+    config:
+      # Adjust the detectorMap using only the arc lines: the trace centroids differ from the line
+      # centroids, and correcting them requires the imagePsf, which this pipeline produces.
+      doForceTraces: False
+      centroidTraces.doCorrectPsf: False  # Removes the imagePsf prerequisite
   calibsForVisit:
     class: pfs.drp.stella.pipelines.calibsForVisit.CalibsForVisitTask
     config:
@@ -23,5 +34,7 @@ subsets:
   fit:
     # Just the PSF fit, without the (purely diagnostic) QA task tacked on the end.
     - isr
+    - cosmicray
+    - reduceExposure
     - calibsForVisit
     - fitImagePsf
