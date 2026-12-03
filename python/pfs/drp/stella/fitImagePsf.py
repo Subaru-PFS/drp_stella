@@ -1,5 +1,6 @@
 from typing import Iterable, List
 
+import matplotlib
 import numpy as np
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
@@ -34,6 +35,7 @@ __all__ = (
     "maskNeighboringFibers",
     "excludeNearBrighterInvisibleLines",
     "measureLitFiberSeparation",
+    "stackResiduals",
 )
 
 # Size (pixels) of PSF candidate stamps; the fit and QA must use the same size. This must be at least
@@ -339,6 +341,40 @@ def measureLitFiberSeparation(detectorMap: DetectorMap, fiberId: np.ndarray | No
     xCenter = np.sort(detectorMap.getXCenter(lit, row))
     separation = np.diff(xCenter[np.isfinite(xCenter)])
     return float(np.median(separation)) if len(separation) > 0 else np.inf
+
+
+def stackResiduals(
+    stackSum: np.ndarray, stackCount: np.ndarray, numStacked: int, minFraction: float
+) -> np.ndarray:
+    """Calculate the mean of stacked residual stamps
+
+    A pixel that is masked in most of the stamps would show the mean of the
+    few stamps in which it is not masked, which can be misleading (e.g.,
+    where the neighboring fibers are masked, it shows only the candidates
+    that have no neighbor there), so such pixels are set to NaN.
+
+    Parameters
+    ----------
+    stackSum : `numpy.ndarray`
+        Sum of the residuals for each pixel, over the stamps in which the
+        pixel is not masked.
+    stackCount : `numpy.ndarray`
+        Number of stamps in which each pixel is not masked.
+    numStacked : `int`
+        Number of stamps stacked.
+    minFraction : `float`
+        Minimum fraction of the stamps in which a pixel must be unmasked for
+        the mean to be reported.
+
+    Returns
+    -------
+    mean : `numpy.ndarray`
+        Mean residual for each pixel; NaN where there are too few stamps.
+    """
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = stackSum / np.maximum(stackCount, 1)
+    mean[(stackCount == 0) | (stackCount < minFraction * numStacked)] = np.nan
+    return mean
 
 
 def getNeighborMaskParameters(config, isDense: bool) -> tuple[float, float | None]:
@@ -1044,6 +1080,12 @@ class FitImagePsfQaConfig(PipelineTaskConfig, pipelineConnections=FitImagePsfQaC
         doc="Mask planes excluded from the residual/chi2 calculations (matches Piff's zeroWeightMaskBits)",
     )
     maxChi2Sample = Field(dtype=int, default=1500, doc="Maximum number of candidates to compute chi2 for")
+    minStackFraction = Field(
+        dtype=float,
+        default=0.1,
+        doc="Minimum fraction of the stacked stamps in which a pixel must be unmasked for it to be shown in "
+        "the stacked residual (otherwise it would show only the few unmasked stamps, which is misleading)",
+    )
     numSampleStamps = Field(dtype=int, default=36, doc="Number of individual residual stamps to display")
     gridNx = Field(dtype=int, default=7, doc="Number of grid points (x) for the spatial-variation figure")
     gridNy = Field(dtype=int, default=8, doc="Number of grid points (y) for the spatial-variation figure")
@@ -1333,6 +1375,7 @@ class FitImagePsfQaTask(PipelineTask):
 
         stackSum = np.zeros((stampSize, stampSize))
         stackCount = np.zeros((stampSize, stampSize))
+        numStacked = 0
         sampleStamps = []
         sampleReserved = []
         sampleSlots = set(
@@ -1380,6 +1423,7 @@ class FitImagePsfQaTask(PipelineTask):
                 valid = np.isfinite(chiImage)
                 stackSum[valid] += chiImage[valid]
                 stackCount[valid] += 1
+                numStacked += 1
             if i in sampleSlots:
                 sampleStamps.append(chiImage.copy())
                 sampleReserved.append(bool(reserved[i]))
@@ -1389,9 +1433,7 @@ class FitImagePsfQaTask(PipelineTask):
                 candX[i] = cand.getXCenter()
                 candY[i] = cand.getYCenter()
 
-        with np.errstate(invalid="ignore", divide="ignore"):
-            stackedResidual = stackSum / np.maximum(stackCount, 1)
-        stackedResidual[stackCount == 0] = np.nan
+        stackedResidual = stackResiduals(stackSum, stackCount, numStacked, self.config.minStackFraction)
 
         return Struct(
             candX=candX,
@@ -1480,9 +1522,12 @@ class FitImagePsfQaTask(PipelineTask):
         ax = fig.add_subplot(gs[1, 0])
         if np.any(np.isfinite(stackedResidual)):
             vmax = np.nanpercentile(np.abs(stackedResidual), 99)
-            im = ax.imshow(stackedResidual, cmap="RdBu_r", vmin=-vmax, vmax=vmax, origin="lower")
+            # Pixels masked in most stamps are NaN: show them in gray, distinct from zero (white)
+            cmap = matplotlib.colormaps["RdBu_r"].copy()
+            cmap.set_bad("0.6")
+            im = ax.imshow(stackedResidual, cmap=cmap, vmin=-vmax, vmax=vmax, origin="lower")
             fig.colorbar(im, ax=ax, label="mean chi (data-model)/sigma", fraction=0.046, pad=0.04)
-        ax.set_title("Stacked residual (used candidates, mean chi)")
+        ax.set_title("Stacked residual (mean chi; gray: mostly masked)")
         ax.set_xlabel("stamp x (pixel)")
         ax.set_ylabel("stamp y (pixel)")
 
