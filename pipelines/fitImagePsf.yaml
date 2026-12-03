@@ -16,7 +16,8 @@ tasks:
     class: pfs.drp.stella.reduceExposure.ReduceExposureTask
     config:
       # Adjust the detectorMap using only the arc lines: the trace centroids differ from the line
-      # centroids, and correcting them requires the imagePsf, which this pipeline produces.
+      # centroids, and correcting them requires the imagePsf calib, which this pipeline produces
+      # (as imagePsf_candidate, to be certified).
       doForceTraces: False
       centroidTraces.doCorrectPsf: False  # Removes the imagePsf prerequisite
   calibsForVisit:

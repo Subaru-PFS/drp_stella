@@ -793,10 +793,12 @@ def certifyImagePsfs(
 ) -> list[DatasetRef]:
     """Ingest and certify imagePsfs.
 
-    `pfs.drp.stella.psfMatchCalibs.PsfMatchCalibsTask` uses the calib imagePsf
-    to make a new imagePsf (``imagePsf_candidate``, the calib convolved with
-    a PSF-matching kernel). In order to avoid cycles, the new imagePsf is a
-    separate dataset type from the calib imagePsf dataset type.
+    New imagePsfs are written as ``imagePsf_candidate``, both by
+    `pfs.drp.stella.fitImagePsf.FitImagePsfTask` (fit directly) and by
+    `pfs.drp.stella.psfMatchCalibs.PsfMatchCalibsTask` (the calib imagePsf
+    convolved with a PSF-matching kernel). In order to avoid cycles (the
+    latter uses the calib imagePsf), the new imagePsf is a separate dataset
+    type from the calib imagePsf dataset type.
 
     Parameters
     ----------
