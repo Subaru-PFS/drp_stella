@@ -377,6 +377,64 @@ def stackResiduals(
     return mean
 
 
+def selectEvenlyInRows(rows: np.ndarray, maxNumber: int, numBins: int, seed: int = 0) -> np.ndarray:
+    """Select a limited number of candidates, spread evenly in rows
+
+    The arc lines are concentrated in a few rows, so a random selection is
+    dominated by those rows, leaving the PSF model poorly constrained in rows
+    with fewer lines. Instead, we divide the range of rows into bins, and
+    select an equal number from each bin; bins with fewer candidates than
+    their share keep all of them, and the remainder is shared among the other
+    bins. Within each bin, the selection is random.
+
+    Parameters
+    ----------
+    rows : `numpy.ndarray` of `float`
+        Row of each candidate.
+    maxNumber : `int`
+        Maximum number of candidates to select.
+    numBins : `int`
+        Number of bins in rows.
+    seed : `int`, optional
+        Seed for the random number generator.
+
+    Returns
+    -------
+    select : `numpy.ndarray` of `bool`
+        True for candidates that are selected.
+    """
+    rows = np.asarray(rows, dtype=float)
+    if len(rows) <= maxNumber:
+        return np.ones(len(rows), dtype=bool)
+    edges = np.linspace(rows.min(), rows.max(), numBins + 1)
+    binIndex = np.clip(np.digitize(rows, edges) - 1, 0, numBins - 1)
+    counts = np.bincount(binIndex, minlength=numBins)
+
+    # Share out the quota: bins with fewer than an equal share keep them all
+    quota = np.zeros(numBins, dtype=int)
+    remaining = maxNumber
+    unfilled = counts > 0
+    while remaining > 0 and np.any(unfilled):
+        share = remaining // np.sum(unfilled)
+        if share == 0:
+            # Fewer left than bins: give one each to the fullest bins
+            order = np.argsort(-(counts - quota) * unfilled, kind="stable")
+            quota[order[:remaining]] += 1
+            break
+        for bb in np.nonzero(unfilled)[0]:
+            add = min(share, counts[bb] - quota[bb])
+            quota[bb] += add
+            remaining -= add
+        unfilled = quota < counts
+
+    rng = np.random.default_rng(seed)
+    select = np.zeros(len(rows), dtype=bool)
+    for bb in range(numBins):
+        indices = np.nonzero(binIndex == bb)[0]
+        select[rng.choice(indices, size=quota[bb], replace=False)] = True
+    return select
+
+
 def getNeighborMaskParameters(config, isDense: bool) -> tuple[float, float | None]:
     """Get the parameters for masking neighboring fibers' lines
 
@@ -532,6 +590,15 @@ class FitImagePsfConfig(PipelineTaskConfig, pipelineConnections=FitImagePsfConne
         "neighboring fibers' lines in dense stamps biases the fit, so dense exposures are best used to "
         "constrain the PSF where the sparse exposures have no lines, without dominating it elsewhere. "
         "Only applied if there are both dense and sparse exposures; None means no limit.",
+    )
+    candidateRowBins = Field(
+        dtype=int,
+        default=20,
+        optional=True,
+        doc="Number of bins in rows over which to spread the candidates evenly, if there are more than "
+        "the PSF determiner's maxCandidates. The arc lines are concentrated in a few rows, so the "
+        "determiner's random selection leaves the PSF model poorly constrained elsewhere. None means "
+        "leave the selection to the determiner.",
     )
 
     def setDefaults(self):
@@ -798,6 +865,21 @@ class FitImagePsfTask(PipelineTask):
         )
         self.reserve.markSources(goodStarCat, reserved)
         psfCandidateList: List = [cand for cand, isReserved in zip(allCandidates, reserved) if not isReserved]
+        maxCandidates = self.psfDeterminer.config.maxCandidates
+        if self.config.candidateRowBins is not None and len(psfCandidateList) > maxCandidates:
+            select = selectEvenlyInRows(
+                np.array([cand.getYCenter() for cand in psfCandidateList]),
+                maxCandidates,
+                self.config.candidateRowBins,
+                seed=referenceExposure.visitInfo.id,
+            )
+            self.log.info(
+                "Selected %d/%d candidates spread evenly over %d bins in rows",
+                select.sum(),
+                len(psfCandidateList),
+                self.config.candidateRowBins,
+            )
+            psfCandidateList = [cand for cand, use in zip(psfCandidateList, select) if use]
         self.log.info(
             "Sending %d/%d candidates (from %d exposures) to PSF determiner",
             len(psfCandidateList),

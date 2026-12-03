@@ -14,7 +14,7 @@ from pfs.drp.stella import ReferenceLine, ReferenceLineSet, ReferenceLineStatus,
 from pfs.drp.stella.fitImagePsf import FitImagePsfTask, FitImagePsfConfig, maskNeighboringFibers
 from pfs.drp.stella.fitImagePsf import FitImagePsfQaConfig, excludeNearBrighterInvisibleLines
 from pfs.drp.stella.fitImagePsf import getNeighborMaskParameters, stackResiduals
-from pfs.drp.stella.fitImagePsf import selectReserved
+from pfs.drp.stella.fitImagePsf import selectEvenlyInRows, selectReserved
 from pfs.drp.stella.synthetic import (
     SyntheticConfig,
     makeSyntheticDetectorMap,
@@ -638,6 +638,46 @@ class SelectReservedTestCase(lsst.utils.tests.TestCase):
 
         # No reservation
         self.assertFalse(np.any(selectReserved(self.makeCatalog(fiberId, wavelength), 123, 0.0)))
+
+
+class SelectEvenlyInRowsTestCase(lsst.utils.tests.TestCase):
+    """Tests of selectEvenlyInRows"""
+
+    def testFewer(self):
+        """All selected if there are no more than the maximum"""
+        rows = np.linspace(0.0, 4000.0, 50)
+        self.assertTrue(np.all(selectEvenlyInRows(rows, 50, 10)))
+
+    def testEven(self):
+        """Crowded rows don't dominate the selection"""
+        rng = np.random.default_rng(12345)
+        crowded = rng.uniform(3000.0, 3100.0, size=2000)  # bin 7
+        sparse = rng.uniform(0.0, 300.0, size=30)  # bin 0
+        medium = rng.uniform(1700.0, 1900.0, size=500)  # bin 4
+        rows = np.concatenate([crowded, sparse, medium, [4000.0]])
+        select = selectEvenlyInRows(rows, 1000, 10, seed=1)
+        self.assertEqual(select.sum(), 1000)
+        # The sparse bins keep everything
+        self.assertTrue(np.all(select[2000:2030]))
+        self.assertTrue(select[-1])
+        # The rest is shared equally between the other two
+        numCrowded = select[:2000].sum()
+        numMedium = select[2030:2530].sum()
+        self.assertLessEqual(abs(int(numCrowded) - int(numMedium)), 1)
+        self.assertEqual(numCrowded + numMedium, 1000 - 31)
+
+        # Reproducible
+        np.testing.assert_array_equal(select, selectEvenlyInRows(rows, 1000, 10, seed=1))
+
+    def testRemainder(self):
+        """A quota that doesn't divide evenly is still filled exactly"""
+        rows = np.repeat(np.arange(7) * 100.0, 10)
+        for maxNumber in (1, 5, 13, 69):
+            with self.subTest(maxNumber=maxNumber):
+                select = selectEvenlyInRows(rows, maxNumber, 7)
+                self.assertEqual(select.sum(), maxNumber)
+                counts = np.bincount((rows[select] // 100).astype(int), minlength=7)
+                self.assertLessEqual(counts.max() - counts.min(), 1)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
