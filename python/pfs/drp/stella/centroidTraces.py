@@ -1,9 +1,10 @@
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 
 from lsst.pex.config import Config, Field, ListField
 from lsst.pipe.base import Task
+from lsst.afw.detection import Psf
 from lsst.afw.display import Display
 
 from pfs.datamodel import FiberStatus
@@ -11,8 +12,10 @@ from pfs.drp.stella.traces import findTracePeaks, centroidPeak, TracePeak, extra
 from pfs.drp.stella.images import convolveImage
 from .DetectorMapContinued import DetectorMap
 from .arcLine import ArcLineSet
+from .centroidBias import TracePeakCorrection
+from .centroidLines import CentroidLinesConfig
 from .referenceLine import ReferenceLineSource, ReferenceLineStatus
-from .utils.psf import CENTROID_FWHM, fwhmToSigma
+from .utils.psf import CENTROID_FWHM, fwhmToSigma, makeGaussianPsf
 
 import lsstDebug
 
@@ -35,6 +38,28 @@ class CentroidTracesConfig(Config):
     traceSpectralError = Field(
         dtype=float, default=5.0, doc="Error in the spectral dimension to give trace centroids (pixels)"
     )
+    doCorrectPsf = Field(
+        dtype=bool,
+        default=True,
+        doc="Correct the trace centroids to the frame of the arc line peaks (which the detectorMap uses), "
+        "using the PSF model? Requires a PSF model to be provided.",
+    )
+    psfNumFibers = Field(
+        dtype=int, default=30, doc="Number of fibers in the grid for calculating the PSF correction"
+    )
+    psfNumRows = Field(
+        dtype=int, default=20, doc="Number of rows in the grid for calculating the PSF correction"
+    )
+    psfNumPhases = Field(
+        dtype=int,
+        default=4,
+        doc="Number of sub-pixel phases in y over which to average the line peak for the PSF correction",
+    )
+    psfGridMargin = Field(
+        dtype=int,
+        default=20,
+        doc="Margin from the top and bottom of the detector for the grid for the PSF correction (pixels)",
+    )
 
 
 class CentroidTracesTask(Task):
@@ -46,8 +71,24 @@ class CentroidTracesTask(Task):
         Task.__init__(self, *args, **kwargs)
         self.debugInfo = lsstDebug.Info(__name__)
 
-    def run(self, exposure, detectorMap, pfsConfig=None):
+    def run(
+        self,
+        exposure,
+        detectorMap,
+        pfsConfig=None,
+        psf: Optional[Psf] = None,
+        lineConfig: Optional[CentroidLinesConfig] = None,
+    ):
         """Centroid traces on an exposure
+
+        The trace centroider measures the peak of a single row of a
+        continuum (i.e., the PSF summed over y), while the arc line centroider
+        (`CentroidLinesTask`), whose measurements define the detectorMap,
+        measures the peak of the 2D image of a line. These differ where the
+        PSF's asymmetry in x varies with y. If ``config.doCorrectPsf`` and a
+        ``psf`` is provided, we correct the trace centroids for the difference
+        (see `pfs.drp.stella.centroidBias.calculatePsfPeakOffsets`), so they
+        can be combined with line measurements.
 
         Parameters
         ----------
@@ -57,6 +98,12 @@ class CentroidTracesTask(Task):
             Approximate mapping between fiberId,wavelength and x,y.
         pfsConfig : `pfs.datamodel.PfsConfig`, optional
             Top-end fiber configuration.
+        psf : `lsst.afw.detection.Psf`, optional
+            Model of the PSF of the exposure, for correcting the trace
+            centroids to the frame of the line peaks.
+        lineConfig : `CentroidLinesConfig`, optional
+            Configuration of the line centroider, for calculating the
+            correction. Defaults to the default configuration.
 
         Returns
         -------
@@ -73,8 +120,76 @@ class CentroidTracesTask(Task):
 
         lines = tracesToLines(detectorMap, traces, self.config.traceSpectralError)
         self.flagBadTraces(lines, detectorMap)
+        if self.config.doCorrectPsf:
+            if psf is None:
+                self.log.warning("No PSF model provided: not correcting trace centroids to the line frame")
+            else:
+                self.correctPsf(lines, psf, detectorMap, lineConfig)
 
         return lines
+
+    def correctPsf(
+        self,
+        lines: ArcLineSet,
+        psf: Psf,
+        detectorMap: DetectorMap,
+        lineConfig: Optional[CentroidLinesConfig] = None,
+    ) -> Optional[TracePeakCorrection]:
+        """Correct trace centroids to the frame of the line peaks
+
+        The correction (line peak minus trace peak) is calculated from the
+        PSF model on a grid of fibers and rows, and interpolated.
+
+        Parameters
+        ----------
+        lines : `ArcLineSet`
+            Trace measurements; modified in-place.
+        psf : `lsst.afw.detection.Psf`
+            Model of the PSF of the exposure.
+        detectorMap : `pfs.drp.stella.DetectorMap`
+            Mapping of fiberId,wavelength to x,y.
+        lineConfig : `CentroidLinesConfig`, optional
+            Configuration of the line centroider. Defaults to the default
+            configuration.
+
+        Returns
+        -------
+        correction : `pfs.drp.stella.centroidBias.TracePeakCorrection`
+            Correction that was applied, or `None` if there are no traces.
+        """
+        if len(lines) == 0:
+            return None
+        if lineConfig is None:
+            lineConfig = CentroidLinesConfig()
+        fiberId = np.unique(lines.fiberId).astype(np.int32)
+        correction = TracePeakCorrection.fromPsf(
+            psf,
+            detectorMap,
+            numFibers=self.config.psfNumFibers,
+            numRows=self.config.psfNumRows,
+            margin=self.config.psfGridMargin,
+            fiberId=fiberId,
+            numPhases=self.config.psfNumPhases,
+            footprintHeight=lineConfig.footprintHeight,
+            footprintWidth=lineConfig.footprintWidth,
+            centroidControl=lineConfig.centroider.makeControl(),
+            centroidPsf=makeGaussianPsf(lineConfig.fwhm, lineConfig.kernelSize),
+            peakSearch=lineConfig.peakSearch,
+            traceFwhm=self.config.fwhmCol,
+        )
+        dx = correction(lines.fiberId, lines.y)
+        lines.data["x"] = lines.x + dx
+        self.log.info(
+            "Corrected trace centroids to the line frame using the PSF: median %.4f, rms %.4f, "
+            "range %.4f to %.4f pix",
+            np.median(dx),
+            np.std(dx),
+            np.min(dx),
+            np.max(dx),
+        )
+        self.metadata["psfCorrectionMedian"] = float(np.median(dx))
+        self.metadata["psfCorrectionRms"] = float(np.std(dx))
+        return correction
 
     def convolveImage(self, exposure):
         """Convolve image by Gaussian kernel
