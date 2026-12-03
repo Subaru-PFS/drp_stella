@@ -13,7 +13,7 @@ from .DistortionContinued import Distortion
 from .OpticalModelDetectorMapContinued import OpticalModelDetectorMap
 from .PolynomialDistortionContinued import PolynomialDistortion
 from .fitDetectorMap import (
-    ArcLineResidualsSet, FitDetectorMapTask, FitDetectorMapConfig
+    ArcLineResidualsSet, FitDetectorMapTask, FitDetectorMapConfig, FittingError
 )
 
 if TYPE_CHECKING:
@@ -26,7 +26,16 @@ class AdjustDetectorMapConfig(FitDetectorMapConfig):
     """Configuration for AdjustDetectorMapTask"""
     def setDefaults(self):
         self.exclusionRadius = 4.0
-        self.order = 1
+        self.order = 0  # System is very stable when we don't accidentally change the focus
+        self.doDetectorCorrection = False  # The detector correction comes from the input detectorMap
+
+    def validate(self):
+        super().validate()
+        if self.doDetectorCorrection:
+            raise ValueError(
+                "doDetectorCorrection is not supported for AdjustDetectorMapTask: the detector correction "
+                "is carried over from the input detectorMap"
+            )
 
 
 class AdjustDetectorMapTask(FitDetectorMapTask):
@@ -109,7 +118,7 @@ class AdjustDetectorMapTask(FitDetectorMapTask):
         numGoodLines = good.sum()
 
         if numGoodLines < needNumLines:
-            raise RuntimeError(f"Insufficient good lines: {numGoodLines} vs {needNumLines}")
+            raise FittingError(f"Insufficient good lines: {numGoodLines} vs {needNumLines}")
         for ii in range(self.config.traceIterations or 1):
             self.log.debug("Commencing trace iteration %d", ii)
             residuals = self.calculateBaseResiduals(base, lines)
@@ -194,57 +203,30 @@ class AdjustDetectorMapTask(FitDetectorMapTask):
         residuals : `ArcLineResidualsSet`
             Arc line position residuals.
         """
-        # Convert to "pre-slit" coordinates, which are slit coordinates (spatial,spectral) in units of pixels
-        # We don't apply any slit distortions, since we're going to fit those.
-        modelSlit = detectorMap.slitModel.withoutDistortion().spectrographToPreSlit(
-            lines.fiberId, lines.wavelength
-        )
-        measSlit = detectorMap.slitModel.slitToPreSlit(
-            detectorMap.opticsModel.detectorToSlit(
-                detectorMap.detectorModel.pixelsToDetector(lines.x, lines.y)
-            )
-        )
-
-        slope = np.zeros(len(lines), dtype=float)
-        isTrace = lines.description == "Trace"
-        if np.any(isTrace):
-            delta = 1.0
-            dySlit = detectorMap.slitModel.slitToPreSlit(
-                detectorMap.opticsModel.detectorToSlit(
-                    detectorMap.detectorModel.pixelsToDetector(lines.x[isTrace], lines.y[isTrace] + delta)
-                )
-            )
-            slope[isTrace] = (dySlit[:, 0] - measSlit[isTrace, 0])  # dx/dy
+        positions = self.calculateSlitPositions(detectorMap, lines)
 
         # Measurement minus model: our fitted distortions get added to the model
-        xx = measSlit[:, 0]
-        yy = measSlit[:, 1]
-        xBase = modelSlit[:, 0]
-        yBase = modelSlit[:, 1]
-        dx = xx - xBase
-        dy = yy - yBase
-        xErr = lines.xErr
-        yErr = lines.yErr
+        dx = positions.xiMeas - positions.xiModel
+        dy = positions.etaMeas - positions.etaModel
 
         return ArcLineResidualsSet.fromColumns(
             fiberId=lines.fiberId,
             wavelength=lines.wavelength,
             x=dx,
             y=dy,
-            xOrig=xx,
-            yOrig=yy,
-            slope=slope,
-            xBase=xBase,
-            yBase=yBase,
-            xErr=xErr,
-            yErr=yErr,
+            xOrig=positions.xiMeas,
+            yOrig=positions.etaMeas,
+            xBase=positions.xiModel,
+            yBase=positions.etaModel,
+            xErr=lines.xErr,
+            yErr=lines.yErr,
             xx=lines.xx,
             yy=lines.yy,
             xy=lines.xy,
             flux=lines.flux,
             fluxErr=lines.fluxErr,
             fluxNorm=lines.fluxNorm,
-            flag=lines.flag | np.any(np.isnan(modelSlit), axis=1),
+            flag=lines.flag | np.isnan(positions.xiModel) | np.isnan(positions.etaModel),
             status=lines.status,
             description=lines.description,
             transition=lines.transition,
@@ -292,7 +274,6 @@ class AdjustDetectorMapTask(FitDetectorMapTask):
         yMeas: np.ndarray,
         xErr: np.ndarray,
         yErr: np.ndarray,
-        slope : np.ndarray,
         isLine: np.ndarray,
         DistortionClass: Type[Distortion],
     ) -> Distortion:
@@ -311,11 +292,9 @@ class AdjustDetectorMapTask(FitDetectorMapTask):
             Measured position for each line (pixels).
         xErr, yErr : `numpy.ndarray` of `float`
             Error in measured position for each line (pixels).
-        slope : `numpy.ndarray` of `float`
-            (Inverse) slope of trace (dx/dy; pixels per pixel). Only set for
-            lines where ``useForWavelength`` is `False`.
         isLine : `numpy.ndarray` of `bool`
-            Is this point a line? Otherwise, it's a trace.
+            Is this point a line? Otherwise, it's a trace, which has no
+            spectral measurement.
         DistortionClass : `type`
             Class to use for the distortion.
 
@@ -337,7 +316,6 @@ class AdjustDetectorMapTask(FitDetectorMapTask):
             xErr,
             yErr,
             isLine,
-            slope,
             threshold,
             forced,
             parameters,

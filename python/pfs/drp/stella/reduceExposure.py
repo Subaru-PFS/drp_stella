@@ -31,6 +31,7 @@ from lsst.pipe.base.connectionTypes import PrerequisiteInput as PrerequisiteConn
 from lsst.pipe.base import QuantumContext
 from lsst.pipe.base.connections import InputQuantizedConnection, OutputQuantizedConnection
 from lsst.daf.butler import DataCoordinate
+from lsst.afw.detection import Psf
 from lsst.afw.image import Exposure, Mask
 
 from .datamodel.pfsConfig import PfsConfig
@@ -55,6 +56,7 @@ from .fiberProfileSet import FiberProfileSet
 from .screen import ScreenResponseTask
 from .barycentricCorrection import calculateBarycentricCorrection
 from .pipelines.lookups import lookupFiberNorms
+from .pipelines.measureCentroids import getOptionalPsf
 from .applyFluxCal import applyFiberNorms
 from .fitDetectorMap import FittingError
 from .scatteredLight import ScatteredLightTask
@@ -121,6 +123,15 @@ class ReduceExposureConnections(
         dimensions=("instrument", "arm", "spectrograph"),
         isCalibration=True,
     )
+    psf = PrerequisiteConnection(
+        name="imagePsf",
+        doc="PSF model, for correcting trace centroids to the frame of the line peaks",
+        storageClass="Psf",
+        dimensions=("instrument", "arm", "spectrograph"),
+        isCalibration=True,
+        multiple=True,  # So it can be optional
+        minimum=0,
+    )
 
     outputExposure = OutputConnection(
         name="calexp",
@@ -174,6 +185,8 @@ class ReduceExposureConnections(
             self.prerequisiteInputs.remove("skyNorms")
         if not self.config.doArmLsf:
             self.prerequisiteInputs.remove("armLsf")
+        if not self.config.centroidTraces.doCorrectPsf:
+            self.prerequisiteInputs.remove("psf")
 
 
 class ReduceExposureConfig(PipelineTaskConfig, pipelineConnections=ReduceExposureConnections):
@@ -313,6 +326,7 @@ class ReduceExposureTask(PipelineTask):
             inputs["skyNorms"] = None
         if not self.config.doArmLsf:
             inputs["armLsf"] = None
+        inputs["psf"] = getOptionalPsf(inputs)
         outputs = self.run(**inputs, dataId=dataId)
         if outputs.apCorr is None:  # e.g., for a quartz
             del outputRefs.apCorr
@@ -330,6 +344,7 @@ class ReduceExposureTask(PipelineTask):
         dataId: dict[str, str] | DataCoordinate,
         crMask: Mask | None = None,
         armLsf: ArmLsf | None = None,
+        psf: Psf | None = None,
     ) -> Struct:
         """Process an arm exposure
 
@@ -352,6 +367,9 @@ class ReduceExposureTask(PipelineTask):
         armLsf : `pfs.drp.stella.ArmLsf`, optional
             Line-spread function of the detector; if not provided, the pfsArm
             gets a Gaussian placeholder.
+        psf : `lsst.afw.detection.Psf`, optional
+            PSF model, for correcting trace centroids to the frame of the line
+            peaks when adjusting the detectorMap.
 
         Returns
         -------
@@ -404,7 +422,7 @@ class ReduceExposureTask(PipelineTask):
             exposure.mask |= crMask
 
         measurements = self.measure(
-            exposure, pfsConfig, fiberProfiles, detectorMap, fiberNorms, boxcarWidth, arm
+            exposure, pfsConfig, fiberProfiles, detectorMap, fiberNorms, boxcarWidth, arm, psf
         )
 
         lsf = self.defaultLsf(arm, pfsConfig.fiberId, measurements.detectorMap)
@@ -551,6 +569,7 @@ class ReduceExposureTask(PipelineTask):
         fiberNorms: PfsFiberNorms | None,
         boxcarWidth: int,
         arm: str,
+        psf: Psf | None = None,
     ) -> Struct:
         fiberTraces = fiberProfiles.makeFiberTracesFromDetectorMap(detectorMap, boxcarWidth)
         refLines = self.readLineList.run(detectorMap, exposure.getMetadata(), arm=arm)
@@ -561,7 +580,9 @@ class ReduceExposureTask(PipelineTask):
                 exposure, refLines, detectorMap, pfsConfig, fiberTraces, seed=seed
             )
         if self.config.doForceTraces or not lines:
-            traces = self.centroidTraces.run(exposure, detectorMap, pfsConfig)
+            traces = self.centroidTraces.run(
+                exposure, detectorMap, pfsConfig, psf=psf, lineConfig=self.config.centroidLines
+            )
             lines.extend(traces)
 
         windowed = isWindowed(exposure.getMetadata(), exposure.getHeight())
