@@ -12,7 +12,7 @@ from pfs.drp.stella.traces import findTracePeaks, centroidPeak, TracePeak, extra
 from pfs.drp.stella.images import convolveImage
 from .DetectorMapContinued import DetectorMap
 from .arcLine import ArcLineSet
-from .centroidBias import TracePeakCorrection
+from .centroidBias import TracePeakCorrection, getPsfCandidateRowRange
 from .centroidLines import CentroidLinesConfig
 from .referenceLine import ReferenceLineSource, ReferenceLineStatus
 from .utils.psf import CENTROID_FWHM, fwhmToSigma, makeGaussianPsf
@@ -59,6 +59,20 @@ class CentroidTracesConfig(Config):
         dtype=int,
         default=20,
         doc="Margin from the top and bottom of the detector for the grid for the PSF correction (pixels)",
+    )
+    psfRestrictRows = Field(
+        dtype=bool,
+        default=True,
+        doc="Restrict the PSF correction to the rows covered by the PSF model's candidates (if known), "
+        "holding it constant beyond them? The PSF model is extrapolated beyond its candidates.",
+    )
+    psfMaxCoreNegativity = Field(
+        dtype=float,
+        default=0.02,
+        optional=True,
+        doc="Maximum negative pixel value in the core of the PSF model, relative to its peak, for the PSF "
+        "correction; where the PSF model is more negative, it is unreliable and the correction is "
+        "interpolated from elsewhere. None means no limit.",
     )
 
 
@@ -155,28 +169,44 @@ class CentroidTracesTask(Task):
         Returns
         -------
         correction : `pfs.drp.stella.centroidBias.TracePeakCorrection`
-            Correction that was applied, or `None` if there are no traces.
+            Correction that was applied, or `None` if there are no traces or
+            the PSF model is nowhere reliable.
         """
         if len(lines) == 0:
             return None
         if lineConfig is None:
             lineConfig = CentroidLinesConfig()
         fiberId = np.unique(lines.fiberId).astype(np.int32)
-        correction = TracePeakCorrection.fromPsf(
-            psf,
-            detectorMap,
-            numFibers=self.config.psfNumFibers,
-            numRows=self.config.psfNumRows,
-            margin=self.config.psfGridMargin,
-            fiberId=fiberId,
-            numPhases=self.config.psfNumPhases,
-            footprintHeight=lineConfig.footprintHeight,
-            footprintWidth=lineConfig.footprintWidth,
-            centroidControl=lineConfig.centroider.makeControl(),
-            centroidPsf=makeGaussianPsf(lineConfig.fwhm, lineConfig.kernelSize),
-            peakSearch=lineConfig.peakSearch,
-            traceFwhm=self.config.fwhmCol,
-        )
+        rowRange = getPsfCandidateRowRange(psf) if self.config.psfRestrictRows else None
+        try:
+            correction = TracePeakCorrection.fromPsf(
+                psf,
+                detectorMap,
+                numFibers=self.config.psfNumFibers,
+                numRows=self.config.psfNumRows,
+                margin=self.config.psfGridMargin,
+                fiberId=fiberId,
+                numPhases=self.config.psfNumPhases,
+                rowRange=rowRange,
+                maxCoreNegativity=self.config.psfMaxCoreNegativity,
+                footprintHeight=lineConfig.footprintHeight,
+                footprintWidth=lineConfig.footprintWidth,
+                centroidControl=lineConfig.centroider.makeControl(),
+                centroidPsf=makeGaussianPsf(lineConfig.fwhm, lineConfig.kernelSize),
+                peakSearch=lineConfig.peakSearch,
+                traceFwhm=self.config.fwhmCol,
+            )
+        except RuntimeError as exc:
+            self.log.warning("Not correcting trace centroids to the line frame: %s", exc)
+            return None
+        if correction.numInvalid > 0:
+            self.log.info(
+                "PSF correction: replaced %d/%d grid points where the PSF model is unreliable "
+                "(candidate rows: %s)",
+                correction.numInvalid,
+                correction.dx.size,
+                "unknown" if rowRange is None else f"{rowRange[0]:.0f} to {rowRange[1]:.0f}",
+            )
         dx = correction(lines.fiberId, lines.y)
         lines.data["x"] = lines.x + dx
         self.log.info(

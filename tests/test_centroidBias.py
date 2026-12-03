@@ -1,3 +1,5 @@
+import types
+
 import numpy as np
 
 import lsst.utils.tests
@@ -6,9 +8,11 @@ from lsst.afw.detection import GaussianPsf
 from lsst.afw.image import ImageD, ImageF, MaskedImageF, makeExposure
 from lsst.afw.math import FixedKernel
 from lsst.geom import Point2D
-from lsst.meas.algorithms import KernelPsf
+from lsst.meas.algorithms import ImagePsf, KernelPsf
 
 from pfs.drp.stella.centroidBias import (
+    getPsfCandidateRowRange,
+    measurePsfCoreNegativity,
     TracePeakCorrection,
     calculatePeakToCentroidBias,
     calculatePsfPeakOffsets,
@@ -16,6 +20,7 @@ from pfs.drp.stella.centroidBias import (
 )
 from pfs.drp.stella.centroidLines import CentroidLinesConfig
 from pfs.drp.stella.centroidTraces import CentroidTracesTask
+from pfs.drp.stella.convolvedPsf import ConvolvedPsf
 from pfs.drp.stella.synthetic import SyntheticConfig, makeSyntheticDetectorMap
 from pfs.drp.stella.tests import runTests
 from pfs.drp.stella.utils.psf import makeGaussianPsf
@@ -341,6 +346,115 @@ class TracePeakCorrectionTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsEqual(grid.rows, correction.rows)
         self.assertEqual(grid.xx.shape, (3, 5))
         self.assertFloatsAlmostEqual(grid.xx[:, 0], detMap.getXCenter(grid.fiberId, np.full(3, grid.rows[0])))
+        self.assertEqual(correction.numInvalid, 0)
+
+    def testFromPsfRowRange(self):
+        """Rows outside the reliable range take the nearest reliable value"""
+        psf = PositionDependentPsf()
+        config = SyntheticConfig()
+        config.width = 300
+        config.height = 200
+        detMap = makeSyntheticDetectorMap(config)
+        kwargs = dict(numFibers=3, numRows=8, margin=20, numPhases=1)
+        full = TracePeakCorrection.fromPsf(psf, detMap, **kwargs)
+        rowRange = (60.0, 140.0)
+        restricted = TracePeakCorrection.fromPsf(psf, detMap, rowRange=rowRange, **kwargs)
+        inside = (full.rows >= rowRange[0]) & (full.rows <= rowRange[1])
+        self.assertEqual(restricted.numInvalid, 3 * np.sum(~inside))
+        self.assertFloatsAlmostEqual(restricted.dx[:, inside], full.dx[:, inside], atol=1.0e-12)
+        self.assertTrue(np.all(np.isnan(restricted.dx[:, ~inside])))
+        first = full.rows[inside][0]
+        last = full.rows[inside][-1]
+        fiberId = full.fiberId
+        self.assertFloatsAlmostEqual(restricted(fiberId, full.rows[0]), full(fiberId, first), atol=1.0e-12)
+        self.assertFloatsAlmostEqual(restricted(fiberId, full.rows[-1]), full(fiberId, last), atol=1.0e-12)
+        # The correction varies in rows, so this is a real test
+        self.assertGreater(np.max(np.abs(full.dx[:, 0] - full.dx[:, inside][:, 0])), 1.0e-3)
+
+        with self.assertRaises(RuntimeError):
+            TracePeakCorrection.fromPsf(psf, detMap, rowRange=(1000.0, 2000.0), **kwargs)
+
+    def testFromPsfNegativity(self):
+        """Grid points where the PSF core is negative are interpolated"""
+        psf = PositionDependentPsf(negativeAbove=100.0)
+        config = SyntheticConfig()
+        config.width = 300
+        config.height = 200
+        detMap = makeSyntheticDetectorMap(config)
+        kwargs = dict(numFibers=3, numRows=8, margin=20, numPhases=1)
+        correction = TracePeakCorrection.fromPsf(psf, detMap, maxCoreNegativity=0.02, **kwargs)
+        bad = correction.rows > 100.0
+        self.assertEqual(correction.numInvalid, 3 * np.sum(bad))
+        self.assertTrue(np.all(np.isnan(correction.dx[:, bad])))
+        self.assertTrue(np.all(np.isfinite(correction.dx[:, ~bad])))
+        last = correction.rows[~bad][-1]
+        self.assertFloatsAlmostEqual(
+            correction(correction.fiberId, 180.0), correction(correction.fiberId, last), atol=1.0e-12
+        )
+
+        # Without the limit, nothing is rejected
+        correction = TracePeakCorrection.fromPsf(psf, detMap, **kwargs)
+        self.assertEqual(correction.numInvalid, 0)
+
+
+class PositionDependentPsf(ImagePsf):
+    """PSF whose x asymmetry varies with row
+
+    Optionally, the core has a negative pixel above some row.
+    """
+
+    def __init__(self, negativeAbove=None):
+        super().__init__()
+        self._negativeAbove = negativeAbove
+
+    def _getPsf(self, position):
+        psf = makeSkewedPsf(wingAmplitude=0.05 + 0.3 * position.getY() / 200.0)
+        if self._negativeAbove is None or position.getY() <= self._negativeAbove:
+            return psf
+        image = psf.computeKernelImage(Point2D(0, 0))
+        center = image.getDimensions() // 2
+        image.array[center.getY(), center.getX() + 2] = -0.1 * image.array.max()
+        return KernelPsf(FixedKernel(image))
+
+    def __deepcopy__(self, meta=None):
+        return PositionDependentPsf(self._negativeAbove)
+
+    def _doComputeKernelImage(self, position, color=None):
+        return self._getPsf(position).computeKernelImage(position)
+
+    def _doComputeImage(self, position, color=None):
+        return self._getPsf(position).computeImage(position)
+
+    def _doComputeBBox(self, position, color=None):
+        return self._getPsf(position).computeBBox(position)
+
+
+class PsfReliabilityTestCase(lsst.utils.tests.TestCase):
+    """Tests of getPsfCandidateRowRange and measurePsfCoreNegativity"""
+
+    def testRowRange(self):
+        psf = GaussianPsf(25, 25, 1.5)
+        self.assertIsNone(getPsfCandidateRowRange(psf))
+        stars = [
+            types.SimpleNamespace(image_pos=types.SimpleNamespace(x=10.0, y=yy)) for yy in (30.0, 5.0, 70.0)
+        ]
+        fake = types.SimpleNamespace(_piffResult=types.SimpleNamespace(stars=stars))
+        self.assertEqual(getPsfCandidateRowRange(fake), (5.0, 70.0))
+
+        # Unwraps a ConvolvedPsf
+        kernel = FixedKernel(GaussianPsf(5, 5, 0.5).computeKernelImage(Point2D(0, 0)))
+        convolved = ConvolvedPsf(psf, kernel)
+        self.assertIsNone(getPsfCandidateRowRange(convolved))
+
+    def testNegativity(self):
+        psf = GaussianPsf(25, 25, 1.5)
+        values = measurePsfCoreNegativity(psf, np.array([10.0, np.nan]), np.array([20.0, 20.0]))
+        self.assertGreaterEqual(values[0], 0.0)
+        self.assertTrue(np.isnan(values[1]))
+
+        negative = PositionDependentPsf(negativeAbove=0.0)
+        values = measurePsfCoreNegativity(negative, np.array([10.0]), np.array([20.0]))
+        self.assertFloatsAlmostEqual(values[0], -0.1, rtol=1.0e-6)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

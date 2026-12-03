@@ -13,7 +13,7 @@ from lsst.geom import Box2D, Box2I, Extent2I, Point2D, Point2I
 from lsst.meas.base import SdssCentroidAlgorithm, SdssCentroidControl
 from lsst.pipe.base import Struct
 
-from .convolvedPsf import correlateWithKernel
+from .convolvedPsf import ConvolvedPsf, correlateWithKernel
 from .DetectorMapContinued import DetectorMap
 from .images import calculateCentroid
 from .makeFootprint import makeFootprint
@@ -521,6 +521,70 @@ def makeFiberRowGrid(
     return Struct(fiberId=gridFiberId, rows=rows, xx=xx)
 
 
+def getPsfCandidateRowRange(psf: Psf) -> Optional[Tuple[float, float]]:
+    """Get the range of rows covered by the PSF model's candidates
+
+    Beyond this range, the PSF model is extrapolated, and may not be reliable.
+
+    Parameters
+    ----------
+    psf : `lsst.afw.detection.Psf`
+        Point-spread function model. Only a `PiffPsf` (possibly wrapped in a
+        `ConvolvedPsf`) records the positions of its candidates.
+
+    Returns
+    -------
+    rowRange : `tuple` of two `float`, or `None`
+        Minimum and maximum row of the candidates, or `None` if unknown.
+    """
+    if isinstance(psf, ConvolvedPsf):
+        psf = psf.psf
+    stars = getattr(getattr(psf, "_piffResult", None), "stars", None)
+    if not stars:
+        return None
+    rows = np.array([star.image_pos.y for star in stars])
+    return float(rows.min()), float(rows.max())
+
+
+def measurePsfCoreNegativity(
+    psf: Psf, x: np.ndarray, y: np.ndarray, halfWidth: int = 3
+) -> np.ndarray:
+    """Measure the most negative pixel in the core of the PSF model
+
+    A physical PSF has no significantly negative pixels in its core; a PSF
+    model with them is not reliable (e.g., where it is extrapolated or poorly
+    constrained).
+
+    Parameters
+    ----------
+    psf : `lsst.afw.detection.Psf`
+        Point-spread function model.
+    x, y : `numpy.ndarray` of `float`
+        Positions at which to evaluate the PSF. Non-finite positions give
+        NaN.
+    halfWidth : `int`
+        Half-width of the core box (pixels).
+
+    Returns
+    -------
+    negativity : `numpy.ndarray` of `float`
+        Minimum pixel value in the core, relative to the maximum value of the
+        PSF image. Values below zero indicate negative pixels.
+    """
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    result = np.full(x.shape, np.nan)
+    for index in zip(*np.nonzero(np.isfinite(x) & np.isfinite(y))):
+        image = psf.computeKernelImage(Point2D(x[index], y[index])).array
+        center = Point2I(image.shape[1] // 2, image.shape[0] // 2)
+        core = image[
+            max(center.getY() - halfWidth, 0) : center.getY() + halfWidth + 1,
+            max(center.getX() - halfWidth, 0) : center.getX() + halfWidth + 1,
+        ]
+        result[index] = core.min() / image.max()
+    return result
+
+
 @dataclass
 class TracePeakCorrection:
     """Correction to trace positions for the difference from the line peaks
@@ -539,11 +603,14 @@ class TracePeakCorrection:
     dx : `numpy.ndarray` of `float`, shape ``(F, R)``
         Correction (pixels) to add to trace positions: line peak minus trace
         peak. May contain NaNs, which are filled by interpolation.
+    numInvalid : `int`
+        Number of grid points (on the detector) rejected as unreliable.
     """
 
     fiberId: np.ndarray
     rows: np.ndarray
     dx: np.ndarray
+    numInvalid: int = 0
 
     def __post_init__(self):
         self.fiberId = np.asarray(self.fiberId, dtype=int)
@@ -609,6 +676,8 @@ class TracePeakCorrection:
         margin: int = 20,
         fiberId: Optional[np.ndarray] = None,
         numPhases: int = 4,
+        rowRange: Optional[Tuple[float, float]] = None,
+        maxCoreNegativity: Optional[float] = None,
         **kwargs,
     ) -> "TracePeakCorrection":
         """Calculate the correction from a PSF model
@@ -636,6 +705,16 @@ class TracePeakCorrection:
             the ``detectorMap``.
         numPhases : `int`
             Number of sub-pixel phases in y over which to average.
+        rowRange : `tuple` of two `float`, optional
+            Range of rows over which the PSF model is reliable (e.g., the
+            range covered by its candidates; see
+            `getPsfCandidateRowRange`). Grid points outside this range are
+            replaced by the nearest reliable values.
+        maxCoreNegativity : `float`, optional
+            Maximum negative pixel value in the core of the PSF model,
+            relative to its peak (see `measurePsfCoreNegativity`). Grid points
+            where the PSF model has more negative pixels are unreliable, and
+            are replaced by interpolating between the reliable values.
         **kwargs
             Additional parameters for `calculatePsfPeakOffsets`.
 
@@ -658,7 +737,19 @@ class TracePeakCorrection:
         with np.errstate(invalid="ignore"), warnings.catch_warnings():
             warnings.simplefilter("ignore", category=RuntimeWarning)  # All-NaN slices
             mean = np.nanmean(dx, axis=0)
-        return cls(grid.fiberId, grid.rows, mean)
+
+        valid = np.isfinite(grid.xx)
+        if rowRange is not None:
+            valid &= (rowGrid >= rowRange[0]) & (rowGrid <= rowRange[1])
+        if maxCoreNegativity is not None:
+            negativity = np.full(grid.xx.shape, np.nan)
+            negativity[valid] = measurePsfCoreNegativity(psf, grid.xx[valid], rowGrid[valid])
+            valid &= negativity >= -maxCoreNegativity
+        numInvalid = int(np.sum(np.isfinite(grid.xx) & ~valid))
+        if not np.any(valid & np.isfinite(mean)):
+            raise RuntimeError("No grid points with a reliable PSF model for the trace peak correction")
+        mean[~valid] = np.nan
+        return cls(grid.fiberId, grid.rows, mean, numInvalid=numInvalid)
 
     def __call__(self, fiberId: np.ndarray, row: np.ndarray) -> np.ndarray:
         """Evaluate the correction
