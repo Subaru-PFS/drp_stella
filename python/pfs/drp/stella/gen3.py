@@ -782,6 +782,54 @@ def certifyFiberProfiles(
     )
 
 
+def certifyImagePsfs(
+    repo: str,
+    instrument: str,
+    datasetType: str,
+    collection: str,
+    target: str,
+    timespan: Timespan,
+    transfer: Optional[str] = "copy",
+) -> list[DatasetRef]:
+    """Ingest and certify imagePsfs.
+
+    `pfs.drp.stella.psfMatchCalibs.PsfMatchCalibsTask` uses the calib imagePsf
+    to make a new imagePsf (``imagePsf_candidate``, the calib convolved with
+    a PSF-matching kernel). In order to avoid cycles, the new imagePsf is a
+    separate dataset type from the calib imagePsf dataset type.
+
+    Parameters
+    ----------
+    repo : `str`
+        URI string of the Butler repo to use.
+    instrument : `str`
+        Instrument name or fully-qualified class name as a string.
+    datasetType : `str`
+        Dataset type of the imagePsfs to certify.
+    collection : `str`
+        The collection containing the files to certify.
+    target : `str`
+        The collection to which the certified imagePsfs will be added.
+    timespan : `Timespan`
+        Timespan to use for certification.
+    transfer : `str`, optional
+        Transfer mode to use for ingest. If not `None`, must be one of 'auto',
+        'move', 'copy', 'direct', 'split', 'hardlink', 'relsymlink' or
+        'symlink'.
+    """
+    return certifyDatasets(
+        repo,
+        instrument,
+        datasetType,
+        "imagePsf",
+        FitsGenericFormatter,
+        collection,
+        target,
+        timespan,
+        transfer=transfer,
+    )
+
+
 def defineFiberProfilesInputs(
     repo: str,
     instrument: str,
