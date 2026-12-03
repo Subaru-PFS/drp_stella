@@ -36,8 +36,9 @@ __all__ = (
     "measureLitFiberSeparation",
 )
 
-# Size (pixels) of PSF candidate stamps; the fit and QA must use the same size
-DEFAULT_KERNEL_SIZE = 17
+# Size (pixels) of PSF candidate stamps; the fit and QA must use the same size. This must be at least
+# modelSize/samplingSize (13/0.7 = 18.6 pixels).
+DEFAULT_KERNEL_SIZE = 19
 
 
 def selectGoodSources(catalog: SourceCatalog, badLineStatus: ReferenceLineStatus) -> np.ndarray:
@@ -506,7 +507,9 @@ class FitImagePsfConfig(PipelineTaskConfig, pipelineConnections=FitImagePsfConne
         # re-extract a fresh, unmasked copy from the original exposure instead of reusing the one we
         # mask in maskNeighboringFibers() (PsfCandidate only caches/reuses a stamp at one fixed size).
         determinerConfig = self.psfDeterminer["piff"]
-        determinerConfig.modelSize = 11
+        # The PSF has significant wings (~1% of the peak at 4-5 pixels), so the model needs to extend
+        # beyond 11*0.7/2 = 3.85 pixels.
+        determinerConfig.modelSize = 13
         determinerConfig.stampSize = self.makePsfCandidates.kernelSize
         # Default of 300 silently down-samples away most of our candidates; our informed
         # selection means we usually have far more good, isolated lines available than that.
