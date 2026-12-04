@@ -5,6 +5,7 @@ import lsst.utils.tests
 from lsst.afw.cameraGeom.testUtils import DetectorWrapper
 
 from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, findSlowProtons
+from pfs.drp.stella.cosmicray import gaussianMinimumStatistics
 from pfs.drp.stella.tests import runTests
 
 
@@ -297,6 +298,77 @@ class SaturationLevelTestCase(lsst.utils.tests.TestCase):
             afwImage.ExposureF(8, 8)
         )
         self.assertTrue(np.all(np.isnan(level)))
+
+
+def makeFlatExposures(num, detectorName="b1", level=1000.0, scales=None, seed=12345, size=200):
+    """Make exposures of a flat field with Poisson-like noise"""
+    rng = np.random.default_rng(seed)
+    if scales is None:
+        scales = np.ones(num)
+    exposures = []
+    for scale in scales:
+        exposure = afwImage.ExposureF(size, size)
+        exposure.setDetector(DetectorWrapper(name=detectorName, id=1).detector)
+        mean = level*scale
+        exposure.image.array[:] = mean + rng.normal(0.0, np.sqrt(mean), (size, size))
+        exposure.variance.array[:] = mean
+        exposures.append(exposure)
+    return exposures
+
+
+class CleanImageTestCase(lsst.utils.tests.TestCase):
+    """The clean image and the noise normalisation"""
+
+    def setUp(self):
+        self.task = CosmicRayTask(config=CosmicRayConfig(), name="cosmicray")
+
+    def testMinimumStatistics(self):
+        """The statistics of the minimum of Gaussians match the analytic values for two"""
+        mean, variance = gaussianMinimumStatistics(2)
+        self.assertFloatsAlmostEqual(mean, -1/np.sqrt(np.pi), atol=1.0e-6)
+        self.assertFloatsAlmostEqual(variance, 1 - 1/np.pi, atol=1.0e-6)
+        self.assertEqual(gaussianMinimumStatistics(1), (0.0, 1.0))
+
+    def testDebiasedMinimum(self):
+        """The clean image of a few exposures is unbiased, with the right variance"""
+        for num in (2, 3, 4):
+            exposures = makeFlatExposures(num, seed=num)
+            clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+            image = clean.image.image.array
+            self.assertFloatsAlmostEqual(np.mean(image), 1000.0, atol=0.3, msg=f"num={num}")
+            self.assertFloatsAlmostEqual(
+                np.var(image), np.mean(clean.image.variance.array), rtol=0.03, msg=f"num={num}"
+            )
+
+    def testMaskedPixelsExcluded(self):
+        """A masked pixel in one exposure doesn't make a CR in the others"""
+        exposures = makeFlatExposures(2)
+        bad = exposures[0].mask.getPlaneBitMask("BAD")
+        exposures[0].image.array[100, 50:53] = -5000.0  # A garbage value, as ISR may leave in a BAD pixel
+        exposures[0].mask.array[100, 50:53] |= bad
+        exposures[0].mask.array[0:5, 0:5] |= bad
+        exposures[1].mask.array[0:5, 0:5] |= bad  # Masked in all: still used
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        self.assertTrue(np.all(clean.image.image.array[100, 50:53] > 900.0))
+        self.assertTrue(np.all(np.isfinite(clean.image.image.array[0:5, 0:5])))
+        self.task.run(exposures)
+        crBit = exposures[1].mask.getPlaneBitMask("CR")
+        self.assertFalse(np.any(exposures[1].mask.array[100, 50:53] & crBit))
+
+    def testIsrCrsRestored(self):
+        """CRs flagged by ISR (on the H4RGs) are kept in the mask"""
+        exposures = makeFlatExposures(2, detectorName="n1")
+        crBit = exposures[0].mask.getPlaneBitMask("CR")
+        exposures[0].mask.array[30, 40] |= crBit
+        result = self.task.run(exposures)
+        self.assertTrue(result.masks[0].array[30, 40] & crBit)
+        self.assertFalse(result.masks[1].array[30, 40] & crBit)
+
+    def testChiRmsMixedExposureTimes(self):
+        """The noise normalisation is unity for correct variances, whatever the exposure times"""
+        exposures = makeFlatExposures(4, scales=[1.0, 1.0, 4.8, 4.8])
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        self.assertFloatsAlmostEqual(self.task.calculateChiRms(exposures, clean), 1.0, atol=0.02)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
