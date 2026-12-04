@@ -159,6 +159,52 @@ class SlowProtonTestCase(lsst.utils.tests.TestCase):
         self.assertFalse(np.any(protons[:15, :]))
         self.assertFalse(np.any(protons[45:, :]))
 
+    def addSaturated(self, x0, y0):
+        """Add a narrow event whose core is saturated, and interpolated by ISR to zero
+
+        Like the event at (3967, 52) in b1 of visit 156279, the unsaturated
+        pixels are fainter than the core threshold.
+
+        Returns the event and the saturated pixels.
+        """
+        blob = self.addBlob(x0, y0, 15000.0, 1.0)
+        saturated = np.zeros(self.shape, dtype=bool)
+        saturated[y0 - 1:y0 + 2, x0] = True
+        saturated[y0, x0 - 1:x0 + 2] = True
+        self.image[saturated] = 0.0
+        return blob, saturated
+
+    def testSaturatedBlobIsMasked(self):
+        """A saturated event touching no CR is masked, whatever ISR interpolated into it"""
+        blob, saturated = self.addSaturated(30, 30)
+        clean = np.zeros(self.shape)
+        self.assertEqual(self.find(clean=clean).sum(), 0)  # Too faint without the saturated pixels
+        protons = self.find(clean=clean, saturated=saturated)
+        self.assertTrue(np.all(protons[blob > 5*self.noise]))
+        self.assertTrue(np.all(protons[saturated]))
+
+    def testSaturatedEndOfTrack(self):
+        """A track ending in a saturated blob is masked"""
+        blob, saturated = self.addSaturated(30, 30)
+        self.image[30, 33:45] += 5000.0
+        self.crMask[30, 34:45] = True
+        protons = self.find(saturated=saturated)
+        self.assertTrue(np.all(protons[blob > 5*self.noise]))
+        self.assertTrue(np.all(protons[self.crMask]))
+
+    def testLineSaturatedInOneExposure(self):
+        """A bright line saturated in only one exposure is left alone
+
+        The clean image is bright there, so the saturated pixels fail the
+        contrast test, even though the line is brighter in this exposure.
+        """
+        clean = np.zeros(self.shape)
+        clean[48:53, 10:90] = 60000.0
+        saturated = np.zeros(self.shape, dtype=bool)
+        saturated[50, 10:90] = True
+        self.image[48:53, 10:90] += 3000.0
+        self.assertEqual(self.find(clean=clean, saturated=saturated).sum(), 0)
+
 
 class VarianceTestCase(lsst.utils.tests.TestCase):
     """Finding CRs in multiple exposures"""
@@ -179,6 +225,35 @@ class VarianceTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(np.all(exposures[1].mask.array[50:53, 40] & exposures[1].mask.getPlaneBitMask("CR")))
         for exp, variance in zip(exposures, variances):
             np.testing.assert_array_equal(exp.variance.array, variance)
+
+    def testSaturatedEvent(self):
+        """Pixels saturated in only one exposure can seed a slow proton"""
+        rng = np.random.default_rng(12345)
+        exposures = []
+        for _ in range(2):
+            exposure = afwImage.ExposureF(100, 100)
+            exposure.setDetector(DetectorWrapper(name="b1", id=1).detector)
+            exposure.image.array[:] = 1000.0 + rng.normal(0.0, np.sqrt(1000.0), (100, 100))
+            exposure.variance.array[:] = 1000.0
+            exposures.append(exposure)
+        # Like the event at (3967, 52) in b1 of visit 156279: a narrow event, whose saturated core
+        # ISR has interpolated to the background, leaving unsaturated pixels below the core threshold
+        yy, xx = np.indices((100, 100))
+        blob = 15000.0*np.exp(-0.5*((xx - 40)**2 + (yy - 50)**2))
+        saturated = np.zeros((100, 100), dtype=bool)
+        saturated[49:52, 40] = True
+        saturated[50, 39:42] = True
+        exposures[1].image.array[:] += blob
+        exposures[1].image.array[saturated] = 1000.0  # Interpolated by ISR
+        satBit = exposures[1].mask.getPlaneBitMask("SAT")
+        exposures[1].mask.array[saturated] |= satBit
+        for exp in exposures:
+            exp.mask.array[0:5, 0:5] |= satBit  # Saturated in all exposures: not a CR
+        CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").run(exposures)
+        crBit = exposures[1].mask.getPlaneBitMask("CR")
+        self.assertTrue(np.all(exposures[1].mask.array[blob > 1000.0] & crBit))
+        for exp in exposures:
+            self.assertFalse(np.any(exp.mask.array[0:5, 0:5] & crBit))
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
