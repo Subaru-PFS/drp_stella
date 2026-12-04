@@ -192,6 +192,22 @@ class SlowProtonTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(np.all(protons[blob > 5*self.noise]))
         self.assertTrue(np.all(protons[self.crMask]))
 
+    def testSaturatedEventOnTrace(self):
+        """A saturated event on a moderately bright trace is masked, given the saturation level
+
+        Its true peak is at least the saturation level, so it stands out from
+        the trace, even though ISR interpolated it to less than the core
+        threshold.
+        """
+        blob, saturated = self.addSaturated(30, 30)
+        clean = np.zeros(self.shape)
+        clean[:, 28:33] = 5000.0  # A trace
+        self.assertEqual(self.find(clean=clean, saturated=saturated).sum(), 0)  # Floor is coreThreshold
+        protons = self.find(clean=clean, saturated=saturated, saturationLevel=75000.0)
+        self.assertTrue(np.all(protons[blob > 5*self.noise]))
+        level = np.full(self.shape, np.nan)  # Unknown saturation level: falls back to coreThreshold
+        self.assertEqual(self.find(clean=clean, saturated=saturated, saturationLevel=level).sum(), 0)
+
     def testLineSaturatedInOneExposure(self):
         """A bright line saturated in only one exposure is left alone
 
@@ -203,7 +219,7 @@ class SlowProtonTestCase(lsst.utils.tests.TestCase):
         saturated = np.zeros(self.shape, dtype=bool)
         saturated[50, 10:90] = True
         self.image[48:53, 10:90] += 3000.0
-        self.assertEqual(self.find(clean=clean, saturated=saturated).sum(), 0)
+        self.assertEqual(self.find(clean=clean, saturated=saturated, saturationLevel=75000.0).sum(), 0)
 
 
 class VarianceTestCase(lsst.utils.tests.TestCase):
@@ -254,6 +270,33 @@ class VarianceTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(np.all(exposures[1].mask.array[blob > 1000.0] & crBit))
         for exp in exposures:
             self.assertFalse(np.any(exp.mask.array[0:5, 0:5] & crBit))
+
+
+class SaturationLevelTestCase(lsst.utils.tests.TestCase):
+    """The saturation level of each pixel, in electrons"""
+
+    def testOriginalGain(self):
+        """The level uses the gains recorded by ISR, not the reset gains in the detector"""
+        exposure = afwImage.ExposureF(8, 8)
+        exposure.setDetector(DetectorWrapper(name="b1", id=1).detector)
+        metadata = exposure.getMetadata()
+        expected = np.empty((8, 8))
+        for ii, amp in enumerate(exposure.getDetector()):
+            gain = 1.1 + 0.01*ii
+            metadata[f"PFS AMP{amp.getName()} GAIN ORIG"] = gain
+            box = amp.getBBox()
+            yy = slice(box.getMinY(), box.getMaxY() + 1)
+            xx = slice(box.getMinX(), box.getMaxX() + 1)
+            expected[yy, xx] = amp.getSaturation()*gain
+        level = CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").getSaturationLevel(exposure)
+        np.testing.assert_allclose(level, expected)
+
+    def testNoDetector(self):
+        """Without a detector, the level is unknown"""
+        level = CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").getSaturationLevel(
+            afwImage.ExposureF(8, 8)
+        )
+        self.assertTrue(np.all(np.isnan(level)))
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
