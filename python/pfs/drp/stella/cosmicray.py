@@ -13,7 +13,7 @@ from lsst.afw.detection import setMaskFromFootprintList
 from lsst.afw.image import MaskedImageF
 from lsst.ip.isr.isrFunctions import growMasks
 from lsst.meas.algorithms import findCosmicRays, FindCosmicRaysConfig, GaussianPsfFactory
-from lsst.pex.config import Config, ChoiceField, ConfigField, ConfigurableField, DictField, Field
+from lsst.pex.config import Config, ChoiceField, ConfigField, ConfigurableField, DictField, Field, ListField
 from lsst.pex.config import makePropertySet
 from lsst.pipe.base import PipelineTask, PipelineTaskConfig, PipelineTaskConnections, Struct
 from lsst.pipe.base import QuantumContext
@@ -404,6 +404,12 @@ class CosmicRayConnections(
 class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnections):
     """Configuration for CosmicRayTask"""
     minVisitsMedian = Field(dtype=int, default=5, doc="Minimum number of visits to use median")
+    cleanMask = ListField(
+        dtype=str,
+        default=["BAD", "SAT", "NO_DATA", "CR"],
+        doc=("Mask planes to exclude when constructing the clean image (unless masked in all exposures). "
+             "CR is set by ISR for the H4RGs (up-the-ramp CR detection)."),
+    )
     modelPsf = GaussianPsfFactory.makeField(doc="Model PSF")
     cosmicray = ConfigField(dtype=FindCosmicRaysConfig, doc="Find cosmic rays")
     grow = Field(dtype=int, default=3, doc="Radius to grow CRs")
@@ -527,6 +533,10 @@ class CosmicRayTask(PipelineTask):
                 self.runSingle(exp)
             return result
 
+        # CRs identified by ISR (on the H4RGs) are cleared by the CR search, so we restore them at the end
+        crBit = exposures[0].mask.getPlaneBitMask("CR")
+        isrCrs = [(exp.mask.array & crBit) != 0 for exp in exposures]
+
         # Multiple exposure cosmic-ray removal
         clean = self.calculateCleanImage([exposure.getMaskedImage() for exposure in exposures])
         result.mergeItems(clean, "image", "scales")
@@ -538,6 +548,9 @@ class CosmicRayTask(PipelineTask):
         satBit = exposures[0].mask.getPlaneBitMask("SAT")
         saturatedAll = np.logical_and.reduce([(exp.mask.array & satBit) != 0 for exp in exposures])
         saturationLevel = self.getSaturationLevel(exposures[0]) if doSlowProtons else None
+        # Each exposure contributes to the median, so its difference from the median has a smaller variance
+        # than the sum of the variances: asymptotically, Cov(I_i, median) = (2/pi) Var(median).
+        covariance = 2/np.pi if len(exposures) >= self.config.minVisitsMedian else 0.0
         for exp, scale in zip(exposures, clean.scales):
             self.findCosmicRays(
                 exp.getMaskedImage(),
@@ -548,8 +561,12 @@ class CosmicRayTask(PipelineTask):
                 doSlowProtons,
                 saturatedAll,
                 saturationLevel,
+                covariance,
             )
         self.findOverlaps([exp.mask for exp in exposures])
+        # Restore after finding the overlaps: the CRs found by ISR are found in each exposure separately
+        for exp, isrCr in zip(exposures, isrCrs):
+            exp.mask.array[isrCr] |= crBit
 
         return result
 
@@ -698,6 +715,13 @@ class CosmicRayTask(PipelineTask):
         stack /= fluxes[:, None, None]
         varStack /= fluxes[:, None, None] ** 2
 
+        # Exclude masked pixels, unless they are masked in all images
+        cleanMask = images[0].mask.getPlaneBitMask(self.config.cleanMask)
+        excluded = np.array([(image.mask.array & cleanMask) != 0 for image in images])
+        excluded[:, np.all(excluded, axis=0)] = False
+        stack[excluded] = np.nan
+        varStack[excluded] = np.nan
+
         clean = MaskedImageF(dims)
         if num < self.config.minVisitsMedian:
             clean.image.array[:], clean.variance.array[:] = self.calculateDebiasedMinimum(stack, varStack)
@@ -794,40 +818,20 @@ class CosmicRayTask(PipelineTask):
     def calculateChiRms(self, images: List["Exposure"], clean) -> float:
         """Estimate the RMS of the chi distribution between scaled exposures.
 
-        This computes an empirical chi field using the difference of two
-        scaled exposures and the summed variance from two (possibly other)
-        scaled exposures. Using variance from different exposures reduces
-        correlations between the noise in the numerator and denominator
-        when more than two images are available.
+        This measures how well the variance planes describe the noise. For
+        each consecutive pair of exposures, we compute
 
-        For a list of images ``images``:
+            chi = (I_k/s_k - I_{k+1}/s_{k+1}) / sqrt(V_k/s_k^2 + V_{k+1}/s_{k+1}^2),
 
-        - the first two entries (indices 0 and 1) provide the images for
-          the numerator;
-        - the last two entries (indices -2 and -1) provide the variance for
-          the denominator (after rescaling).
-
-        With exactly 2 images, the same pair is used for both numerator
-        and denominator; with 3 images, the middle one is used in both.
-        The method works for any number of images >= 2, but behaves best
-        when at least 4 independent exposures are available.
-
-        The chi image is
-
-            chi = (I1/scale[0] - I2/scale[1]) / sqrt(V3/scale[-2]**2 + V4/scale[-1]**2),
-
-        and the returned value is a robust RMS of this chi distribution,
-        computed with ``robustRms`` (ignoring NaNs). In the ideal case
-        (perfect model and correctly estimated variances), this RMS should
-        be close to 1.
+        where ``s`` are the flux scales, ignoring pixels that are masked (in
+        ``config.cleanMask``) in either exposure. The returned value is a
+        robust RMS of all these chi values; if the variances were correct,
+        it would be unity.
 
         Parameters
         ----------
         images : `list` of `lsst.afw.image.Exposure`
-            Input exposures used to estimate the chi RMS. The first two
-            entries provide the images for the numerator; the last two
-            entries provide the variance for the denominator (after
-            rescaling). A minimum of 2 images is required.
+            Input exposures (at least 2).
         clean : `lsst.pipe.base.Struct`
             Result of `calculateCleanImage`, expected to have a `scales`
             attribute containing the per-image flux scales.
@@ -838,27 +842,20 @@ class CosmicRayTask(PipelineTask):
             Robust RMS of the chi distribution, in units where an ideal
             model would give chi ~ N(0, 1).
         """
-        exp1 = images[0].getMaskedImage()
-        exp2 = images[1].getMaskedImage()
-        exp3 = images[-2].getMaskedImage()
-        exp4 = images[-1].getMaskedImage()
-
-        I1 = exp1.image.array / clean.scales[0]
-        I2 = exp2.image.array / clean.scales[1]
-
-        V3 = exp3.variance.array / (clean.scales[-2]) ** 2
-        V4 = exp4.variance.array / (clean.scales[-1]) ** 2
-
-        varSum = V3 + V4
-        # mark non-positive or non-finite variance as NaN so sqrt does not warn
-        varSafe = np.where(np.isfinite(varSum) & (varSum > 0), varSum, np.nan)
-
-        with np.errstate(invalid="ignore", divide="ignore"):
-            chi = (I1 - I2) / np.sqrt(varSafe)
-
-        rms = robustRms(chi, nanSafe=True)
-
-        return rms
+        maskBits = images[0].mask.getPlaneBitMask(self.config.cleanMask)
+        chiList = []
+        for ii in range(len(images) - 1):
+            exp1 = images[ii].getMaskedImage()
+            exp2 = images[ii + 1].getMaskedImage()
+            scale1 = clean.scales[ii]
+            scale2 = clean.scales[ii + 1]
+            varSum = exp1.variance.array/scale1**2 + exp2.variance.array/scale2**2
+            good = np.isfinite(varSum) & (varSum > 0)
+            good &= ((exp1.mask.array | exp2.mask.array) & maskBits) == 0
+            with np.errstate(invalid="ignore", divide="ignore"):
+                chi = (exp1.image.array/scale1 - exp2.image.array/scale2)/np.sqrt(varSum)
+            chiList.append(chi[good])
+        return robustRms(np.concatenate(chiList), nanSafe=True)
 
     # see below (median case)
     def getSaturationLevel(self, exposure: "Exposure") -> np.ndarray:
@@ -908,6 +905,7 @@ class CosmicRayTask(PipelineTask):
         doSlowProtons: bool = False,
         saturatedAll: np.ndarray | None = None,
         saturationLevel: np.ndarray | None = None,
+        covariance: float = 0.0,
     ):
         """Find cosmic rays in an image.
 
@@ -936,10 +934,13 @@ class CosmicRayTask(PipelineTask):
         saturationLevel : `numpy.ndarray`, optional
             Saturation level of each pixel, in electrons (see
             `getSaturationLevel`).
+        covariance : `float`, optional
+            Covariance between the (scaled) image and the clean image, in
+            units of the variance of the clean image.
         """
         subtracted = MaskedImageF(image.image.clone(), image.mask, image.variance.clone())
         subtracted.image.array -= clean.image.array * scale
-        subtracted.variance.array += clean.variance.array * scale ** 2
+        subtracted.variance.array += clean.variance.array * scale ** 2 * (1 - 2*covariance)
         subtracted.variance.array *= rms ** 2
 
         crBit = image.mask.getPlaneBitMask("CR")
