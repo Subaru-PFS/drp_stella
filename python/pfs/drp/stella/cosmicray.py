@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import itertools
 import math
 from collections import defaultdict
@@ -7,7 +8,7 @@ from collections.abc import Mapping
 from typing import ClassVar, Iterable, List, Type, TYPE_CHECKING
 
 import numpy as np
-from scipy import ndimage
+from scipy import integrate, ndimage, stats
 from lsst.afw.detection import setMaskFromFootprintList
 from lsst.afw.image import MaskedImageF
 from lsst.ip.isr.isrFunctions import growMasks
@@ -30,6 +31,38 @@ if TYPE_CHECKING:
     from lsst.afw.detection import Psf
 
 __all__ = ("CosmicRayTask", "findSlowProtons")
+
+
+@functools.lru_cache
+def gaussianMinimumStatistics(num: int) -> tuple[float, float]:
+    """Return the mean and variance of the minimum of ``num`` unit Gaussians
+
+    The minimum of ``num`` independent samples from N(0, 1) has the
+    probability density ``num φ(x) (1 - Φ(x))**(num - 1)``.
+
+    Parameters
+    ----------
+    num : `int`
+        Number of samples.
+
+    Returns
+    -------
+    mean : `float`
+        Expected value of the minimum (negative for ``num > 1``).
+    variance : `float`
+        Variance of the minimum.
+    """
+    if num < 1:
+        raise ValueError(f"Number of samples must be positive: {num}")
+    if num == 1:
+        return 0.0, 1.0
+
+    def pdf(x):
+        return num*stats.norm.pdf(x)*stats.norm.sf(x)**(num - 1)
+
+    mean = integrate.quad(lambda x: x*pdf(x), -np.inf, np.inf)[0]
+    meanSquare = integrate.quad(lambda x: x**2*pdf(x), -np.inf, np.inf)[0]
+    return mean, meanSquare - mean**2
 
 
 def findSlowProtons(
@@ -665,18 +698,62 @@ class CosmicRayTask(PipelineTask):
         stack /= fluxes[:, None, None]
         varStack /= fluxes[:, None, None] ** 2
 
-        # set clean image array.
-        operation = np.nanmin if num < self.config.minVisitsMedian else np.nanmedian
-
         clean = MaskedImageF(dims)
-        clean.image.array[:] = operation(stack, axis=0)
-        # set clean image mask.
+        if num < self.config.minVisitsMedian:
+            clean.image.array[:], clean.variance.array[:] = self.calculateDebiasedMinimum(stack, varStack)
+        else:
+            clean.image.array[:] = np.nanmedian(stack, axis=0)
+            clean.variance.array[:] = self.calculateCleanImageVariance(stack, varStack)
         clean.mask.array[:] = 0
         clean.mask.array[~np.isfinite(clean.image.array)] = images[0].mask.getPlaneBitMask("BAD")
-        # set clean image variance.
-        clean.variance.array[:] = self.calculateCleanImageVariance(stack, varStack)
 
         return Struct(image=clean, scales=fluxes)
+
+    def calculateDebiasedMinimum(
+        self, stack: np.ndarray, varStack: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Calculate the minimum of the images, corrected for its bias
+
+        The minimum of the images excludes CRs (which only ever add flux),
+        but is biased low by the noise. Assuming Gaussian noise with the
+        mean variance of the images at each pixel, we add the expected
+        offset of the minimum (`gaussianMinimumStatistics`), and set the
+        variance to that of the minimum.
+
+        Parameters
+        ----------
+        stack : `numpy.ndarray`
+            Rescaled image cube with shape (nImages, nRows, nCols); NaN
+            values are ignored.
+        varStack : `numpy.ndarray`
+            Rescaled variance cube with shape (nImages, nRows, nCols).
+
+        Returns
+        -------
+        minimum : `numpy.ndarray`
+            Debiased minimum of the images. Where no image has a usable
+            variance, this is the plain minimum.
+        variance : `numpy.ndarray`
+            Variance of the debiased minimum (NaN where no image has a
+            usable variance).
+        """
+        isGood = np.isfinite(stack) & np.isfinite(varStack) & (varStack > 0)
+        numGood = isGood.sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            meanVariance = np.where(isGood, varStack, 0.0).sum(axis=0)/numGood
+            minimum = np.nanmin(np.where(isGood, stack, np.nan), axis=0)
+        variance = np.full(minimum.shape, np.nan, dtype=float)
+        for nn in np.unique(numGood):
+            if nn == 0:
+                select = numGood == 0
+                with np.errstate(invalid="ignore"):
+                    minimum[select] = np.nanmin(stack[:, select], axis=0)
+                continue
+            select = numGood == nn
+            mean, factor = gaussianMinimumStatistics(int(nn))
+            minimum[select] -= mean*np.sqrt(meanVariance[select])
+            variance[select] = factor*meanVariance[select]
+        return minimum, variance
 
     def calculateCleanImageVariance(self, stack, varStack):
         """Propagate variance for the cleaned image.
