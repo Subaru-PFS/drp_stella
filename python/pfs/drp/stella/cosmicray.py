@@ -413,9 +413,12 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
 class CosmicRayTask(PipelineTask):
     """Perform cosmic-ray removal
 
-    We use the standard single-exposure cosmic-ray removal task, but in the
-    future we intend to upgrade this to use a more sophisticated algorithm using
-    multiple exposures.
+    Exposures are grouped (see ``config.grouping``). For a group of two or more
+    exposures, we construct a clean image from the flux-scaled exposures and
+    find CRs in the difference between each exposure and the clean image;
+    on CCDs, we also mask slow protons (`findSlowProtons`). A single exposure
+    is processed with the standard single-exposure cosmic-ray removal
+    (``config.repair``).
     """
     ConfigClass: ClassVar[Type[Config]] = CosmicRayConfig
     config: CosmicRayConfig
@@ -774,7 +777,7 @@ class CosmicRayTask(PipelineTask):
         doSlowProtons : `bool`, optional
             Also mask slow protons (see `findSlowProtons`)?
         """
-        subtracted = MaskedImageF(image.image.clone(), image.mask, image.variance)
+        subtracted = MaskedImageF(image.image.clone(), image.mask, image.variance.clone())
         subtracted.image.array -= clean.image.array * scale
         subtracted.variance.array += clean.variance.array * scale ** 2
         subtracted.variance.array *= rms ** 2
