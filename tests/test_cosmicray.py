@@ -1,10 +1,16 @@
 import numpy as np
 
 import lsst.afw.image as afwImage
+import lsst.geom
 import lsst.utils.tests
 from lsst.afw.cameraGeom.testUtils import DetectorWrapper
 
-from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, findSlowProtons
+from pfs.datamodel import TargetType
+from pfs.drp.stella import SpectrumSet
+from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, binnedMedian, findSlowProtons
+from pfs.drp.stella.fiberProfile import FiberProfile
+from pfs.drp.stella.fiberProfileSet import FiberProfileSet
+from pfs.drp.stella.synthetic import SyntheticConfig, makeSyntheticDetectorMap, makeSyntheticPfsConfig
 from pfs.drp.stella.tests import runTests
 
 
@@ -222,6 +228,119 @@ class SlowProtonTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(self.find(clean=clean, saturated=saturated, saturationLevel=75000.0).sum(), 0)
 
 
+class SkyChangeTestCase(lsst.utils.tests.TestCase):
+    """Correcting the difference images for changes in the sky spectrum"""
+
+    def setUp(self):
+        self.rng = np.random.default_rng(12345)
+        self.synth = SyntheticConfig()
+        self.synth.width = 300
+        self.synth.height = 600
+        self.synth.separation = 10
+        self.synth.fwhm = 1.8
+        self.readnoise = 5.0
+        self.detectorMap = makeSyntheticDetectorMap(self.synth)
+        self.pfsConfig = makeSyntheticPfsConfig(self.synth, 12345, 1, fracSky=0.5)
+        self.fiberProfiles = FiberProfileSet.makeEmpty(None)
+        for fiberId in self.synth.fiberId:
+            self.fiberProfiles[fiberId] = FiberProfile.makeGaussian(
+                self.synth.fwhm/2.355, self.synth.height, 5, 1
+            )
+        self.fiberTraces = self.fiberProfiles.makeFiberTracesFromDetectorMap(self.detectorMap)
+
+        # Sky spectrum: continuum plus two families of lines ("OH" and "O2") that vary independently
+        rows = np.arange(self.synth.height)
+        self.continuum = 200.0
+        self.lines1 = np.zeros(self.synth.height)
+        self.lines2 = np.zeros(self.synth.height)
+        for ii, center in enumerate(range(15, self.synth.height - 15, 20)):
+            lines = self.lines1 if ii % 2 == 0 else self.lines2
+            lines += 20000.0*np.exp(-0.5*((rows - center)/0.7)**2)
+
+    def makeExposure(self, factor2: float) -> afwImage.ExposureF:
+        """Make an exposure of the sky, with the second family of lines scaled"""
+        spectra = SpectrumSet(len(self.fiberTraces), self.synth.height)
+        for spectrum, ft in zip(spectra, self.fiberTraces):
+            spectrum.fiberId = ft.fiberId
+            box = ft.trace.getBBox()
+            norm = np.zeros(self.synth.height)
+            norm[box.getMinY():box.getMaxY() + 1] = ft.trace.image.array.sum(axis=1)
+            spectrum.flux[:] = (self.continuum + self.lines1 + factor2*self.lines2)*norm
+        bbox = lsst.geom.Box2I(lsst.geom.Point2I(0, 0), self.synth.dims)
+        image = spectra.makeImage(bbox, self.fiberTraces)
+        exposure = afwImage.ExposureF(bbox)
+        exposure.setDetector(DetectorWrapper(name="b1", id=1).detector)
+        variance = np.clip(image.array, 0.0, None) + self.readnoise**2
+        exposure.image.array[:] = image.array + self.rng.normal(0.0, 1.0, image.array.shape)*np.sqrt(variance)
+        exposure.variance.array[:] = variance
+        return exposure
+
+    def findCRs(self, doCorrectSkyChange: bool, maskSky: bool = False, **kwargs) -> list[np.ndarray]:
+        """Find CRs in a pair of exposures with different sky spectra
+
+        A CR is added to the second exposure. If ``maskSky``, the sky fibers
+        are masked as BAD. Further keyword arguments override the config.
+
+        Returns the CR masks.
+        """
+        self.rng = np.random.default_rng(54321)
+        exposures = [self.makeExposure(1.0), self.makeExposure(1.3)]
+        exposures[1].image.array[100:103, 152] += 5000.0
+        if maskSky:
+            isSky = self.pfsConfig.targetType == int(TargetType.SKY)
+            bad = exposures[0].mask.getPlaneBitMask("BAD")
+            xx = np.arange(exposures[0].getWidth())
+            for fiberId in self.pfsConfig.fiberId[isSky]:
+                xCenter = self.detectorMap.getXCenter(fiberId)
+                select = np.abs(xx[None, :] - xCenter[:, None]) < 5
+                for exp in exposures:
+                    exp.mask.array[select] |= bad
+        config = CosmicRayConfig()
+        config.doCorrectSkyChange = doCorrectSkyChange
+        for name, value in kwargs.items():
+            setattr(config, name, value)
+        task = CosmicRayTask(config=config, name="cosmicray")
+        task.run(
+            exposures,
+            pfsConfig=self.pfsConfig,
+            fiberProfiles=self.fiberProfiles,
+            detectorMap=self.detectorMap,
+        )
+        return [(exp.mask.array & exp.mask.getPlaneBitMask("CR")) != 0 for exp in exposures]
+
+    def testSkyChange(self):
+        """Residuals of a changing sky are masked unless we correct for them"""
+        before = self.findCRs(False)
+        after = self.findCRs(True)
+        self.assertGreater(before[0].sum() + before[1].sum(), 1000)
+        self.assertTrue(np.all(after[1][100:103, 152]))
+        self.assertLess(after[0].sum(), 10)
+        self.assertLess(after[1].sum(), 50)
+
+    def testNoRejectionIterations(self):
+        """The correction works without any fiber rejection"""
+        after = self.findCRs(True, skyChangeIterations=0)
+        self.assertTrue(np.all(after[1][100:103, 152]))
+        self.assertLess(after[0].sum(), 10)
+        self.assertLess(after[1].sum(), 50)
+
+    def testMaskedSky(self):
+        """If all the sky pixels are masked, we don't correct"""
+        before = self.findCRs(False, maskSky=True)
+        after = self.findCRs(True, maskSky=True)
+        for bb, aa in zip(before, after):
+            self.assertTrue(np.all(np.isfinite(aa)))
+            np.testing.assert_array_equal(aa, bb)
+
+    def testNoSkyFibers(self):
+        """Without enough sky fibers, we don't correct"""
+        self.pfsConfig.targetType[:] = int(TargetType.SCIENCE)
+        before = self.findCRs(False)
+        after = self.findCRs(True)
+        self.assertGreater(after[0].sum() + after[1].sum(), 1000)
+        self.assertEqual(after[0].sum() + after[1].sum(), before[0].sum() + before[1].sum())
+
+
 class VarianceTestCase(lsst.utils.tests.TestCase):
     """Finding CRs in multiple exposures"""
 
@@ -297,6 +416,32 @@ class SaturationLevelTestCase(lsst.utils.tests.TestCase):
             afwImage.ExposureF(8, 8)
         )
         self.assertTrue(np.all(np.isnan(level)))
+
+
+class BinnedMedianTestCase(lsst.utils.tests.TestCase):
+    """Medians in bins with equal numbers of points"""
+
+    def testLeftovers(self):
+        """Leftover points go into the last bin"""
+        x = np.arange(11, dtype=float)[::-1]
+        select = np.ones_like(x, dtype=bool)
+        xMedian, yMedian = binnedMedian(x, 2*x, select, 4)
+        np.testing.assert_array_equal(xMedian, [1.5, 7.0])
+        np.testing.assert_array_equal(yMedian, 2*xMedian)
+
+    def testSelect(self):
+        """Only selected points are used"""
+        x = np.arange(8, dtype=float)
+        select = x % 2 == 0
+        xMedian, _ = binnedMedian(x, x, select, 2)
+        np.testing.assert_array_equal(xMedian, [1.0, 5.0])
+
+    def testTooFew(self):
+        """Fewer points than a bin give no bins"""
+        x = np.arange(3, dtype=float)
+        xMedian, yMedian = binnedMedian(x, x, np.ones_like(x, dtype=bool), 4)
+        self.assertEqual(len(xMedian), 0)
+        self.assertEqual(len(yMedian), 0)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

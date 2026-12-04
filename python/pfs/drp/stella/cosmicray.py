@@ -9,25 +9,34 @@ from typing import ClassVar, Iterable, List, Type, TYPE_CHECKING
 import numpy as np
 from scipy import ndimage
 from lsst.afw.detection import setMaskFromFootprintList
-from lsst.afw.image import MaskedImageF
+from lsst.afw.image import ExposureF, MaskedImageF
 from lsst.ip.isr.isrFunctions import growMasks
 from lsst.meas.algorithms import findCosmicRays, FindCosmicRaysConfig, GaussianPsfFactory
-from lsst.pex.config import Config, ChoiceField, ConfigField, ConfigurableField, DictField, Field
+from lsst.obs.pfs.utils import getLamps
+from lsst.pex.config import Config, ChoiceField, ConfigField, ConfigurableField, DictField, Field, ListField
+from lsst.pex.config import RangeField
 from lsst.pex.config import makePropertySet
 from lsst.pipe.base import PipelineTask, PipelineTaskConfig, PipelineTaskConnections, Struct
 from lsst.pipe.base import QuantumContext
 from lsst.pipe.base.connectionTypes import Input as InputConnection
 from lsst.pipe.base.connectionTypes import Output as OutputConnection
+from lsst.pipe.base.connectionTypes import PrerequisiteInput as PrerequisiteConnection
 from lsst.pipe.base.connections import InputQuantizedConnection, OutputQuantizedConnection
 from lsst.pipe.base.connections import QuantaAdjuster
 from pfs.drp.stella.utils.math import robustRms
 
+from .FiberTraceSetContinued import FiberTraceSet
+from .SpectrumSetContinued import SpectrumSet
 from .repair import PfsRepairTask
+from .selectFibers import SelectFibersTask
 
 if TYPE_CHECKING:
     from lsst.daf.butler import Butler, DataCoordinate
-    from lsst.afw.image import Exposure, MaskedImage, Mask
+    from lsst.afw.image import Exposure, Image, MaskedImage, Mask
     from lsst.afw.detection import Psf
+    from pfs.datamodel import PfsConfig
+    from .DetectorMapContinued import DetectorMap
+    from .fiberProfileSet import FiberProfileSet
 
 __all__ = ("CosmicRayTask", "findSlowProtons")
 
@@ -172,6 +181,41 @@ def findSlowProtons(
     return protons
 
 
+def binnedMedian(
+    x: np.ndarray, y: np.ndarray, select: np.ndarray, perBin: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Calculate the median in bins of ``x`` with equal numbers of points
+
+    Parameters
+    ----------
+    x, y : `numpy.ndarray`
+        Ordinate and abscissa.
+    select : `numpy.ndarray` of `bool`
+        Which points to use.
+    perBin : `int`
+        Number of points in each bin; the last bin also takes any leftover
+        points.
+
+    Returns
+    -------
+    xMedian, yMedian : `numpy.ndarray`
+        Median of ``x`` and ``y`` in each bin. These are empty if fewer than
+        ``perBin`` points are selected.
+    """
+    xx = x[select]
+    yy = y[select]
+    numBins = len(xx)//perBin
+    if numBins == 0:
+        return np.array([]), np.array([])
+    indices = np.argsort(xx)
+    xx = xx[indices]
+    yy = yy[indices]
+    num = (numBins - 1)*perBin  # The last bin is treated separately, as it includes any leftovers
+    xMedian = np.append(np.median(xx[:num].reshape(numBins - 1, perBin), axis=1), np.median(xx[num:]))
+    yMedian = np.append(np.median(yy[:num].reshape(numBins - 1, perBin), axis=1), np.median(yy[num:]))
+    return xMedian, yMedian
+
+
 class CosmicRayConnections(
     PipelineTaskConnections,
     dimensions=("instrument", "visit", "arm", "spectrograph"),
@@ -182,6 +226,26 @@ class CosmicRayConnections(
         storageClass="Exposure",
         dimensions=("instrument", "visit", "arm", "spectrograph"),
         multiple=True,
+    )
+    pfsConfig = PrerequisiteConnection(
+        name="pfsConfig",
+        doc="Top-end fiber configuration (of the first visit in the group)",
+        storageClass="PfsConfig",
+        dimensions=("instrument", "visit"),
+    )
+    fiberProfiles = PrerequisiteConnection(
+        name="fiberProfiles",
+        doc="Profile of fibers",
+        storageClass="FiberProfileSet",
+        dimensions=("instrument", "arm", "spectrograph"),
+        isCalibration=True,
+    )
+    detectorMap = PrerequisiteConnection(
+        name="detectorMap_calib",
+        doc="Mapping from fiberId,wavelength to x,y",
+        storageClass="DetectorMap",
+        dimensions=("instrument", "arm", "spectrograph"),
+        isCalibration=True,
     )
 
     masks = OutputConnection(
@@ -205,6 +269,9 @@ class CosmicRayConnections(
             return
         if not self.config.doWriteExposure:
             self.outputs.remove("outputExposures")
+        if not self.config.doCorrectSkyChange:
+            for name in ("pfsConfig", "fiberProfiles", "detectorMap"):
+                self.prerequisiteInputs.remove(name)
 
     def groupingAuto(self, instrument: str, visitList: Iterable[int], butler: Butler) -> dict[int, int]:
         """Adjust the quanta using the 'auto' grouping algorithm.
@@ -427,9 +494,34 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
     slowProtonMinContrast = Field(dtype=float, default=10.0,
                                   doc=("Minimum ratio of the peak of a slow proton not touching a CR to "
                                        "the nearby absolute value of the clean image"))
+    doCorrectSkyChange = Field(dtype=bool, default=False,
+                               doc=("Correct the difference images for changes in the sky spectrum between "
+                                    "the exposures before the final search for CRs? Only applied to CCD "
+                                    "exposures with no (non-engineering) lamps on"))
+    selectSky = ConfigurableField(target=SelectFibersTask, doc="Select fibers used to measure the sky change")
+    selectApply = ConfigurableField(target=SelectFibersTask,
+                                    doc=("Select fibers that see the sky, and to which the sky-change "
+                                         "correction is applied"))
+    skyChangeMinFibers = Field(dtype=int, default=10,
+                               doc="Minimum number of sky fibers required to correct for the sky change")
+    skyChangeBinFraction = Field(dtype=float, default=0.5,
+                                 doc=("Number of points in each wavelength bin of the sky-change model, as "
+                                      "a fraction of the number of sky fibers"))
+    skyChangeRejection = Field(dtype=float, default=5.0,
+                               doc=("Rejection threshold (robust standard deviations) for sky fibers with "
+                                    "discrepant chi^2 relative to the sky-change model"))
+    skyChangeCommonCrFraction = Field(dtype=float, default=0.3,
+                                      doc=("Minimum fraction of sky fibers identified as CRs at the same "
+                                           "wavelength for those identifications to be considered "
+                                           "residuals of the sky change rather than CRs"))
+    skyChangeIterations = RangeField(dtype=int, default=4, min=0, doc="Number of fiber-rejection iterations")
+    skyChangeMask = ListField(dtype=str, default=["NO_DATA", "BAD", "SAT", "CR"],
+                              doc="Mask planes to ignore when measuring the sky change")
 
     def setDefaults(self):
         super().setDefaults()
+        self.selectSky.targetType = ["SKY"]
+        self.selectApply.targetType = ["SCIENCE", "SKY", "FLUXSTD"]
         self.repair.interp.modelPsf.defaultFwhm = 1.5  # FWHM of the PSF in pixels, for single exposure
         self.modelPsf.defaultFwhm = 4.0  # Not the real PSF FWHM, but this sets the CR finding sensitivity
         self.cosmicray.nCrPixelMax = 100000000
@@ -441,9 +533,10 @@ class CosmicRayTask(PipelineTask):
     Exposures are grouped (see ``config.grouping``). For a group of two or more
     exposures, we construct a clean image from the flux-scaled exposures and
     find CRs in the difference between each exposure and the clean image;
-    on CCDs, we also mask slow protons (`findSlowProtons`). A single exposure
-    is processed with the standard single-exposure cosmic-ray removal
-    (``config.repair``).
+    on CCDs, we also mask slow protons (`findSlowProtons`), and optionally
+    correct the difference images for changes in the sky spectrum
+    (``config.doCorrectSkyChange``). A single exposure is processed with the
+    standard single-exposure cosmic-ray removal (``config.repair``).
     """
     ConfigClass: ClassVar[Type[Config]] = CosmicRayConfig
     config: CosmicRayConfig
@@ -451,6 +544,8 @@ class CosmicRayTask(PipelineTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.makeSubtask("repair")
+        self.makeSubtask("selectSky")
+        self.makeSubtask("selectApply")
 
     def runQuantum(
             self,
@@ -460,18 +555,47 @@ class CosmicRayTask(PipelineTask):
     ) -> None:
         """Entry point for running the task under the Gen3 middleware"""
         exposures = butler.get(inputRefs.inputExposures)
-        outputs = self.run(exposures)
+        kwargs = {}
+        if self.config.doCorrectSkyChange:
+            kwargs = dict(
+                pfsConfig=butler.get(inputRefs.pfsConfig),
+                fiberProfiles=butler.get(inputRefs.fiberProfiles),
+                detectorMap=butler.get(inputRefs.detectorMap),
+            )
+        outputs = self.run(exposures, **kwargs)
         butler.put(outputs.masks, outputRefs.masks)
         if self.config.doWriteExposure:
             butler.put(outputs.exposures, outputRefs.outputExposures)
 
-    def run(self, exposures: List["Exposure"]) -> Struct:
+    def run(
+        self,
+        exposures: List["Exposure"],
+        pfsConfig: "PfsConfig" | None = None,
+        fiberProfiles: "FiberProfileSet" | None = None,
+        detectorMap: "DetectorMap" | None = None,
+    ) -> Struct:
         """Perform cosmic-ray removal
+
+        If ``doCorrectSkyChange`` is set (and the other inputs are provided),
+        we first find CRs in the plain difference images, then use those masks
+        to measure the change in the sky spectrum between each exposure and
+        the mean of all of them (see `correctSkyChange`), subtract it, and
+        find CRs again in the corrected difference images. This prevents
+        residuals of sky lines that vary independently (e.g., OH and O2) from
+        being identified as CRs or slow protons.
 
         Parameters
         ----------
         exposures : `list` of `lsst.afw.image.Exposure`
             Exposures to repair.
+        pfsConfig : `pfs.datamodel.PfsConfig`, optional
+            Top-end fiber configuration; required to correct for the sky
+            change.
+        fiberProfiles : `pfs.drp.stella.FiberProfileSet`, optional
+            Profiles of the fibers; required to correct for the sky change.
+        detectorMap : `pfs.drp.stella.DetectorMap`, optional
+            Mapping from fiberId,wavelength to x,y; required to correct for
+            the sky change.
 
         Returns
         -------
@@ -516,9 +640,216 @@ class CosmicRayTask(PipelineTask):
                 saturatedAll,
                 saturationLevel,
             )
+
+        if self.config.doCorrectSkyChange and isCcd:
+            corrected = self.correctSkyChange(exposures, clean.scales, pfsConfig, fiberProfiles, detectorMap)
+            if corrected is not None:
+                # The correction is relative to the original flux scales, so we must keep them
+                clean = self.calculateCleanImage(corrected, clean.scales)
+                result.image = clean.image
+                result.scales = clean.scales
+                if self.config.doNormalizeChiRms:
+                    rms = self.calculateChiRms([ExposureF(image) for image in corrected], clean)
+                for image, scale in zip(corrected, clean.scales):
+                    self.findCosmicRays(
+                        image, psf, clean.image, scale, rms, doSlowProtons, saturatedAll, saturationLevel
+                    )
+
         self.findOverlaps([exp.mask for exp in exposures])
 
         return result
+
+    def correctSkyChange(
+        self,
+        exposures: List["Exposure"],
+        scales: np.ndarray,
+        pfsConfig: "PfsConfig" | None,
+        fiberProfiles: "FiberProfileSet" | None,
+        detectorMap: "DetectorMap" | None,
+    ) -> List[MaskedImageF] | None:
+        """Correct the exposures for changes in the sky spectrum
+
+        The clean image is built on the assumption that the exposures differ
+        only by a scale factor, but the components of the sky spectrum (e.g.,
+        OH and O2) vary independently, leaving residuals of bright sky lines
+        in the difference images. We measure the change for each exposure
+        from the sky fibers and subtract it.
+
+        The reference image is the mean of the scaled exposures (the minimum
+        used for the clean image when there are few exposures is biased).
+        For each exposure, we extract the sky fibers from the difference
+        between the exposure and the scaled reference, fit a 1-D sky-change
+        spectrum (the median in bins of wavelength, rejecting discrepant
+        fibers), and subtract it from the fibers that see the sky (those
+        selected by ``selectApply``; e.g., not fibers behind black dots),
+        rendered in 2-D using the fiber profiles. Pixels identified as CRs in any exposure are excluded
+        from the fit, unless they are common to many fibers at the same
+        wavelength (in which case they are residuals of the sky change).
+
+        Parameters
+        ----------
+        exposures : `list` of `lsst.afw.image.Exposure`
+            Exposures, with CRs flagged in the mask.
+        scales : `numpy.ndarray`
+            Flux scale factors for each exposure.
+        pfsConfig : `pfs.datamodel.PfsConfig` or `None`
+            Top-end fiber configuration.
+        fiberProfiles : `pfs.drp.stella.FiberProfileSet` or `None`
+            Profiles of the fibers.
+        detectorMap : `pfs.drp.stella.DetectorMap` or `None`
+            Mapping from fiberId,wavelength to x,y.
+
+        Returns
+        -------
+        corrected : `list` of `lsst.afw.image.MaskedImageF`, or `None`
+            Corrected images, sharing the mask (but not the image or variance)
+            of the corresponding exposure; or `None` if no correction is
+            possible.
+        """
+        if pfsConfig is None or fiberProfiles is None or detectorMap is None:
+            self.log.warning(
+                "Not correcting for sky change: pfsConfig, fiberProfiles and detectorMap are required"
+            )
+            return None
+        lamps = set().union(*[getLamps(exp.getMetadata()) for exp in exposures])
+        lamps = {ll for ll in lamps if not ll.endswith("_eng")}
+        if lamps:
+            self.log.info("Not correcting for sky change: lamps %s are on", sorted(lamps))
+            return None
+
+        # Fibers that see the sky (and so need correcting), and the subset that see only the sky
+        fiberId = sorted(set(detectorMap.fiberId) & set(fiberProfiles.fiberId) & set(pfsConfig.fiberId))
+        pfsConfig = pfsConfig.select(fiberId=fiberId)
+        applyFiberId = set(self.selectApply.run(pfsConfig).fiberId)
+        skyFiberId = set(self.selectSky.run(pfsConfig).fiberId) & applyFiberId
+        if len(skyFiberId) < self.config.skyChangeMinFibers:
+            self.log.info("Not correcting for sky change: only %d sky fibers", len(skyFiberId))
+            return None
+
+        fiberTraces = FiberTraceSet(len(applyFiberId))
+        skyTraces = FiberTraceSet(len(skyFiberId))
+        for ff in sorted(applyFiberId):
+            try:
+                trace = fiberProfiles[ff].makeFiberTraceFromDetectorMap(detectorMap, ff)
+            except RuntimeError as exc:
+                self.log.debug("Unable to make trace for fiberId=%d: %s", ff, exc)
+                continue  # Probably off the image
+            fiberTraces.add(trace)
+            if ff in skyFiberId:
+                skyTraces.add(trace)
+        if len(skyTraces) < self.config.skyChangeMinFibers:
+            self.log.info("Not correcting for sky change: only %d sky fiber traces", len(skyTraces))
+            return None
+
+        # Reference: mean of the scaled exposures. A CR in any exposure affects the difference images of
+        # all of them, so we flag it in all of them.
+        images = [exp.getMaskedImage() for exp in exposures]
+        crBit = images[0].mask.getPlaneBitMask("CR")
+        reference = np.zeros_like(images[0].image.array)
+        isCR = np.zeros(reference.shape, dtype=bool)
+        for mi, ss in zip(images, scales):
+            reference += mi.image.array/ss
+            isCR |= (mi.mask.array & crBit) != 0
+        reference /= len(images)
+
+        corrected = []
+        for mi, ss in zip(images, scales):
+            diff = MaskedImageF(mi.image.clone(), mi.mask.clone(), mi.variance)
+            diff.image.array -= reference*ss
+            diff.mask.array[isCR] |= crBit
+            model = self.fitSkyChange(diff, skyTraces, fiberTraces, detectorMap)
+            if model is None:
+                return None
+            image = MaskedImageF(mi.image.clone(), mi.mask, mi.variance.clone())
+            image.image.array -= model.array
+            corrected.append(image)
+        return corrected
+
+    def fitSkyChange(
+        self,
+        diff: MaskedImageF,
+        skyTraces: FiberTraceSet,
+        fiberTraces: FiberTraceSet,
+        detectorMap: "DetectorMap",
+    ) -> "Image | None":
+        """Fit the sky change in a difference image
+
+        Parameters
+        ----------
+        diff : `lsst.afw.image.MaskedImageF`
+            Difference between an exposure and the (scaled) reference image.
+        skyTraces : `pfs.drp.stella.FiberTraceSet`
+            Fiber traces for the sky fibers.
+        fiberTraces : `pfs.drp.stella.FiberTraceSet`
+            Fiber traces for all fibers.
+        detectorMap : `pfs.drp.stella.DetectorMap`
+            Mapping from fiberId,wavelength to x,y.
+
+        Returns
+        -------
+        model : `lsst.afw.image.Image`
+            Model of the sky change in the difference image, or `None` if there
+            are too few good sky pixels to fit it.
+        """
+        badBitMask = diff.mask.getPlaneBitMask(self.config.skyChangeMask)
+        crBitMask = diff.mask.getPlaneBitMask("CR") & badBitMask
+        # CR pixels are included in the extraction, and we decide afterwards whether to reject them
+        spectra = skyTraces.extractSpectra(diff, badBitMask & ~crBitMask)
+        wavelength = np.array([detectorMap.getWavelength(ff) for ff in spectra.getAllFiberIds()])
+        norm = spectra.getAllNormalizations()
+        with np.errstate(divide="ignore", invalid="ignore"):
+            flux = spectra.getAllFluxes()/norm
+            error = np.sqrt(spectra.getAllVariances())/norm
+        masks = spectra.getAllMasks()
+        good = (masks & (badBitMask & ~crBitMask)) == 0
+        good &= np.isfinite(flux) & np.isfinite(error) & (norm > 0)
+
+        # Residuals of the changing sky are themselves identified as CRs by the first pass, and we need to
+        # include them in the fit. Unlike real CRs, they appear at the same wavelength in many fibers.
+        numFibers = len(spectra)
+        isCR = (masks & crBitMask) != 0
+        indices = np.argsort(wavelength, axis=None)
+        crFraction = np.empty(isCR.size, dtype=float)
+        crFraction[indices] = ndimage.uniform_filter1d(
+            isCR.flatten()[indices].astype(float), numFibers, mode="nearest"
+        )
+        isCommon = crFraction.reshape(isCR.shape) > self.config.skyChangeCommonCrFraction
+        good &= ~isCR | isCommon
+
+        perBin = max(int(self.config.skyChangeBinFraction*numFibers), 5)
+        rejected = np.zeros(numFibers, dtype=bool)
+        for iteration in range(self.config.skyChangeIterations + 1):
+            binWavelength, binFlux = binnedMedian(wavelength, flux, good & ~rejected[:, None], perBin)
+            if len(binWavelength) == 0:
+                self.log.warning("Not correcting for sky change: too few good sky pixels")
+                return None
+            if iteration == self.config.skyChangeIterations:
+                break  # Final fit, after the last rejection
+            model = np.interp(wavelength, binWavelength, binFlux)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                chi2 = np.where(good, np.clip((flux - model)/error, -50, 50)**2, 0.0)
+                chiRms = np.sqrt(chi2.sum(axis=1)/good.sum(axis=1))
+            use = ~rejected & np.isfinite(chiRms)
+            if not np.any(use):
+                break
+            median = np.median(chiRms[use])
+            spread = max(1.4826*np.median(np.abs(chiRms[use] - median)), 1.0e-3)
+            reject = use & (chiRms > median + self.config.skyChangeRejection*spread)
+            if not np.any(reject):
+                break
+            rejected |= reject
+        self.log.debug("Sky change: rejected %d of %d sky fibers", rejected.sum(), numFibers)
+
+        # Render for all fibers; the spectrum normalisation is the sum of the trace in each row
+        height = diff.getHeight()
+        model = SpectrumSet(len(fiberTraces), height)
+        for spectrum, ft in zip(model, fiberTraces):
+            spectrum.fiberId = ft.fiberId
+            box = ft.trace.getBBox()
+            norm = np.zeros(height)
+            norm[box.getMinY():box.getMaxY() + 1] = ft.trace.image.array.sum(axis=1)
+            spectrum.flux[:] = np.interp(detectorMap.getWavelength(ft.fiberId), binWavelength, binFlux)*norm
+        return model.makeImage(diff.getBBox(), fiberTraces)
 
     def runSingle(self, exposure: "Exposure") -> None:
         """Perform cosmic-ray removal on a single exposure"""
@@ -611,13 +942,17 @@ class CosmicRayTask(PipelineTask):
 
         return fluxes
 
-    def calculateCleanImage(self, images: List["MaskedImage"]) -> MaskedImageF:
+    def calculateCleanImage(
+        self, images: List["MaskedImage"], scales: np.ndarray | None = None
+    ) -> MaskedImageF:
         """Calculate a cleaned image from a list of images
 
         Parameters
         ----------
         images : `list` of `lsst.afw.image.MaskedImage`
             List of images to clean.
+        scales : `numpy.ndarray`, optional
+            Flux scales for the images; if not provided, they are measured.
 
         Returns
         -------
@@ -642,24 +977,27 @@ class CosmicRayTask(PipelineTask):
             varStack[ii] = image.variance.array.copy()
             maskStack[ii] = image.mask.array != 0
 
-        # build S/N cube safely: do not take sqrt of non-positive or non-finite variance
-        varSafe = np.where(np.isfinite(varStack) & (varStack > 0), varStack, np.nan)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            snrStack = stack / np.sqrt(varSafe)
+        if scales is not None:
+            fluxes = np.array(scales, dtype=float)
+        else:
+            # build S/N cube safely: do not take sqrt of non-positive or non-finite variance
+            varSafe = np.where(np.isfinite(varStack) & (varStack > 0), varStack, np.nan)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                snrStack = stack / np.sqrt(varSafe)
 
-        snrMask = maskStack | ~np.isfinite(varSafe)
+            snrMask = maskStack | ~np.isfinite(varSafe)
 
-        try:
-            fluxes = self.computeFluxScale(
-                np.ma.array(stack, mask=maskStack),
-                np.ma.array(snrStack, mask=snrMask),
-                self.config.scaleFluxMinSnr,
-                self.config.scaleFluxMinExcessFactor,
-                self.config.scaleFluxMinNPixels
-            )
-        except RuntimeError:
-            self.log.warning("Could not calculate per-image scaling falling back to unity...")
-            fluxes = np.ones(num)
+            try:
+                fluxes = self.computeFluxScale(
+                    np.ma.array(stack, mask=maskStack),
+                    np.ma.array(snrStack, mask=snrMask),
+                    self.config.scaleFluxMinSnr,
+                    self.config.scaleFluxMinExcessFactor,
+                    self.config.scaleFluxMinNPixels
+                )
+            except RuntimeError:
+                self.log.warning("Could not calculate per-image scaling falling back to unity...")
+                fluxes = np.ones(num)
 
         # Apply the scales to put all images on a common flux scale
         stack /= fluxes[:, None, None]
