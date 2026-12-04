@@ -1,10 +1,12 @@
 import numpy as np
+from scipy import stats
 
 import lsst.afw.image as afwImage
 import lsst.utils.tests
 from lsst.afw.cameraGeom.testUtils import DetectorWrapper
 
 from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, findSlowProtons
+from pfs.drp.stella.cosmicray import gaussianMinimumStatistics, minimumTailFactor
 from pfs.drp.stella.tests import runTests
 
 
@@ -297,6 +299,165 @@ class SaturationLevelTestCase(lsst.utils.tests.TestCase):
             afwImage.ExposureF(8, 8)
         )
         self.assertTrue(np.all(np.isnan(level)))
+
+
+def makeFlatExposures(num, detectorName="b1", level=1000.0, scales=None, seed=12345, size=200):
+    """Make exposures of a flat field with Poisson-like noise"""
+    rng = np.random.default_rng(seed)
+    if scales is None:
+        scales = np.ones(num)
+    exposures = []
+    for scale in scales:
+        exposure = afwImage.ExposureF(size, size)
+        exposure.setDetector(DetectorWrapper(name=detectorName, id=1).detector)
+        mean = level*scale
+        exposure.image.array[:] = mean + rng.normal(0.0, np.sqrt(mean), (size, size))
+        exposure.variance.array[:] = mean
+        exposures.append(exposure)
+    return exposures
+
+
+class CleanImageTestCase(lsst.utils.tests.TestCase):
+    """The clean image and the noise normalisation"""
+
+    def setUp(self):
+        self.task = CosmicRayTask(config=CosmicRayConfig(), name="cosmicray")
+
+    def testMinimumStatistics(self):
+        """The statistics of the minimum of Gaussians match the analytic values for two"""
+        mean, variance = gaussianMinimumStatistics((1.0, 1.0))
+        self.assertFloatsAlmostEqual(mean, -1/np.sqrt(np.pi), atol=1.0e-6)
+        self.assertFloatsAlmostEqual(variance, 1 - 1/np.pi, atol=1.0e-6)
+        self.assertEqual(gaussianMinimumStatistics((2.0,)), (0.0, 2.0))
+        # For two samples, only the mean variance matters
+        mean, variance = gaussianMinimumStatistics((0.2, 1.8))
+        self.assertFloatsAlmostEqual(mean, -1/np.sqrt(np.pi), atol=1.0e-6)
+        self.assertFloatsAlmostEqual(variance, 1 - 1/np.pi, atol=1.0e-6)
+
+    def testMinimumStatisticsUnequal(self):
+        """The statistics of the minimum of Gaussians with unequal variances match a simulation"""
+        variances = (0.3, 0.3, 2.4)
+        rng = np.random.default_rng(54321)
+        minimum = (rng.normal(size=(1000000, 3))*np.sqrt(variances)).min(axis=1)
+        mean, variance = gaussianMinimumStatistics(variances)
+        self.assertFloatsAlmostEqual(mean, np.mean(minimum), atol=3.0e-3)
+        self.assertFloatsAlmostEqual(variance, np.var(minimum), rtol=3.0e-3)
+
+    def testMinimumTailFactor(self):
+        """The tail factor makes the tail of the difference from a minimum Gaussian"""
+        self.assertEqual(minimumTailFactor(1.0, (5.0,)), 1.0)
+        variance = 0.1
+        others = (1.0, 1.0, 0.1)
+        nSigma = 3.0
+        factor = minimumTailFactor(variance, others, nSigma)
+        self.assertGreater(factor, 1.1)
+        mean, varMin = gaussianMinimumStatistics(others)
+        rng = np.random.default_rng(54321)
+        num = 4000000
+        minimum = (rng.normal(size=(num, len(others)))*np.sqrt(others)).min(axis=1) - mean
+        diff = rng.normal(0.0, np.sqrt(variance), num) - minimum
+        sigma = factor*np.sqrt(variance + varMin)
+        self.assertFloatsAlmostEqual(
+            np.mean(diff > nSigma*sigma), stats.norm.sf(nSigma), rtol=0.05
+        )
+
+    def testDebiasedMinimum(self):
+        """The clean image of a few exposures is unbiased, with the right variance"""
+        for num in (2, 3, 4):
+            exposures = makeFlatExposures(num, seed=num)
+            clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+            image = clean.image.image.array
+            self.assertFloatsAlmostEqual(np.mean(image), 1000.0, atol=0.3, msg=f"num={num}")
+            self.assertFloatsAlmostEqual(
+                np.var(image), np.mean(clean.image.variance.array), rtol=0.03, msg=f"num={num}"
+            )
+
+    def testReferenceUnequalVariances(self):
+        """The difference images are correctly normalised whatever the exposure times"""
+        for scales in ([1.0, 10.0], [1.0, 1.0, 10.0], [1.0, 1.0, 10.0, 10.0], [1.0, 2.0, 5.0, 10.0]):
+            exposures = makeFlatExposures(len(scales), scales=scales)
+            clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+            for ii, exp in enumerate(exposures):
+                reference = self.task.calculateReference(clean, ii)
+                self.assertEqual(reference.covariance, 0.0)
+                self.assertTrue(reference.clip)
+                scale = clean.scales[ii]
+                diff = exp.image.array - scale*reference.image.image.array
+                variance = exp.variance.array + scale**2*reference.image.variance.array
+                chi = diff/np.sqrt(variance)/reference.tailFactor
+                msg = f"scales={scales} index={ii}"
+                self.assertFloatsAlmostEqual(np.mean(chi), 0.0, atol=0.02, msg=msg)
+                # The variance is increased to make the tail Gaussian, so the core is narrower
+                self.assertLess(np.std(chi), 1.02, msg=msg)
+                self.assertGreater(np.std(chi), 0.7, msg=msg)
+                self.assertLess(np.mean(chi > 3), 2*stats.norm.sf(3), msg=msg)  # Matched at 5 sigma, not 3
+            self.task.run(exposures)
+            crBit = exposures[0].mask.getPlaneBitMask("CR")
+            numCr = sum(np.sum((exp.mask.array & crBit) != 0) for exp in exposures)
+            self.assertLessEqual(numCr, 3, msg=f"scales={scales}")
+
+    def testTailFactorUnequalPair(self):
+        """The tail factor uses the actual variances, even when the minimum is of two images"""
+        exposures = makeFlatExposures(3, scales=[1.0, 1.0, 10.0])
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        reference = self.task.calculateReference(clean, 0)  # Minimum of a short and a long exposure
+        others = clean.typical[1:]/np.mean(clean.typical[1:])
+        target = clean.typical[0]/np.mean(clean.typical[1:])
+        expected = minimumTailFactor(float(f"{target:.3g}"), tuple(float(f"{oo:.3g}") for oo in others))
+        self.assertGreater(expected, 1.1)
+        self.assertFloatsAlmostEqual(reference.tailFactor, expected, atol=1.0e-12)
+
+    def testExtremeVarianceRatio(self):
+        """Exposures with very different variances don't crash the statistics"""
+        exposures = makeFlatExposures(4, scales=[1.0, 1.0, 1.0, 5000.0])
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        for ii in range(len(exposures)):
+            reference = self.task.calculateReference(clean, ii)
+            self.assertTrue(np.all(np.isfinite(reference.tailFactor)))
+            self.assertTrue(np.all(np.isfinite(reference.image.variance.array)))
+
+    def testMedianCovarianceExcluded(self):
+        """An exposure doesn't covary with the median where it was left out of it"""
+        exposures = makeFlatExposures(5)
+        bad = exposures[0].mask.getPlaneBitMask("BAD")
+        exposures[0].mask.array[10, 20] |= bad
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        self.assertTrue(clean.useMedian)
+        reference = self.task.calculateReference(clean, 0)
+        self.assertEqual(reference.covariance[10, 20], 0.0)
+        self.assertFloatsAlmostEqual(reference.covariance[11, 20], 2/np.pi, atol=1.0e-12)
+        self.assertFloatsAlmostEqual(self.task.calculateReference(clean, 1).covariance[10, 20], 2/np.pi,
+                                     atol=1.0e-12)
+
+    def testMaskedPixelsExcluded(self):
+        """A masked pixel in one exposure doesn't make a CR in the others"""
+        exposures = makeFlatExposures(2)
+        bad = exposures[0].mask.getPlaneBitMask("BAD")
+        exposures[0].image.array[100, 50:53] = -5000.0  # A garbage value, as ISR may leave in a BAD pixel
+        exposures[0].mask.array[100, 50:53] |= bad
+        exposures[0].mask.array[0:5, 0:5] |= bad
+        exposures[1].mask.array[0:5, 0:5] |= bad  # Masked in all: still used
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        self.assertTrue(np.all(clean.image.image.array[100, 50:53] > 900.0))
+        self.assertTrue(np.all(np.isfinite(clean.image.image.array[0:5, 0:5])))
+        self.task.run(exposures)
+        crBit = exposures[1].mask.getPlaneBitMask("CR")
+        self.assertFalse(np.any(exposures[1].mask.array[100, 50:53] & crBit))
+
+    def testIsrCrsRestored(self):
+        """CRs flagged by ISR (on the H4RGs) are kept in the mask"""
+        exposures = makeFlatExposures(2, detectorName="n1")
+        crBit = exposures[0].mask.getPlaneBitMask("CR")
+        exposures[0].mask.array[30, 40] |= crBit
+        result = self.task.run(exposures)
+        self.assertTrue(result.masks[0].array[30, 40] & crBit)
+        self.assertFalse(result.masks[1].array[30, 40] & crBit)
+
+    def testChiRmsMixedExposureTimes(self):
+        """The noise normalisation is unity for correct variances, whatever the exposure times"""
+        exposures = makeFlatExposures(4, scales=[1.0, 1.0, 4.8, 4.8])
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        self.assertFloatsAlmostEqual(self.task.calculateChiRms(exposures, clean), 1.0, atol=0.02)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

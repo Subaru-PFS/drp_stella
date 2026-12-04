@@ -1,18 +1,20 @@
 from __future__ import annotations
 
+import functools
 import itertools
 import math
+import warnings
 from collections import defaultdict
 from collections.abc import Mapping
 from typing import ClassVar, Iterable, List, Type, TYPE_CHECKING
 
 import numpy as np
-from scipy import ndimage
+from scipy import integrate, ndimage, optimize, stats
 from lsst.afw.detection import setMaskFromFootprintList
 from lsst.afw.image import MaskedImageF
 from lsst.ip.isr.isrFunctions import growMasks
 from lsst.meas.algorithms import findCosmicRays, FindCosmicRaysConfig, GaussianPsfFactory
-from lsst.pex.config import Config, ChoiceField, ConfigField, ConfigurableField, DictField, Field
+from lsst.pex.config import Config, ChoiceField, ConfigField, ConfigurableField, DictField, Field, ListField
 from lsst.pex.config import makePropertySet
 from lsst.pipe.base import PipelineTask, PipelineTaskConfig, PipelineTaskConnections, Struct
 from lsst.pipe.base import QuantumContext
@@ -29,7 +31,105 @@ if TYPE_CHECKING:
     from lsst.afw.image import Exposure, MaskedImage, Mask
     from lsst.afw.detection import Psf
 
-__all__ = ("CosmicRayTask", "findSlowProtons")
+__all__ = ("CosmicRayTask", "findSlowProtons", "gaussianMinimumStatistics", "minimumTailFactor")
+
+
+@functools.lru_cache
+def gaussianMinimumStatistics(variances: tuple[float, ...]) -> tuple[float, float]:
+    """Return the mean and variance of the minimum of zero-mean Gaussians
+
+    The minimum of independent samples from N(0, v_j) has the probability
+    density ``sum_j φ_j(x) prod_{k != j} (1 - Φ_k(x))``. For two samples, the
+    mean is ``-sqrt(v_mean/pi)`` and the variance ``(1 - 1/pi) v_mean``,
+    whatever the individual variances (``v_mean`` is their mean).
+
+    Parameters
+    ----------
+    variances : `tuple` of `float`
+        Variance of each sample. Callers should round these, as the results
+        are cached.
+
+    Returns
+    -------
+    mean : `float`
+        Expected value of the minimum (negative for more than one sample).
+    variance : `float`
+        Variance of the minimum.
+    """
+    if len(variances) < 1 or min(variances) <= 0:
+        raise ValueError(f"Variances must be positive: {variances}")
+    if len(variances) == 1:
+        return 0.0, float(variances[0])
+    sigmas = np.sqrt(np.array(variances, dtype=float))
+
+    def pdf(x):
+        density = stats.norm.pdf(x, scale=sigmas)
+        survival = stats.norm.sf(x, scale=sigmas)
+        return sum(density[jj]*np.prod(np.delete(survival, jj)) for jj in range(len(sigmas)))
+
+    limit = 12*sigmas.max()
+    mean = integrate.quad(lambda x: x*pdf(x), -limit, limit, points=[0.0], limit=200)[0]
+    meanSquare = integrate.quad(lambda x: x**2*pdf(x), -limit, limit, points=[0.0], limit=200)[0]
+    return mean, meanSquare - mean**2
+
+
+@functools.lru_cache
+def minimumTailFactor(variance: float, others: tuple[float, ...], nSigma: float = 5.0) -> float:
+    """Return the factor by which to scale the noise of a difference from a minimum
+
+    For a Gaussian ``X`` with zero mean and variance ``variance``, and the
+    debiased minimum ``M`` of independent zero-mean Gaussians with variances
+    ``others`` (see `gaussianMinimumStatistics`), the difference ``X - M``
+    has the variance ``variance + Var(M)``, but its upper tail is heavier
+    than that of a Gaussian, because the minimum has a heavy lower tail. We
+    return the factor by which to multiply the standard deviation so that
+    the probability of exceeding ``nSigma`` standard deviations is that of
+    a Gaussian.
+
+    Parameters
+    ----------
+    variance : `float`
+        Variance of ``X``.
+    others : `tuple` of `float`
+        Variances of the Gaussians whose minimum is taken. Callers should
+        round these, as the results are cached.
+    nSigma : `float`, optional
+        Number of standard deviations at which to match the tails.
+
+    Returns
+    -------
+    factor : `float`
+        Factor (at least unity) by which to multiply the standard deviation
+        of ``X - M``; unity if ``others`` has fewer than two elements, as the
+        difference is then Gaussian.
+    """
+    if len(others) < 2:
+        return 1.0
+    mean, varMin = gaussianMinimumStatistics(others)
+    sigmas = np.sqrt(np.array(others, dtype=float))
+    sigma = np.sqrt(variance + varMin)
+    limit = 12*max(sigmas.max(), np.sqrt(variance))
+
+    def pdf(y):
+        density = stats.norm.pdf(y, scale=sigmas)
+        survival = stats.norm.sf(y, scale=sigmas)
+        return sum(density[jj]*np.prod(np.delete(survival, jj)) for jj in range(len(sigmas)))
+
+    def excess(factor):
+        """Probability of exceeding nSigma*factor*sigma, relative to the Gaussian probability"""
+        threshold = nSigma*factor*sigma
+        prob = integrate.quad(
+            lambda y: pdf(y)*stats.norm.sf(threshold + y - mean, scale=np.sqrt(variance)),
+            -limit,
+            limit,
+            points=[0.0],
+            limit=400,
+        )[0]
+        return np.log(prob/stats.norm.sf(nSigma))
+
+    if excess(1.0) <= 0:
+        return 1.0
+    return optimize.brentq(excess, 1.0, 3.0, xtol=1.0e-4)
 
 
 def findSlowProtons(
@@ -371,6 +471,12 @@ class CosmicRayConnections(
 class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnections):
     """Configuration for CosmicRayTask"""
     minVisitsMedian = Field(dtype=int, default=5, doc="Minimum number of visits to use median")
+    cleanMask = ListField(
+        dtype=str,
+        default=["BAD", "SAT", "NO_DATA", "CR"],
+        doc=("Mask planes to exclude when constructing the clean image (unless masked in all exposures). "
+             "CR is set by ISR for the H4RGs (up-the-ramp CR detection)."),
+    )
     modelPsf = GaussianPsfFactory.makeField(doc="Model PSF")
     cosmicray = ConfigField(dtype=FindCosmicRaysConfig, doc="Find cosmic rays")
     grow = Field(dtype=int, default=3, doc="Radius to grow CRs")
@@ -439,11 +545,12 @@ class CosmicRayTask(PipelineTask):
     """Perform cosmic-ray removal
 
     Exposures are grouped (see ``config.grouping``). For a group of two or more
-    exposures, we construct a clean image from the flux-scaled exposures and
-    find CRs in the difference between each exposure and the clean image;
-    on CCDs, we also mask slow protons (`findSlowProtons`). A single exposure
-    is processed with the standard single-exposure cosmic-ray removal
-    (``config.repair``).
+    exposures, we find CRs in the difference between each flux-scaled
+    exposure and a CR-free reference: the median of the exposures if there
+    are at least ``config.minVisitsMedian``, otherwise the debiased minimum
+    of the other exposures (`calculateReference`). On CCDs, we also mask
+    slow protons (`findSlowProtons`). A single exposure is processed with
+    the standard single-exposure cosmic-ray removal (``config.repair``).
     """
     ConfigClass: ClassVar[Type[Config]] = CosmicRayConfig
     config: CosmicRayConfig
@@ -494,6 +601,10 @@ class CosmicRayTask(PipelineTask):
                 self.runSingle(exp)
             return result
 
+        # CRs identified by ISR (on the H4RGs) are cleared by the CR search, so we restore them at the end
+        crBit = exposures[0].mask.getPlaneBitMask("CR")
+        isrCrs = [(exp.mask.array & crBit) != 0 for exp in exposures]
+
         # Multiple exposure cosmic-ray removal
         clean = self.calculateCleanImage([exposure.getMaskedImage() for exposure in exposures])
         result.mergeItems(clean, "image", "scales")
@@ -505,18 +616,25 @@ class CosmicRayTask(PipelineTask):
         satBit = exposures[0].mask.getPlaneBitMask("SAT")
         saturatedAll = np.logical_and.reduce([(exp.mask.array & satBit) != 0 for exp in exposures])
         saturationLevel = self.getSaturationLevel(exposures[0]) if doSlowProtons else None
-        for exp, scale in zip(exposures, clean.scales):
+        for ii, (exp, scale) in enumerate(zip(exposures, clean.scales)):
+            reference = self.calculateReference(clean, ii)
             self.findCosmicRays(
                 exp.getMaskedImage(),
                 psf,
-                clean.image,
+                reference.image,
                 scale,
                 rms,
                 doSlowProtons,
                 saturatedAll,
                 saturationLevel,
+                reference.covariance,
+                reference.tailFactor,
+                reference.clip,
             )
         self.findOverlaps([exp.mask for exp in exposures])
+        # Restore after finding the overlaps: the CRs found by ISR are found in each exposure separately
+        for exp, isrCr in zip(exposures, isrCrs):
+            exp.mask.array[isrCr] |= crBit
 
         return result
 
@@ -611,7 +729,7 @@ class CosmicRayTask(PipelineTask):
 
         return fluxes
 
-    def calculateCleanImage(self, images: List["MaskedImage"]) -> MaskedImageF:
+    def calculateCleanImage(self, images: List["MaskedImage"]) -> Struct:
         """Calculate a cleaned image from a list of images
 
         Parameters
@@ -622,10 +740,20 @@ class CosmicRayTask(PipelineTask):
         Returns
         -------
         image : `lsst.afw.image.MaskedImageF`
-            Cleaned image.
+            Cleaned image: the median of the flux-scaled images if there are
+            at least ``config.minVisitsMedian`` of them, otherwise their
+            debiased minimum (`calculateDebiasedMinimum`).
         scales : `numpy.ndarray`
             Scaling factor to multiply the cleaned image by to match the
             input image.
+        useMedian : `bool`
+            Is the clean image the median?
+        stack, varStack : `numpy.ndarray`
+            Flux-scaled image and variance cubes, with shape (nImages, nRows,
+            nCols); masked pixels (``config.cleanMask``) are NaN, unless they
+            are masked in all the images.
+        typical : `numpy.ndarray`
+            Median of the flux-scaled variance of each image.
         """
         num = len(images)
         dims = images[0].getDimensions()
@@ -665,21 +793,185 @@ class CosmicRayTask(PipelineTask):
         stack /= fluxes[:, None, None]
         varStack /= fluxes[:, None, None] ** 2
 
-        # set clean image array.
-        operation = np.nanmin if num < self.config.minVisitsMedian else np.nanmedian
+        # Exclude masked pixels, unless they are masked in all images
+        cleanMask = images[0].mask.getPlaneBitMask(self.config.cleanMask)
+        excluded = np.array([(image.mask.array & cleanMask) != 0 for image in images])
+        excluded[:, np.all(excluded, axis=0)] = False
+        stack[excluded] = np.nan
+        varStack[excluded] = np.nan
 
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # All-NaN images
+            typical = np.array([np.nanmedian(var) for var in varStack])
+
+        useMedian = num >= self.config.minVisitsMedian
         clean = MaskedImageF(dims)
-        clean.image.array[:] = operation(stack, axis=0)
-        # set clean image mask.
+        if useMedian:
+            clean.image.array[:] = np.nanmedian(stack, axis=0)
+            clean.variance.array[:] = self.calculateCleanImageVariance(stack, varStack)
+        else:
+            clean.image.array[:], clean.variance.array[:], _ = self.calculateDebiasedMinimum(
+                stack, varStack, typical
+            )
         clean.mask.array[:] = 0
         clean.mask.array[~np.isfinite(clean.image.array)] = images[0].mask.getPlaneBitMask("BAD")
-        # set clean image variance.
-        clean.variance.array[:] = self.calculateCleanImageVariance(stack, varStack)
 
-        return Struct(image=clean, scales=fluxes)
+        return Struct(
+            image=clean, scales=fluxes, useMedian=useMedian, stack=stack, varStack=varStack, typical=typical
+        )
 
-    def calculateCleanImageVariance(self, stack, varStack):
-        """Propagate variance for the cleaned image.
+    def calculateDebiasedMinimum(
+        self,
+        stack: np.ndarray,
+        varStack: np.ndarray,
+        typical: np.ndarray | None = None,
+        target: Struct | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Calculate the minimum of the images, corrected for its bias
+
+        The minimum of the images excludes CRs (which only ever add flux),
+        but is biased low by the noise. Assuming Gaussian noise, we add the
+        expected offset of the minimum (`gaussianMinimumStatistics`), and set
+        the variance to that of the minimum. Both are calculated for the
+        relative variances ``typical`` of the images that are used at each
+        pixel, scaled by the mean variance of those images at that pixel.
+        That is exact for one or two images.
+
+        Parameters
+        ----------
+        stack : `numpy.ndarray`
+            Rescaled image cube with shape (nImages, nRows, nCols); NaN
+            values are ignored.
+        varStack : `numpy.ndarray`
+            Rescaled variance cube with shape (nImages, nRows, nCols).
+        typical : `numpy.ndarray`, optional
+            Typical variance of each image; if not provided, the images are
+            assumed to have the same variance.
+        target : `lsst.pipe.base.Struct`, optional
+            If provided, the minimum is to be subtracted from another image
+            whose typical variance is ``typical`` (`float`), and we calculate
+            the factor by which to multiply the standard deviation of the
+            difference so that its upper tail matches a Gaussian (see
+            `minimumTailFactor`).
+
+        Returns
+        -------
+        minimum : `numpy.ndarray`
+            Debiased minimum of the images. Where no image has a usable
+            variance, this is the plain minimum.
+        variance : `numpy.ndarray`
+            Variance of the debiased minimum (NaN where no image has a
+            usable variance).
+        tailFactor : `numpy.ndarray`
+            Factor by which to multiply the standard deviation of the
+            difference from ``target``; unity if ``target`` is not provided.
+        """
+        num = stack.shape[0]
+        if typical is None:
+            typical = np.ones(num)
+        isGood = np.isfinite(stack) & np.isfinite(varStack) & (varStack > 0)
+        numGood = isGood.sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # All-NaN slices
+            meanVariance = np.where(isGood, varStack, 0.0).sum(axis=0)/numGood
+            minimum = np.nanmin(np.where(isGood, stack, np.nan), axis=0)
+            noneGood = numGood == 0
+            minimum[noneGood] = np.nanmin(stack[:, noneGood], axis=0)
+        variance = np.full(minimum.shape, np.nan, dtype=float)
+
+        # The statistics depend on which images are used: identify them by a bit pattern
+        pattern = np.zeros(minimum.shape, dtype=np.int64)
+        for ii in range(num):
+            pattern[isGood[ii]] |= 1 << ii
+        tailFactor = np.ones(minimum.shape, dtype=float)
+        patterns = np.unique(pattern) if num > 16 else np.flatnonzero(np.bincount(pattern.ravel()))
+        for pp in patterns:
+            if pp == 0:
+                continue
+            used = np.array([(pp >> ii) & 1 for ii in range(num)], dtype=bool)
+            relative = typical[used]/np.mean(typical[used])
+            if not np.all(np.isfinite(relative) & (relative > 0)):
+                relative = np.ones(used.sum())
+            # Round to three significant figures for the cache
+            relative = tuple(float(f"{rr:.3g}") for rr in relative)
+            # For two images the statistics depend only on the mean variance; using unity helps the cache
+            mean, factor = gaussianMinimumStatistics((1.0, 1.0) if len(relative) == 2 else relative)
+            select = pattern == pp
+            minimum[select] -= mean*np.sqrt(meanVariance[select])
+            variance[select] = factor*meanVariance[select]
+            if target is None or len(relative) < 2:
+                continue
+            targetRelative = target.typical/np.mean(typical[used])
+            if not np.isfinite(targetRelative) or targetRelative <= 0:
+                continue
+            tailFactor[select] = minimumTailFactor(float(f"{targetRelative:.3g}"), relative)
+        return minimum, variance, tailFactor
+
+    def calculateReference(self, clean: Struct, index: int) -> Struct:
+        """Calculate the image to subtract from an exposure to find its CRs
+
+        For a median (``clean.useMedian``), this is the clean image, and each
+        exposure contributes to it: asymptotically, the covariance between an
+        exposure and the median is ``2/pi`` times the variance of the median.
+
+        Otherwise, it is the debiased minimum of the *other* exposures. The
+        difference between the exposure and the minimum of all the exposures
+        is either zero or the difference from the minimum of the others, so
+        the CRs are the same, but using the other exposures makes the
+        difference image Gaussian, independent of the exposure (for a pair,
+        it is just the difference of the two exposures), and correctly
+        normalised whatever the variances of the exposures. The standard
+        deviation of the difference is increased so that its upper tail is
+        that of a Gaussian at 5 sigma (``tailFactor``; `minimumTailFactor`): the
+        minimum has a heavier lower tail than a Gaussian with its variance,
+        especially for exposures with very different variances (e.g.,
+        different exposure times). Where none of the
+        other exposures can be used, the reference is the exposure itself.
+        The difference image should be clipped at zero: where the exposure
+        is below the minimum of the others, it is not affected by a CR, but
+        the difference has the negative imprint of any CR in the others,
+        and the edges of that imprint would look like CRs.
+
+        Parameters
+        ----------
+        clean : `lsst.pipe.base.Struct`
+            Result of `calculateCleanImage`.
+        index : `int`
+            Index of the exposure.
+
+        Returns
+        -------
+        image : `lsst.afw.image.MaskedImageF`
+            Image to subtract (after scaling) from the exposure.
+        covariance : `float` or `numpy.ndarray`
+            Covariance between the (scaled) exposure and the reference, in
+            units of the variance of the reference.
+        tailFactor : `float` or `numpy.ndarray`
+            Factor by which to multiply the standard deviation of the
+            difference image for the CR search.
+        clip : `bool`
+            Clip the difference image at zero?
+        """
+        if clean.useMedian:
+            # The exposure doesn't contribute to the median where it is excluded
+            covariance = np.where(np.isfinite(clean.stack[index]), 2/np.pi, 0.0)
+            return Struct(image=clean.image, covariance=covariance, tailFactor=1.0, clip=False)
+        others = np.arange(len(clean.scales)) != index
+        reference = MaskedImageF(clean.image.getDimensions())
+        target = Struct(typical=clean.typical[index])
+        image, variance, tailFactor = self.calculateDebiasedMinimum(
+            clean.stack[others], clean.varStack[others], clean.typical[others], target
+        )
+        missing = ~np.isfinite(variance) & np.isfinite(clean.stack[index])
+        image[missing] = clean.stack[index][missing]
+        variance[missing] = 0.0
+        reference.image.array[:] = image
+        reference.variance.array[:] = variance
+        reference.mask.array[:] = 0
+        return Struct(image=reference, covariance=0.0, tailFactor=tailFactor, clip=True)
+
+    def calculateCleanImageVariance(self, stack: np.ndarray, varStack: np.ndarray) -> np.ndarray:
+        """Calculate the variance of the median of the images
 
         Parameters
         ----------
@@ -687,70 +979,40 @@ class CosmicRayTask(PipelineTask):
             Rescaled image cube with shape (nImages, nRows, nCols).
         varStack : `numpy.ndarray`
             Rescaled variance cube with shape (nImages, nRows, nCols),
-            already divided by the square of the flux scales.
+            already divided by the square of the flux scales; NaN values
+            are ignored.
 
         Returns
         -------
         cleanVariance : `numpy.ndarray`
-            Per-pixel variance for the cleaned image.
+            Variance of the median: pi/2 times the variance of the
+            inverse-variance weighted mean.
         """
-        num, nRows, nCols = stack.shape
-        cleanVariance = np.full((nRows, nCols), np.nan, dtype=np.float32)
-
-        if num < self.config.minVisitsMedian:
-            # variance of the pixel that contributed the minimum value
-            safeStack = np.where(np.isfinite(stack), stack, np.inf)
-            idxMin = np.argmin(safeStack, axis=0)
-            rows, cols = np.indices((nRows, nCols))
-            cleanVariance = varStack[idxMin, rows, cols]
-        else:
-            with np.errstate(divide="ignore", invalid="ignore"):
-                invVar = np.where(varStack > 0, 1.0 / varStack, 0.0)
-            sumInvVar = np.sum(invVar, axis=0)
-
-            positive = sumInvVar > 0
-            cleanVariance[positive] = 1.0 / sumInvVar[positive]
-            cleanVariance[positive] *= np.pi / 2
-
+        with np.errstate(divide="ignore", invalid="ignore"):
+            invVar = np.where(varStack > 0, 1.0/varStack, 0.0)
+        sumInvVar = np.sum(invVar, axis=0)
+        cleanVariance = np.full(sumInvVar.shape, np.nan, dtype=np.float32)
+        positive = sumInvVar > 0
+        cleanVariance[positive] = (np.pi/2)/sumInvVar[positive]
         return cleanVariance
 
     def calculateChiRms(self, images: List["Exposure"], clean) -> float:
         """Estimate the RMS of the chi distribution between scaled exposures.
 
-        This computes an empirical chi field using the difference of two
-        scaled exposures and the summed variance from two (possibly other)
-        scaled exposures. Using variance from different exposures reduces
-        correlations between the noise in the numerator and denominator
-        when more than two images are available.
+        This measures how well the variance planes describe the noise. For
+        each consecutive pair of exposures, we compute
 
-        For a list of images ``images``:
+            chi = (I_k/s_k - I_{k+1}/s_{k+1}) / sqrt(V_k/s_k^2 + V_{k+1}/s_{k+1}^2),
 
-        - the first two entries (indices 0 and 1) provide the images for
-          the numerator;
-        - the last two entries (indices -2 and -1) provide the variance for
-          the denominator (after rescaling).
-
-        With exactly 2 images, the same pair is used for both numerator
-        and denominator; with 3 images, the middle one is used in both.
-        The method works for any number of images >= 2, but behaves best
-        when at least 4 independent exposures are available.
-
-        The chi image is
-
-            chi = (I1/scale[0] - I2/scale[1]) / sqrt(V3/scale[-2]**2 + V4/scale[-1]**2),
-
-        and the returned value is a robust RMS of this chi distribution,
-        computed with ``robustRms`` (ignoring NaNs). In the ideal case
-        (perfect model and correctly estimated variances), this RMS should
-        be close to 1.
+        where ``s`` are the flux scales, ignoring pixels that are masked (in
+        ``config.cleanMask``) in either exposure. The returned value is a
+        robust RMS of all these chi values; if the variances were correct,
+        it would be unity.
 
         Parameters
         ----------
         images : `list` of `lsst.afw.image.Exposure`
-            Input exposures used to estimate the chi RMS. The first two
-            entries provide the images for the numerator; the last two
-            entries provide the variance for the denominator (after
-            rescaling). A minimum of 2 images is required.
+            Input exposures (at least 2).
         clean : `lsst.pipe.base.Struct`
             Result of `calculateCleanImage`, expected to have a `scales`
             attribute containing the per-image flux scales.
@@ -761,27 +1023,20 @@ class CosmicRayTask(PipelineTask):
             Robust RMS of the chi distribution, in units where an ideal
             model would give chi ~ N(0, 1).
         """
-        exp1 = images[0].getMaskedImage()
-        exp2 = images[1].getMaskedImage()
-        exp3 = images[-2].getMaskedImage()
-        exp4 = images[-1].getMaskedImage()
-
-        I1 = exp1.image.array / clean.scales[0]
-        I2 = exp2.image.array / clean.scales[1]
-
-        V3 = exp3.variance.array / (clean.scales[-2]) ** 2
-        V4 = exp4.variance.array / (clean.scales[-1]) ** 2
-
-        varSum = V3 + V4
-        # mark non-positive or non-finite variance as NaN so sqrt does not warn
-        varSafe = np.where(np.isfinite(varSum) & (varSum > 0), varSum, np.nan)
-
-        with np.errstate(invalid="ignore", divide="ignore"):
-            chi = (I1 - I2) / np.sqrt(varSafe)
-
-        rms = robustRms(chi, nanSafe=True)
-
-        return rms
+        maskBits = images[0].mask.getPlaneBitMask(self.config.cleanMask)
+        chiList = []
+        for ii in range(len(images) - 1):
+            exp1 = images[ii].getMaskedImage()
+            exp2 = images[ii + 1].getMaskedImage()
+            scale1 = clean.scales[ii]
+            scale2 = clean.scales[ii + 1]
+            varSum = exp1.variance.array/scale1**2 + exp2.variance.array/scale2**2
+            good = np.isfinite(varSum) & (varSum > 0)
+            good &= ((exp1.mask.array | exp2.mask.array) & maskBits) == 0
+            with np.errstate(invalid="ignore", divide="ignore"):
+                chi = (exp1.image.array/scale1 - exp2.image.array/scale2)/np.sqrt(varSum)
+            chiList.append(chi[good])
+        return robustRms(np.concatenate(chiList), nanSafe=True)
 
     # see below (median case)
     def getSaturationLevel(self, exposure: "Exposure") -> np.ndarray:
@@ -831,6 +1086,9 @@ class CosmicRayTask(PipelineTask):
         doSlowProtons: bool = False,
         saturatedAll: np.ndarray | None = None,
         saturationLevel: np.ndarray | None = None,
+        covariance: float | np.ndarray = 0.0,
+        tailFactor: float | np.ndarray = 1.0,
+        clip: bool = False,
     ):
         """Find cosmic rays in an image.
 
@@ -859,15 +1117,35 @@ class CosmicRayTask(PipelineTask):
         saturationLevel : `numpy.ndarray`, optional
             Saturation level of each pixel, in electrons (see
             `getSaturationLevel`).
+        covariance : `float` or `numpy.ndarray`, optional
+            Covariance between the (scaled) image and the clean image, in
+            units of the variance of the clean image.
+        tailFactor : `float` or `numpy.ndarray`, optional
+            Factor by which to multiply the standard deviation of the
+            difference image for the CR search (see `calculateReference`).
+        clip : `bool`, optional
+            Clip the difference image at zero for the CR search (see
+            `calculateReference`)? The mean of the clipped noise is then
+            subtracted. Slow protons are found in the unclipped image.
         """
         subtracted = MaskedImageF(image.image.clone(), image.mask, image.variance.clone())
         subtracted.image.array -= clean.image.array * scale
-        subtracted.variance.array += clean.variance.array * scale ** 2
+        subtracted.variance.array += clean.variance.array * scale ** 2 * (1 - 2*covariance)
         subtracted.variance.array *= rms ** 2
+
+        search = subtracted
+        if clip or np.any(np.asarray(tailFactor) != 1.0):
+            search = MaskedImageF(subtracted.image.clone(), image.mask, subtracted.variance.clone())
+        if clip:
+            # Subtract the mean of the clipped Gaussian, as the CR finder assumes a background of zero
+            np.maximum(search.image.array, 0.0, out=search.image.array)
+            with np.errstate(invalid="ignore"):
+                search.image.array -= np.sqrt(subtracted.variance.array/(2*np.pi))
+        search.variance.array *= np.asarray(tailFactor)**2
 
         crBit = image.mask.getPlaneBitMask("CR")
         image.mask &= ~crBit
-        cosmicrays = findCosmicRays(subtracted, psf, 0.0, makePropertySet(self.config.cosmicray), True)
+        cosmicrays = findCosmicRays(search, psf, 0.0, makePropertySet(self.config.cosmicray), True)
 
         num = 0
         numPixels = 0
