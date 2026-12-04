@@ -1,11 +1,12 @@
 import numpy as np
+from scipy import stats
 
 import lsst.afw.image as afwImage
 import lsst.utils.tests
 from lsst.afw.cameraGeom.testUtils import DetectorWrapper
 
 from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, findSlowProtons
-from pfs.drp.stella.cosmicray import gaussianMinimumStatistics
+from pfs.drp.stella.cosmicray import gaussianMinimumStatistics, minimumTailFactor
 from pfs.drp.stella.tests import runTests
 
 
@@ -324,10 +325,41 @@ class CleanImageTestCase(lsst.utils.tests.TestCase):
 
     def testMinimumStatistics(self):
         """The statistics of the minimum of Gaussians match the analytic values for two"""
-        mean, variance = gaussianMinimumStatistics(2)
+        mean, variance = gaussianMinimumStatistics((1.0, 1.0))
         self.assertFloatsAlmostEqual(mean, -1/np.sqrt(np.pi), atol=1.0e-6)
         self.assertFloatsAlmostEqual(variance, 1 - 1/np.pi, atol=1.0e-6)
-        self.assertEqual(gaussianMinimumStatistics(1), (0.0, 1.0))
+        self.assertEqual(gaussianMinimumStatistics((2.0,)), (0.0, 2.0))
+        # For two samples, only the mean variance matters
+        mean, variance = gaussianMinimumStatistics((0.2, 1.8))
+        self.assertFloatsAlmostEqual(mean, -1/np.sqrt(np.pi), atol=1.0e-6)
+        self.assertFloatsAlmostEqual(variance, 1 - 1/np.pi, atol=1.0e-6)
+
+    def testMinimumStatisticsUnequal(self):
+        """The statistics of the minimum of Gaussians with unequal variances match a simulation"""
+        variances = (0.3, 0.3, 2.4)
+        rng = np.random.default_rng(54321)
+        minimum = (rng.normal(size=(1000000, 3))*np.sqrt(variances)).min(axis=1)
+        mean, variance = gaussianMinimumStatistics(variances)
+        self.assertFloatsAlmostEqual(mean, np.mean(minimum), atol=3.0e-3)
+        self.assertFloatsAlmostEqual(variance, np.var(minimum), rtol=3.0e-3)
+
+    def testMinimumTailFactor(self):
+        """The tail factor makes the tail of the difference from a minimum Gaussian"""
+        self.assertEqual(minimumTailFactor(1.0, (5.0,)), 1.0)
+        variance = 0.1
+        others = (1.0, 1.0, 0.1)
+        nSigma = 3.0
+        factor = minimumTailFactor(variance, others, nSigma)
+        self.assertGreater(factor, 1.1)
+        mean, varMin = gaussianMinimumStatistics(others)
+        rng = np.random.default_rng(54321)
+        num = 4000000
+        minimum = (rng.normal(size=(num, len(others)))*np.sqrt(others)).min(axis=1) - mean
+        diff = rng.normal(0.0, np.sqrt(variance), num) - minimum
+        sigma = factor*np.sqrt(variance + varMin)
+        self.assertFloatsAlmostEqual(
+            np.mean(diff > nSigma*sigma), stats.norm.sf(nSigma), rtol=0.05
+        )
 
     def testDebiasedMinimum(self):
         """The clean image of a few exposures is unbiased, with the right variance"""
@@ -339,6 +371,30 @@ class CleanImageTestCase(lsst.utils.tests.TestCase):
             self.assertFloatsAlmostEqual(
                 np.var(image), np.mean(clean.image.variance.array), rtol=0.03, msg=f"num={num}"
             )
+
+    def testReferenceUnequalVariances(self):
+        """The difference images are correctly normalised whatever the exposure times"""
+        for scales in ([1.0, 10.0], [1.0, 1.0, 10.0], [1.0, 1.0, 10.0, 10.0], [1.0, 2.0, 5.0, 10.0]):
+            exposures = makeFlatExposures(len(scales), scales=scales)
+            clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+            for ii, exp in enumerate(exposures):
+                reference = self.task.calculateReference(clean, ii)
+                self.assertEqual(reference.covariance, 0.0)
+                self.assertTrue(reference.clip)
+                scale = clean.scales[ii]
+                diff = exp.image.array - scale*reference.image.image.array
+                variance = exp.variance.array + scale**2*reference.image.variance.array
+                chi = diff/np.sqrt(variance)
+                msg = f"scales={scales} index={ii}"
+                self.assertFloatsAlmostEqual(np.mean(chi), 0.0, atol=0.02, msg=msg)
+                # The variance is increased to make the tail Gaussian, so the core is narrower
+                self.assertLess(np.std(chi), 1.02, msg=msg)
+                self.assertGreater(np.std(chi), 0.7, msg=msg)
+                self.assertLess(np.mean(chi > 3), 2*stats.norm.sf(3), msg=msg)  # Matched at 5 sigma, not 3
+            self.task.run(exposures)
+            crBit = exposures[0].mask.getPlaneBitMask("CR")
+            numCr = sum(np.sum((exp.mask.array & crBit) != 0) for exp in exposures)
+            self.assertLessEqual(numCr, 3, msg=f"scales={scales}")
 
     def testMaskedPixelsExcluded(self):
         """A masked pixel in one exposure doesn't make a CR in the others"""
