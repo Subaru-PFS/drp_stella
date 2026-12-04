@@ -20,6 +20,7 @@ import lsst.utils
 import lsst.utils.tests
 
 from pfs.datamodel import CalibIdentity, Identity, MaskHelper, Observations, Target, TargetType
+from pfs.datamodel.h4Persistence1D import SpatialProfile, TrapComponent
 from pfs.datamodel.pfsFocalPlaneFunction import PfsOversampledSpline
 from pfs.datamodel.tests import assertObjectsEqual, assertPickleRoundTrip
 from pfs.drp.stella import DetectorMap, FiberProfile, FiberProfileSet, FiberTraceSet
@@ -27,6 +28,7 @@ from pfs.drp.stella.FiberKernelContinued import FiberKernel
 from pfs.drp.stella.arcLine import ArcLineSet
 from pfs.drp.stella.datamodel import PfsArm, PfsConfig, PfsFiberNorms, PfsMerged, PfsObject, PfsReference
 from pfs.drp.stella.datamodel import PfsSingle
+from pfs.drp.stella.datamodel.h4Persistence1D import H4Persistence1DBasicModel
 from pfs.drp.stella.datamodel.pfsTargetSpectra import PfsCalibratedSpectra, PfsObjectSpectra
 from pfs.drp.stella.focalPlaneFunction import (
     BlockedOversampledSpline,
@@ -57,6 +59,7 @@ PICKLE_TESTS = {
     "pfs.drp.stella.FiberTraceSet": "testFiberTraceSet; and test_FiberTraceSet.py",
     "pfs.drp.stella.arcLine.ArcLineSet": "testArcLineSet",
     "pfs.drp.stella.armLsf.ArmLsf": "test_armLsf.py",
+    "pfs.drp.stella.datamodel.h4Persistence1D.H4Persistence1DBasicModel": "testH4Persistence1D",
     "pfs.drp.stella.datamodel.PfsArm": "testFiberArraySets",
     "pfs.drp.stella.datamodel.PfsConfig": "testPfsConfig",
     "pfs.drp.stella.datamodel.PfsFiberNorms": "testPfsFiberNorms",
@@ -108,6 +111,16 @@ class PickleTestCase(lsst.utils.tests.TestCase):
             Unpickled copy of the object.
         """
         return assertPickleRoundTrip(self, obj, compare)
+
+    def testH4Persistence1D(self):
+        components = [
+            TrapComponent(fraction=0.6, tau=0.7, fMid=0.8, fractionErr=0.9),
+            TrapComponent(fraction=0.2, tau=0.3, fMid=0.4, fractionErr=0.5),
+        ]
+        profile = self.rng.uniform(size=(len(self.fiberId), 100, len(components)))
+        spatialProfile = SpatialProfile(self.fiberId, profile)
+        model = H4Persistence1DBasicModel(components, spatialProfile, name="test")
+        self.checkPickle(model)
 
     def makeFiberArraySet(self, cls):
         """Make a PfsFiberArraySet subclass with random values"""
