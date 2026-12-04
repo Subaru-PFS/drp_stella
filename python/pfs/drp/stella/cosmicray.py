@@ -43,6 +43,7 @@ def findSlowProtons(
     nGrow: int,
     clean: np.ndarray | None = None,
     minContrast: float = 10.0,
+    saturated: np.ndarray | None = None,
 ) -> np.ndarray:
     """Find the pixels contaminated by slow protons in a difference image
 
@@ -58,7 +59,9 @@ def findSlowProtons(
       largest absolute value of ``clean`` within two pixels of the region.
       The latter catches events that the CR finder doesn't flag at all
       (very wide events, and events that are saturated and interpolated in
-      ISR), while rejecting residuals of bright features in ``clean``;
+      ISR), while rejecting residuals of bright features in ``clean``.
+      Pixels in ``saturated`` are treated as part of a bright core, whatever
+      value ISR interpolated into them, but must pass the same tests;
     - link (unbounded) through connected pixels brighter than
       ``linkThreshold``;
     - link (at most ``maxLink`` steps) through pixels above ``nSigma``;
@@ -92,6 +95,9 @@ def findSlowProtons(
     minContrast : `float`
         Minimum ratio of the peak of an event not touching a CR to the
         nearby absolute value of ``clean``.
+    saturated : `numpy.ndarray` of `bool`, optional
+        Pixels saturated in this exposure but not in all of the exposures
+        from which ``clean`` was made (e.g., the saturated parts of a CR).
 
     Returns
     -------
@@ -104,6 +110,10 @@ def findSlowProtons(
         significant = ((image > nSigma*sigma) & np.isfinite(image)) | crMask
         bright = (image > linkThreshold) & significant
         core = (image > coreThreshold) & significant
+    if saturated is not None:
+        significant |= saturated
+        bright |= saturated
+        core |= saturated
 
     # Seeds: bright cores that are connected to an identified CR, or that
     # stand out from the clean image
@@ -119,7 +129,10 @@ def findSlowProtons(
             box = (slice(max(yy.start - 2, 0), yy.stop + 2), slice(max(xx.start - 2, 0), xx.stop + 2))
             region = labels[box] == ii
             near = ndimage.binary_dilation(region, structure=connectivity, iterations=2)
-            peak = np.max(image[box][region])
+            peak = np.nanmax(image[box][region])
+            if saturated is not None and np.any(saturated[box][region]):
+                # A saturated pixel's true value is at least the saturation level, not what ISR interpolated
+                peak = max(peak, coreThreshold)
             background = np.nanmax(np.abs(clean[box][near]))
             isSeed[ii] = peak > minContrast*background
     isSeed[0] = False
@@ -477,8 +490,12 @@ class CosmicRayTask(PipelineTask):
         rms = self.calculateChiRms(exposures, clean) if self.config.doNormalizeChiRms else 1.0
         isCcd = not exposures[0].getDetector().getName().startswith("n")
         doSlowProtons = self.config.doSlowProtons and isCcd
+        satBit = exposures[0].mask.getPlaneBitMask("SAT")
+        saturatedAll = np.logical_and.reduce([(exp.mask.array & satBit) != 0 for exp in exposures])
         for exp, scale in zip(exposures, clean.scales):
-            self.findCosmicRays(exp.getMaskedImage(), psf, clean.image, scale, rms, doSlowProtons)
+            self.findCosmicRays(
+                exp.getMaskedImage(), psf, clean.image, scale, rms, doSlowProtons, saturatedAll
+            )
         self.findOverlaps([exp.mask for exp in exposures])
 
         return result
@@ -755,6 +772,7 @@ class CosmicRayTask(PipelineTask):
         scale: float,
         rms: float,
         doSlowProtons: bool = False,
+        saturatedAll: np.ndarray | None = None,
     ):
         """Find cosmic rays in an image.
 
@@ -776,6 +794,10 @@ class CosmicRayTask(PipelineTask):
             residuals are approximately chi-distributed with N(0, 1).
         doSlowProtons : `bool`, optional
             Also mask slow protons (see `findSlowProtons`)?
+        saturatedAll : `numpy.ndarray` of `bool`, optional
+            Pixels that are saturated in all the exposures. Pixels saturated
+            in this image but not in all the exposures are candidate slow
+            protons.
         """
         subtracted = MaskedImageF(image.image.clone(), image.mask, image.variance.clone())
         subtracted.image.array -= clean.image.array * scale
@@ -797,6 +819,9 @@ class CosmicRayTask(PipelineTask):
 
         if doSlowProtons:
             isCR = (image.mask.array & crBit) != 0
+            saturated = (image.mask.array & image.mask.getPlaneBitMask("SAT")) != 0
+            if saturatedAll is not None:
+                saturated &= ~saturatedAll
             protons = findSlowProtons(
                 subtracted.image.array,
                 subtracted.variance.array,
@@ -808,6 +833,7 @@ class CosmicRayTask(PipelineTask):
                 self.config.slowProtonGrow,
                 clean=clean.image.array*scale,
                 minContrast=self.config.slowProtonMinContrast,
+                saturated=saturated,
             )
             image.mask.array[protons] |= crBit
             self.log.info("Masked %d additional pixels from slow protons", np.sum(protons & ~isCR))
