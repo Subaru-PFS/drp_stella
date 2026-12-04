@@ -628,6 +628,7 @@ class CosmicRayTask(PipelineTask):
                 saturatedAll,
                 saturationLevel,
                 reference.covariance,
+                reference.tailFactor,
                 reference.clip,
             )
         self.findOverlaps([exp.mask for exp in exposures])
@@ -809,7 +810,7 @@ class CosmicRayTask(PipelineTask):
             clean.image.array[:] = np.nanmedian(stack, axis=0)
             clean.variance.array[:] = self.calculateCleanImageVariance(stack, varStack)
         else:
-            clean.image.array[:], clean.variance.array[:] = self.calculateDebiasedMinimum(
+            clean.image.array[:], clean.variance.array[:], _ = self.calculateDebiasedMinimum(
                 stack, varStack, typical
             )
         clean.mask.array[:] = 0
@@ -825,7 +826,7 @@ class CosmicRayTask(PipelineTask):
         varStack: np.ndarray,
         typical: np.ndarray | None = None,
         target: Struct | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Calculate the minimum of the images, corrected for its bias
 
         The minimum of the images excludes CRs (which only ever add flux),
@@ -847,11 +848,11 @@ class CosmicRayTask(PipelineTask):
             Typical variance of each image; if not provided, the images are
             assumed to have the same variance.
         target : `lsst.pipe.base.Struct`, optional
-            If provided, the minimum is to be subtracted from another image,
-            with ``variance`` (rescaled variance, `numpy.ndarray`) and
-            ``typical`` (`float`). The variance of the minimum is then
-            increased so that the upper tail of the difference matches a
-            Gaussian (see `minimumTailFactor`).
+            If provided, the minimum is to be subtracted from another image
+            whose typical variance is ``typical`` (`float`), and we calculate
+            the factor by which to multiply the standard deviation of the
+            difference so that its upper tail matches a Gaussian (see
+            `minimumTailFactor`).
 
         Returns
         -------
@@ -861,6 +862,9 @@ class CosmicRayTask(PipelineTask):
         variance : `numpy.ndarray`
             Variance of the debiased minimum (NaN where no image has a
             usable variance).
+        tailFactor : `numpy.ndarray`
+            Factor by which to multiply the standard deviation of the
+            difference from ``target``; unity if ``target`` is not provided.
         """
         num = stack.shape[0]
         if typical is None:
@@ -879,27 +883,29 @@ class CosmicRayTask(PipelineTask):
         pattern = np.zeros(minimum.shape, dtype=np.int64)
         for ii in range(num):
             pattern[isGood[ii]] |= 1 << ii
-        for pp in np.flatnonzero(np.bincount(pattern.ravel(), minlength=1 << num)):
+        tailFactor = np.ones(minimum.shape, dtype=float)
+        patterns = np.unique(pattern) if num > 16 else np.flatnonzero(np.bincount(pattern.ravel()))
+        for pp in patterns:
             if pp == 0:
                 continue
             used = np.array([(pp >> ii) & 1 for ii in range(num)], dtype=bool)
             relative = typical[used]/np.mean(typical[used])
-            if used.sum() <= 2 or not np.all(np.isfinite(relative) & (relative > 0)):
-                relative = np.ones(used.sum())  # Exact for two images, whatever their variances
-            others = tuple(np.round(relative, 3))
-            mean, factor = gaussianMinimumStatistics(others)
+            if not np.all(np.isfinite(relative) & (relative > 0)):
+                relative = np.ones(used.sum())
+            # Round to three significant figures for the cache
+            relative = tuple(float(f"{rr:.3g}") for rr in relative)
+            # For two images the statistics depend only on the mean variance; using unity helps the cache
+            mean, factor = gaussianMinimumStatistics((1.0, 1.0) if len(relative) == 2 else relative)
             select = pattern == pp
             minimum[select] -= mean*np.sqrt(meanVariance[select])
             variance[select] = factor*meanVariance[select]
-            if target is None or used.sum() < 2:
+            if target is None or len(relative) < 2:
                 continue
             targetRelative = target.typical/np.mean(typical[used])
             if not np.isfinite(targetRelative) or targetRelative <= 0:
                 continue
-            tail = minimumTailFactor(round(float(targetRelative), 3), others)
-            targetVariance = np.where(np.isfinite(target.variance[select]), target.variance[select], 0.0)
-            variance[select] = tail**2*(variance[select] + targetVariance) - targetVariance
-        return minimum, variance
+            tailFactor[select] = minimumTailFactor(float(f"{targetRelative:.3g}"), relative)
+        return minimum, variance, tailFactor
 
     def calculateReference(self, clean: Struct, index: int) -> Struct:
         """Calculate the image to subtract from an exposure to find its CRs
@@ -914,9 +920,9 @@ class CosmicRayTask(PipelineTask):
         the CRs are the same, but using the other exposures makes the
         difference image Gaussian, independent of the exposure (for a pair,
         it is just the difference of the two exposures), and correctly
-        normalised whatever the variances of the exposures. The variance of
-        the minimum is increased so that the upper tail of the difference
-        image is that of a Gaussian at 5 sigma (`minimumTailFactor`): the
+        normalised whatever the variances of the exposures. The standard
+        deviation of the difference is increased so that its upper tail is
+        that of a Gaussian at 5 sigma (``tailFactor``; `minimumTailFactor`): the
         minimum has a heavier lower tail than a Gaussian with its variance,
         especially for exposures with very different variances (e.g.,
         different exposure times). Where none of the
@@ -937,18 +943,23 @@ class CosmicRayTask(PipelineTask):
         -------
         image : `lsst.afw.image.MaskedImageF`
             Image to subtract (after scaling) from the exposure.
-        covariance : `float`
+        covariance : `float` or `numpy.ndarray`
             Covariance between the (scaled) exposure and the reference, in
             units of the variance of the reference.
+        tailFactor : `float` or `numpy.ndarray`
+            Factor by which to multiply the standard deviation of the
+            difference image for the CR search.
         clip : `bool`
             Clip the difference image at zero?
         """
         if clean.useMedian:
-            return Struct(image=clean.image, covariance=2/np.pi, clip=False)
+            # The exposure doesn't contribute to the median where it is excluded
+            covariance = np.where(np.isfinite(clean.stack[index]), 2/np.pi, 0.0)
+            return Struct(image=clean.image, covariance=covariance, tailFactor=1.0, clip=False)
         others = np.arange(len(clean.scales)) != index
         reference = MaskedImageF(clean.image.getDimensions())
-        target = Struct(variance=clean.varStack[index], typical=clean.typical[index])
-        image, variance = self.calculateDebiasedMinimum(
+        target = Struct(typical=clean.typical[index])
+        image, variance, tailFactor = self.calculateDebiasedMinimum(
             clean.stack[others], clean.varStack[others], clean.typical[others], target
         )
         missing = ~np.isfinite(variance) & np.isfinite(clean.stack[index])
@@ -957,7 +968,7 @@ class CosmicRayTask(PipelineTask):
         reference.image.array[:] = image
         reference.variance.array[:] = variance
         reference.mask.array[:] = 0
-        return Struct(image=reference, covariance=0.0, clip=True)
+        return Struct(image=reference, covariance=0.0, tailFactor=tailFactor, clip=True)
 
     def calculateCleanImageVariance(self, stack: np.ndarray, varStack: np.ndarray) -> np.ndarray:
         """Calculate the variance of the median of the images
@@ -1075,7 +1086,8 @@ class CosmicRayTask(PipelineTask):
         doSlowProtons: bool = False,
         saturatedAll: np.ndarray | None = None,
         saturationLevel: np.ndarray | None = None,
-        covariance: float = 0.0,
+        covariance: float | np.ndarray = 0.0,
+        tailFactor: float | np.ndarray = 1.0,
         clip: bool = False,
     ):
         """Find cosmic rays in an image.
@@ -1105,26 +1117,35 @@ class CosmicRayTask(PipelineTask):
         saturationLevel : `numpy.ndarray`, optional
             Saturation level of each pixel, in electrons (see
             `getSaturationLevel`).
-        covariance : `float`, optional
+        covariance : `float` or `numpy.ndarray`, optional
             Covariance between the (scaled) image and the clean image, in
             units of the variance of the clean image.
+        tailFactor : `float` or `numpy.ndarray`, optional
+            Factor by which to multiply the standard deviation of the
+            difference image for the CR search (see `calculateReference`).
         clip : `bool`, optional
-            Clip the difference image at zero (see `calculateReference`)?
-            The mean of the clipped noise is then subtracted.
+            Clip the difference image at zero for the CR search (see
+            `calculateReference`)? The mean of the clipped noise is then
+            subtracted. Slow protons are found in the unclipped image.
         """
         subtracted = MaskedImageF(image.image.clone(), image.mask, image.variance.clone())
         subtracted.image.array -= clean.image.array * scale
         subtracted.variance.array += clean.variance.array * scale ** 2 * (1 - 2*covariance)
         subtracted.variance.array *= rms ** 2
+
+        search = subtracted
+        if clip or np.any(np.asarray(tailFactor) != 1.0):
+            search = MaskedImageF(subtracted.image.clone(), image.mask, subtracted.variance.clone())
         if clip:
             # Subtract the mean of the clipped Gaussian, as the CR finder assumes a background of zero
-            np.maximum(subtracted.image.array, 0.0, out=subtracted.image.array)
+            np.maximum(search.image.array, 0.0, out=search.image.array)
             with np.errstate(invalid="ignore"):
-                subtracted.image.array -= np.sqrt(subtracted.variance.array/(2*np.pi))
+                search.image.array -= np.sqrt(subtracted.variance.array/(2*np.pi))
+        search.variance.array *= np.asarray(tailFactor)**2
 
         crBit = image.mask.getPlaneBitMask("CR")
         image.mask &= ~crBit
-        cosmicrays = findCosmicRays(subtracted, psf, 0.0, makePropertySet(self.config.cosmicray), True)
+        cosmicrays = findCosmicRays(search, psf, 0.0, makePropertySet(self.config.cosmicray), True)
 
         num = 0
         numPixels = 0
