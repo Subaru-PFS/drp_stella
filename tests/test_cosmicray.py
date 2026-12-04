@@ -384,7 +384,7 @@ class CleanImageTestCase(lsst.utils.tests.TestCase):
                 scale = clean.scales[ii]
                 diff = exp.image.array - scale*reference.image.image.array
                 variance = exp.variance.array + scale**2*reference.image.variance.array
-                chi = diff/np.sqrt(variance)
+                chi = diff/np.sqrt(variance)/reference.tailFactor
                 msg = f"scales={scales} index={ii}"
                 self.assertFloatsAlmostEqual(np.mean(chi), 0.0, atol=0.02, msg=msg)
                 # The variance is increased to make the tail Gaussian, so the core is narrower
@@ -395,6 +395,39 @@ class CleanImageTestCase(lsst.utils.tests.TestCase):
             crBit = exposures[0].mask.getPlaneBitMask("CR")
             numCr = sum(np.sum((exp.mask.array & crBit) != 0) for exp in exposures)
             self.assertLessEqual(numCr, 3, msg=f"scales={scales}")
+
+    def testTailFactorUnequalPair(self):
+        """The tail factor uses the actual variances, even when the minimum is of two images"""
+        exposures = makeFlatExposures(3, scales=[1.0, 1.0, 10.0])
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        reference = self.task.calculateReference(clean, 0)  # Minimum of a short and a long exposure
+        others = clean.typical[1:]/np.mean(clean.typical[1:])
+        target = clean.typical[0]/np.mean(clean.typical[1:])
+        expected = minimumTailFactor(float(f"{target:.3g}"), tuple(float(f"{oo:.3g}") for oo in others))
+        self.assertGreater(expected, 1.1)
+        self.assertFloatsAlmostEqual(reference.tailFactor, expected, atol=1.0e-12)
+
+    def testExtremeVarianceRatio(self):
+        """Exposures with very different variances don't crash the statistics"""
+        exposures = makeFlatExposures(4, scales=[1.0, 1.0, 1.0, 5000.0])
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        for ii in range(len(exposures)):
+            reference = self.task.calculateReference(clean, ii)
+            self.assertTrue(np.all(np.isfinite(reference.tailFactor)))
+            self.assertTrue(np.all(np.isfinite(reference.image.variance.array)))
+
+    def testMedianCovarianceExcluded(self):
+        """An exposure doesn't covary with the median where it was left out of it"""
+        exposures = makeFlatExposures(5)
+        bad = exposures[0].mask.getPlaneBitMask("BAD")
+        exposures[0].mask.array[10, 20] |= bad
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        self.assertTrue(clean.useMedian)
+        reference = self.task.calculateReference(clean, 0)
+        self.assertEqual(reference.covariance[10, 20], 0.0)
+        self.assertFloatsAlmostEqual(reference.covariance[11, 20], 2/np.pi, atol=1.0e-12)
+        self.assertFloatsAlmostEqual(self.task.calculateReference(clean, 1).covariance[10, 20], 2/np.pi,
+                                     atol=1.0e-12)
 
     def testMaskedPixelsExcluded(self):
         """A masked pixel in one exposure doesn't make a CR in the others"""
