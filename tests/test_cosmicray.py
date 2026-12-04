@@ -160,6 +160,27 @@ class SlowProtonTestCase(lsst.utils.tests.TestCase):
         self.assertFalse(np.any(protons[45:, :]))
 
 
+class VarianceTestCase(lsst.utils.tests.TestCase):
+    """Finding CRs in multiple exposures"""
+
+    def testVarianceUnchanged(self):
+        """Finding CRs doesn't modify the variance of the exposures"""
+        rng = np.random.default_rng(12345)
+        exposures = []
+        for _ in range(2):
+            exposure = afwImage.ExposureF(100, 100)
+            exposure.setDetector(DetectorWrapper(name="b1", id=1).detector)
+            exposure.image.array[:] = 1000.0 + rng.normal(0.0, np.sqrt(1000.0), (100, 100))
+            exposure.variance.array[:] = 1000.0
+            exposures.append(exposure)
+        exposures[1].image.array[50:53, 40] += 5000.0
+        variances = [exp.variance.array.copy() for exp in exposures]
+        CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").run(exposures)
+        self.assertTrue(np.all(exposures[1].mask.array[50:53, 40] & exposures[1].mask.getPlaneBitMask("CR")))
+        for exp, variance in zip(exposures, variances):
+            np.testing.assert_array_equal(exp.variance.array, variance)
+
+
 class TestMemory(lsst.utils.tests.MemoryTestCase):
     pass
 
