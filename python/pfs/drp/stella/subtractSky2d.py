@@ -34,6 +34,10 @@ class SkyModel(SimpleNamespace):
     def __init__(self, wavelength, flux):
         super().__init__(wavelength=wavelength, flux=flux)
 
+    def __reduce__(self):
+        """How to pickle"""
+        return type(self), (self.wavelength, self.flux)
+
     def __call__(self, positions):
         """Evaluate the function at the provided positions
 
