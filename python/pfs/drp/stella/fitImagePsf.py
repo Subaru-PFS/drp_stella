@@ -9,7 +9,7 @@ import lsst.afw.geom as afwGeom
 import lsst.geom as geom
 import lsst.meas.algorithms as measAlg
 import lsst.meas.extensions.piff.piffPsfDeterminer  # noqa: F401  (registers "piff" in psfDeterminerRegistry)
-from lsst.afw.image import ExposureF, makeExposure
+from lsst.afw.image import ExposureF, Mask, makeExposure
 from lsst.afw.table import SourceCatalog
 from lsst.meas.algorithms import MakePsfCandidatesTask, ReserveSourcesTask
 from lsst.pex.config import ConfigurableField, Field, ListField
@@ -36,6 +36,8 @@ __all__ = (
     "excludeNearBrighterInvisibleLines",
     "measureLitFiberSeparation",
     "stackResiduals",
+    "compareCandidateToModel",
+    "selectOutliers",
 )
 
 # Size (pixels) of PSF candidate stamps; the fit and QA must use the same size. This must be at least
@@ -377,6 +379,111 @@ def stackResiduals(
     return mean
 
 
+def compareCandidateToModel(psf, candidate, badMask: int) -> Struct | None:
+    """Compare a PSF candidate's stamp with the PSF model
+
+    The model is scaled to the stamp (a free amplitude) using the pixels
+    that are unmasked, with positive and finite variance.
+
+    Parameters
+    ----------
+    psf : `lsst.afw.detection.Psf`
+        PSF model.
+    candidate : `lsst.meas.algorithms.PsfCandidate`
+        PSF candidate; its cached (neighbor-masked) stamp is used.
+    badMask : `int`
+        Bitmask of mask planes to exclude.
+
+    Returns
+    -------
+    comparison : `lsst.pipe.base.Struct` or `None`
+        ``reducedChi2`` (`float`: chi^2 per degree of freedom, with one
+        degree of freedom for the amplitude), ``chi`` (`numpy.ndarray`:
+        the residual image in units of sigma, NaN where excluded) and
+        ``numGood`` (`int`: number of pixels used); or `None` if the
+        comparison isn't possible (e.g., fewer than 10 good pixels).
+    """
+    xCenter, yCenter = candidate.getXCenter(), candidate.getYCenter()
+    try:
+        stamp = candidate.getMaskedImage()  # cached at the kernelSize, already neighbor-masked
+        model = psf.computeImage(geom.Point2D(xCenter, yCenter))[stamp.getBBox()].array.astype(float)
+    except Exception:
+        return None
+    image = stamp.image.array.astype(float)
+    variance = stamp.variance.array.astype(float)
+    good = (
+        ((stamp.mask.array & badMask) == 0)
+        & (variance > 0)
+        & np.isfinite(variance)
+        & np.isfinite(image)
+        & np.isfinite(model)
+    )
+    numGood = int(good.sum())
+    if numGood < 10:
+        return None
+    sumModelModel = np.sum(model[good] ** 2 / variance[good])
+    if sumModelModel <= 0:
+        return None
+    amplitude = np.sum(model[good] * image[good] / variance[good]) / sumModelModel
+    with np.errstate(invalid="ignore", divide="ignore"):
+        chi = (image - amplitude * model) / np.sqrt(variance)
+    chi[~good] = np.nan
+    reducedChi2 = float(np.sum(chi[good] ** 2) / max(numGood - 1, 1))
+    return Struct(reducedChi2=reducedChi2, chi=chi, numGood=numGood)
+
+
+def candidateFlux(candidate) -> float:
+    """Return the line flux of a PSF candidate (NaN if unavailable)"""
+    try:
+        return float(candidate.getSource()["flux_instFlux"])
+    except Exception:
+        return np.nan
+
+
+def selectOutliers(reducedChi2: np.ndarray, factor: float, maxFraction: float) -> Struct:
+    """Select PSF candidates that are outliers in chi^2
+
+    An outlier has a reduced chi^2 more than ``factor`` times the median.
+    At most ``maxFraction`` of the candidates are selected (the worst ones).
+    Candidates with a non-finite chi^2 (which couldn't be compared with the
+    model) are never selected.
+
+    Parameters
+    ----------
+    reducedChi2 : `numpy.ndarray` of `float`
+        Reduced chi^2 of each candidate.
+    factor : `float`
+        Threshold, as a multiple of the median reduced chi^2.
+    maxFraction : `float`
+        Maximum fraction of the candidates to select.
+
+    Returns
+    -------
+    select : `numpy.ndarray` of `bool`
+        Whether each candidate is an outlier.
+    threshold : `float`
+        Threshold in reduced chi^2 that was applied.
+    median : `float`
+        Median reduced chi^2.
+    """
+    reducedChi2 = np.asarray(reducedChi2, dtype=float)
+    select = np.zeros(len(reducedChi2), dtype=bool)
+    finite = np.isfinite(reducedChi2)
+    if not np.any(finite):
+        return Struct(select=select, threshold=np.nan, median=np.nan)
+    median = float(np.median(reducedChi2[finite]))
+    threshold = factor * median
+    with np.errstate(invalid="ignore"):
+        select = finite & (reducedChi2 > threshold)
+    maxNumber = int(maxFraction * len(reducedChi2))
+    if select.sum() > maxNumber:
+        # Select only the worst
+        worst = np.argsort(np.where(select, reducedChi2, -np.inf))[::-1][:maxNumber]
+        select[:] = False
+        select[worst] = True
+    return Struct(select=select, threshold=threshold, median=median)
+
+
 def selectEvenlyInRows(rows: np.ndarray, maxNumber: int, numBins: int, seed: int = 0) -> np.ndarray:
     """Select a limited number of candidates, spread evenly in rows
 
@@ -544,6 +651,35 @@ class FitImagePsfConfig(PipelineTaskConfig, pipelineConnections=FitImagePsfConne
         "readLineList.exclusionRadius as configured, with no automatic minimum.",
     )
     psfDeterminer = measAlg.psfDeterminerRegistry.makeField("PSF determination algorithm", default="piff")
+    doRejectOutliers = Field(
+        dtype=bool,
+        default=True,
+        doc="Reject candidates that the fitted PSF model doesn't fit (in chi^2) and refit? The PSF "
+        "determiner's own outlier rejection (piff) measures chi^2 with the weights capped at its maxSNR, "
+        "which hides the worst outliers: very bright lines (e.g., saturated or non-linear) that are badly "
+        "fit, but carry the maximum weight.",
+    )
+    outlierFactor = Field(
+        dtype=float,
+        default=10.0,
+        doc="Reject candidates with a reduced chi^2 (with the full variance) more than this multiple of the "
+        "median, if doRejectOutliers.",
+    )
+    outlierMaxFraction = Field(
+        dtype=float,
+        default=0.2,
+        doc="Maximum fraction of the candidates to reject in each iteration (the worst), if doRejectOutliers",
+    )
+    outlierMaxIter = Field(
+        dtype=int,
+        default=3,
+        doc="Maximum number of iterations of rejecting outliers and refitting, if doRejectOutliers",
+    )
+    outlierMaskPlanes = ListField(
+        dtype=str,
+        default=["BAD", "CR", "INTRP", "SAT", "SUSPECT", "NO_DATA"],
+        doc="Mask planes excluded from the chi^2 for outlier rejection (matches piff's zeroWeightMaskBits)",
+    )
     badLineStatus = Field(
         dtype=str,
         default="NOT_VISIBLE,BLEND,SUSPECT,REJECTED",
@@ -888,6 +1024,10 @@ class FitImagePsfTask(PipelineTask):
         )
 
         psf, cellSet = self.psfDeterminer.determinePsf(referenceExposure, psfCandidateList, self.metadata)
+        if self.config.doRejectOutliers:
+            psf, cellSet, psfCandidateList = self.rejectOutliers(
+                referenceExposure, psfCandidateList, psf, cellSet
+            )
         size = psf.computeShape(psf.getAveragePosition()).getDeterminantRadius()
         if not np.isfinite(size):
             raise RuntimeError(f"Fitted PSF ({arm}{spectrograph}) has a non-finite size")
@@ -900,6 +1040,79 @@ class FitImagePsfTask(PipelineTask):
             allCandidates=allCandidates,
             adjustedDetectorMaps=adjustedDetectorMaps,
         )
+
+    def rejectOutliers(self, exposure: ExposureF, candidates: List, psf, cellSet) -> tuple:
+        """Reject candidates that the PSF model doesn't fit, and refit
+
+        Each candidate is compared with the PSF model using the full
+        variance (`compareCandidateToModel`). Candidates with a reduced chi^2
+        more than ``outlierFactor`` times the median are rejected (at most
+        ``outlierMaxFraction`` of them, the worst), and the PSF is refit, for
+        up to ``outlierMaxIter`` iterations or until there are no outliers.
+
+        Parameters
+        ----------
+        exposure : `lsst.afw.image.ExposureF`
+            Reference exposure for the PSF determiner.
+        candidates : `list` of `lsst.meas.algorithms.PsfCandidate`
+            Candidates used for the fit.
+        psf : `lsst.afw.detection.Psf`
+            PSF fitted to ``candidates``.
+        cellSet : `lsst.afw.math.SpatialCellSet` or `None`
+            Cell set from the PSF determiner.
+
+        Returns
+        -------
+        psf : `lsst.afw.detection.Psf`
+            Fitted PSF, after rejection.
+        cellSet : `lsst.afw.math.SpatialCellSet` or `None`
+            Cell set from the PSF determiner.
+        candidates : `list` of `lsst.meas.algorithms.PsfCandidate`
+            Candidates used for the final fit.
+        """
+        badMask = exposure.mask.getPlaneBitMask(
+            [plane for plane in self.config.outlierMaskPlanes if plane in exposure.mask.getMaskPlaneDict()]
+        )
+        numRejected = 0
+        for iteration in range(self.config.outlierMaxIter):
+            reducedChi2 = np.full(len(candidates), np.nan)
+            for ii, cand in enumerate(candidates):
+                comparison = compareCandidateToModel(psf, cand, badMask)
+                if comparison is not None:
+                    reducedChi2[ii] = comparison.reducedChi2
+            outliers = selectOutliers(reducedChi2, self.config.outlierFactor, self.config.outlierMaxFraction)
+            numOutliers = int(outliers.select.sum())
+            if numOutliers == 0:
+                self.log.info(
+                    "Outlier rejection iteration %d: no candidates with reduced chi^2 > %.1f "
+                    "(%.1f times the median, %.2f; maximum %.1f)",
+                    iteration,
+                    outliers.threshold,
+                    self.config.outlierFactor,
+                    outliers.median,
+                    np.nanmax(reducedChi2) if np.any(np.isfinite(reducedChi2)) else np.nan,
+                )
+                break
+            flux = np.array([candidateFlux(cand) for cand in candidates])
+            self.log.info(
+                "Outlier rejection iteration %d: rejecting %d/%d candidates with reduced chi^2 > %.1f "
+                "(%.1f times the median, %.2f; rejected range %.1f to %.1f, median flux %.3g vs %.3g)",
+                iteration,
+                numOutliers,
+                len(candidates),
+                outliers.threshold,
+                self.config.outlierFactor,
+                outliers.median,
+                np.min(reducedChi2[outliers.select]),
+                np.max(reducedChi2[outliers.select]),
+                np.nanmedian(flux[outliers.select]),
+                np.nanmedian(flux[~outliers.select]),
+            )
+            numRejected += numOutliers
+            candidates = [cand for cand, reject in zip(candidates, outliers.select) if not reject]
+            psf, cellSet = self.psfDeterminer.determinePsf(exposure, candidates, self.metadata)
+        self.metadata["numOutliersRejected"] = numRejected
+        return psf, cellSet, candidates
 
     def measureLitFiberSeparation(self, pfsConfig: PfsConfig | None, detectorMap: DetectorMap) -> float:
         """Measure the median separation between adjacent lit fibers
@@ -1464,42 +1677,16 @@ class FitImagePsfQaTask(PipelineTask):
             rng.choice(chiIdx, size=min(self.config.numSampleStamps, len(chiIdx)), replace=False).tolist()
         )
 
+        badBit = Mask.getPlaneBitMask(goodPixelMaskBits)
         for i in chiIdx:
             cand = candidates[i]
-            xc, yc = cand.getXCenter(), cand.getYCenter()
-            candX[i], candY[i] = xc, yc
-            try:
-                stamp = cand.getMaskedImage()  # cached at kernelSize, already neighbor-masked
-                dataBBox = stamp.getBBox()
-                modelImage = psf.computeImage(geom.Point2D(xc, yc))
-                modelSub = modelImage[dataBBox]
-            except Exception as exc:
-                self.log.debug("candidate %d: could not compare to model: %s", i, exc)
+            candX[i], candY[i] = cand.getXCenter(), cand.getYCenter()
+            comparison = compareCandidateToModel(psf, cand, badBit)
+            if comparison is None:
+                self.log.debug("candidate %d: could not compare to model", i)
                 continue
-
-            badBit = stamp.mask.getPlaneBitMask(goodPixelMaskBits)
-            good = (
-                ((stamp.mask.array & badBit) == 0)
-                & (stamp.variance.array > 0)
-                & np.isfinite(stamp.variance.array)
-                & np.isfinite(stamp.image.array)
-            )
-            if good.sum() < 10:
-                continue
-
-            d = stamp.image.array[good].astype(float)
-            m = modelSub.array[good].astype(float)
-            v = stamp.variance.array[good].astype(float)
-            sumMM = np.sum(m * m / v)
-            if sumMM <= 0:
-                continue
-            amp = np.sum(m * d / v) / sumMM
-            resid = d - amp * m
-            candChi2[i] = np.sum(resid**2 / v) / max(good.sum() - 1, 1)
-
-            with np.errstate(invalid="ignore", divide="ignore"):
-                chiImage = (stamp.image.array - amp * modelSub.array) / np.sqrt(stamp.variance.array)
-            chiImage[~good] = np.nan
+            candChi2[i] = comparison.reducedChi2
+            chiImage = comparison.chi
 
             if not reserved[i]:
                 valid = np.isfinite(chiImage)
