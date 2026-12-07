@@ -297,6 +297,8 @@ class ApplyFluxCalTask(PipelineTask):
         elif pfsMergedLsf is not None:
             lsf = combinedSpectraLsf({tt: pfsMergedLsf[ff] for tt, ff in fiberIdByTarget.items()}, wavelength)
         else:
+            self.log.warning("The pfsMerged has no LSF, and no pickled pfsMergedLsf was found: "
+                             "the pfsCalibrated will have none")
             lsf = None
         return Struct(pfsCalibrated=PfsCalibrated(pfsCalibrated.values(), getPfsVersions(), lsf=lsf))
 
