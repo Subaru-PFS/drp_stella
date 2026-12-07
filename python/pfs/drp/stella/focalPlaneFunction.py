@@ -78,6 +78,15 @@ class FocalPlaneFunction(ABC):
             return getattr(damdObj, name)
         return super().__getattribute__(name)
 
+    def __reduce__(self):
+        """How to pickle
+
+        We pickle the datamodel representation, from which everything else is
+        derived. The default pickling doesn't work, because ``__getattr__``
+        recurses infinitely when ``_damdObj`` hasn't yet been set.
+        """
+        return _unpickleFocalPlaneFunction, (type(self), self._damdObj)
+
     def asDatamodel(self) -> PfsFocalPlaneFunction:
         """Return the datamodel representation
 
@@ -457,6 +466,26 @@ class FocalPlaneFunction(ABC):
             Name of file to which to write.
         """
         self._damdObj.writeFits(filename)
+
+
+def _unpickleFocalPlaneFunction(
+    cls: Type[FocalPlaneFunction], datamodel: PfsFocalPlaneFunction
+) -> FocalPlaneFunction:
+    """Construct a FocalPlaneFunction when unpickling
+
+    Parameters
+    ----------
+    cls : `type`
+        Subclass of `FocalPlaneFunction` to construct.
+    datamodel : `pfs.datamodel.PfsFocalPlaneFunction`
+        Datamodel representation of the function.
+
+    Returns
+    -------
+    self : ``cls``
+        Constructed function.
+    """
+    return cls(datamodel=datamodel)
 
 
 class ConstantFocalPlaneFunction(FocalPlaneFunction):
