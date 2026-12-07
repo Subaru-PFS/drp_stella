@@ -135,6 +135,26 @@ class SpectraLsfTestCase(lsst.utils.tests.TestCase):
             self.assertProfilesEqual(copy.lsf.computeProfile(20, position),
                                      spectra.lsf.computeProfile(20, position))
 
+    def testPickle(self):
+        """The spectra LSFs, and spectra carrying them, can be pickled"""
+        spectra = makeArm(self.armLsf)
+        spectra.lsf = self.armLsf.forSpectra(spectra)
+        gaussian = GaussianArmLsf("b", 1, FIBERS, LENGTH, [1.2, 1.3, 1.4])
+        for lsf in (spectra.lsf, gaussian.forSpectra(makeArm(self.armLsf, arm="b"))):
+            with self.subTest(lsf=type(lsf).__name__):
+                copy = pickle.loads(pickle.dumps(lsf))
+                self.assertIsInstance(copy, type(lsf))
+                self.assertEqual(copy.keys, lsf.keys)
+                for position in (3.0*u.pix, 1234.5*u.pix, 700.0*u.nm):
+                    self.assertProfilesEqual(copy.computeProfile(20, position),
+                                             lsf.computeProfile(20, position))
+
+        copy = pickle.loads(pickle.dumps(spectra))
+        self.assertIsInstance(copy.lsf, BoundArmLsf)
+        self.assertFloatsEqual(copy.flux, spectra.flux)
+        self.assertProfilesEqual(copy.lsf.computeProfile(20, 700.0*u.nm),
+                                 spectra.lsf.computeProfile(20, 700.0*u.nm))
+
     def testGaussian(self):
         """The Gaussian placeholder is the old GaussianLsf"""
         legacy = LsfDict({ff: GaussianLsf(LENGTH, 1.1 + 0.01*ff) for ff in FIBERS})
@@ -195,6 +215,18 @@ class SpectraLsfTestCase(lsst.utils.tests.TestCase):
                                          combined.computeProfile(ff, position), atol=1e-12)
             self.assertFloatsAlmostEqual(copy.lsf.toLegacy()[ff].computeArray(3000.0),
                                          lsfs[int(ff)].computeArray(3000.0), atol=1e-12)
+        # Pickling
+        for obj in (combined, merged):
+            with self.subTest(pickle=type(obj).__name__):
+                copy = pickle.loads(pickle.dumps(obj))
+                lsf = copy if isinstance(copy, CombinedSpectraLsf) else copy.lsf
+                self.assertIsInstance(lsf, CombinedSpectraLsf)
+                self.assertEqual(lsf.keys, list(FIBERS))
+                for ff in FIBERS:
+                    for position in (640.0*u.nm, 1234.5*u.pix):
+                        self.assertProfilesEqual(lsf.computeProfile(ff, position),
+                                                 combined.computeProfile(ff, position))
+
         # The arm LSFs are stored once each, with only the fibres used
         datamodel = combined.toDatamodel()
         self.assertEqual(len(datamodel.arms), 2)
