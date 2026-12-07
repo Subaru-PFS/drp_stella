@@ -3,6 +3,7 @@ import types
 import numpy as np
 
 import lsst.utils.tests
+import lsst.afw.detection
 import lsst.afw.image
 import lsst.geom
 from lsst.afw.image import VisitInfo
@@ -15,6 +16,7 @@ from pfs.drp.stella.fitImagePsf import FitImagePsfTask, FitImagePsfConfig, maskN
 from pfs.drp.stella.fitImagePsf import FitImagePsfQaConfig, excludeNearBrighterInvisibleLines
 from pfs.drp.stella.fitImagePsf import getNeighborMaskParameters, stackResiduals
 from pfs.drp.stella.fitImagePsf import selectEvenlyInRows, selectReserved
+from pfs.drp.stella.fitImagePsf import compareCandidateToModel, selectOutliers
 from pfs.drp.stella.synthetic import (
     SyntheticConfig,
     makeSyntheticDetectorMap,
@@ -678,6 +680,93 @@ class SelectEvenlyInRowsTestCase(lsst.utils.tests.TestCase):
                 self.assertEqual(select.sum(), maxNumber)
                 counts = np.bincount((rows[select] // 100).astype(int), minlength=7)
                 self.assertLessEqual(counts.max() - counts.min(), 1)
+
+
+class SelectOutliersTestCase(lsst.utils.tests.TestCase):
+    """Tests of selectOutliers"""
+
+    def testSelect(self):
+        """Candidates far above the median are selected; NaNs never are"""
+        rng = np.random.default_rng(12345)
+        chi2 = rng.uniform(5.0, 15.0, size=100)
+        chi2[[3, 50, 70]] = [500.0, 800.0, 1000.0]
+        chi2[10] = np.nan
+        result = selectOutliers(chi2, 10.0, 0.2)
+        self.assertEqual(set(np.flatnonzero(result.select)), {3, 50, 70})
+        self.assertFloatsAlmostEqual(result.median, np.nanmedian(chi2))
+        self.assertFloatsAlmostEqual(result.threshold, 10.0 * result.median)
+
+    def testMaxFraction(self):
+        """No more than the maximum fraction (the worst) are selected"""
+        chi2 = np.ones(20)
+        chi2[:6] = [100.0, 600.0, 200.0, 500.0, 300.0, 400.0]
+        result = selectOutliers(chi2, 10.0, 0.1)  # at most 2
+        self.assertEqual(set(np.flatnonzero(result.select)), {1, 3})
+
+    def testNone(self):
+        """Nothing is selected when there are no outliers, or no finite values"""
+        self.assertFalse(np.any(selectOutliers(np.linspace(1.0, 5.0, 50), 10.0, 0.2).select))
+        result = selectOutliers(np.full(5, np.nan), 10.0, 0.2)
+        self.assertFalse(np.any(result.select))
+        self.assertTrue(np.isnan(result.threshold))
+
+
+class CompareCandidateToModelTestCase(lsst.utils.tests.TestCase):
+    """Tests of compareCandidateToModel"""
+
+    def setUp(self):
+        self.sigma = 1.3
+        self.size = 19
+        self.psf = lsst.afw.detection.GaussianPsf(self.size, self.size, self.sigma)
+        self.center = lsst.geom.Point2D(100.0, 200.0)
+        self.variance = 4.0
+
+    def makeCandidate(self, sigma, flux, rng):
+        """Make a candidate with a Gaussian of the given width and flux"""
+        half = self.size // 2
+        bbox = lsst.geom.Box2I(
+            lsst.geom.Point2I(int(self.center.getX()) - half, int(self.center.getY()) - half),
+            lsst.geom.Extent2I(self.size, self.size),
+        )
+        image = lsst.afw.image.MaskedImageF(bbox)
+        xx, yy = np.meshgrid(
+            np.arange(bbox.getMinX(), bbox.getMaxX() + 1) - self.center.getX(),
+            np.arange(bbox.getMinY(), bbox.getMaxY() + 1) - self.center.getY(),
+        )
+        model = flux * np.exp(-0.5 * (xx**2 + yy**2) / sigma**2) / (2 * np.pi * sigma**2)
+        image.image.array[:] = model + rng.normal(0.0, np.sqrt(self.variance), size=model.shape)
+        image.variance.array[:] = self.variance
+        return FakeCandidate(image, self.center.getX(), self.center.getY())
+
+    def testGood(self):
+        """A candidate that matches the model has reduced chi^2 ~ 1"""
+        rng = np.random.default_rng(12345)
+        candidate = self.makeCandidate(self.sigma, 1.0e4, rng)
+        result = compareCandidateToModel(self.psf, candidate, 0)
+        self.assertIsNotNone(result)
+        self.assertEqual(result.numGood, self.size**2)
+        self.assertLess(abs(result.reducedChi2 - 1.0), 0.3)
+        self.assertEqual(result.chi.shape, (self.size, self.size))
+
+    def testBad(self):
+        """A bright candidate that's broader than the model has large chi^2"""
+        rng = np.random.default_rng(12345)
+        candidate = self.makeCandidate(2.0 * self.sigma, 1.0e5, rng)
+        self.assertGreater(compareCandidateToModel(self.psf, candidate, 0).reducedChi2, 100.0)
+
+    def testMask(self):
+        """Masked pixels are excluded; too few good pixels gives None"""
+        rng = np.random.default_rng(12345)
+        candidate = self.makeCandidate(2.0 * self.sigma, 1.0e5, rng)
+        mask = candidate.getMaskedImage().mask
+        bad = mask.getPlaneBitMask("BAD")
+        mask.array[:] = bad
+        self.assertIsNone(compareCandidateToModel(self.psf, candidate, bad))
+        mask.array[:] = 0
+        mask.array[:, 6:13] = bad  # Mask the broad core: the rest is nearly empty, so chi^2 is reduced
+        masked = compareCandidateToModel(self.psf, candidate, bad)
+        self.assertEqual(masked.numGood, self.size * (self.size - 7))
+        self.assertTrue(np.all(np.isnan(masked.chi[:, 6:13])))
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
