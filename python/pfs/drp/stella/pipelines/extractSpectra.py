@@ -65,7 +65,7 @@ class ExtractSpectraConnections(
     psf = InputConnection(
         name="psf",
         doc="2D point-spread function",
-        storageClass="NevenPsf",
+        storageClass="Psf",
         dimensions=("instrument", "visit", "arm", "spectrograph"),
     )
     apCorr = InputConnection(
