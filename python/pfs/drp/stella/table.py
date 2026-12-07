@@ -73,6 +73,9 @@ class Table:
             cls.__name__ + "Row",
             [(col.name, col.dtype, field(default=col.default)) for col in cls._schema.values()],
         )
+        # Make the row class pickleable, by telling pickle where to find it
+        cls.RowClass.__module__ = cls.__module__
+        cls.RowClass.__qualname__ = cls.__qualname__ + ".RowClass"
         for name in cls._schema:
 
             def getter(self, name: str = name) -> np.ndarray:
