@@ -259,7 +259,7 @@ class SpectraLsfTestCase(lsst.utils.tests.TestCase):
     def testLegacy(self):
         """Claude: the Lsf API comes from the spectra's LSF, or the deprecated pickle for old spectra"""
         from pfs.datamodel import Target
-        from pfs.drp.stella.spectraLsf import legacyLsfs, selectSpectraLsf
+        from pfs.drp.stella.spectraLsf import armFiberLsfs, legacyLsfs, selectSpectraLsf
 
         armLsf = makeArmLsf()
         arm = makeArm(armLsf)
@@ -272,6 +272,14 @@ class SpectraLsfTestCase(lsst.utils.tests.TestCase):
         self.assertIs(legacyLsfs(arm, old), old)
         with self.assertRaises(RuntimeError):
             legacyLsfs(arm, None)
+
+        # The inputs to mergeArms and coaddSpectra: an old pfsArm uses its pickle, which must exist
+        inputs = armFiberLsfs(arm, old)
+        self.assertEqual(set(inputs), set(FIBERS))
+        self.assertFloatsEqual(inputs[20].computeArray(1234.5), old[20].computeArray(1234.5))
+        with self.assertRaises(RuntimeError):
+            armFiberLsfs(arm, None)
+        self.assertEqual(armFiberLsfs(arm[np.zeros(len(FIBERS), dtype=bool)], None), {})
 
         # The LSF of some of the spectra under new keys (as for a pfsCalibrated made from a pfsMerged)
         wavelength = np.linspace(620.0, 960.0, 4000)
@@ -286,6 +294,8 @@ class SpectraLsfTestCase(lsst.utils.tests.TestCase):
         self.assertProfilesEqual(selected.computeProfile(target, 800*u.nm),
                                  merged.computeProfile(20, 800*u.nm))
         self.assertIsNone(selectSpectraLsf(None, {target: 20}, {target: wavelength}))
+        with self.assertRaises(TypeError):
+            selectSpectraLsf(armLsf.forSpectra(arm), {target: 20}, {target: wavelength})
 
 
 class ConvertersTestCase(lsst.utils.tests.TestCase):

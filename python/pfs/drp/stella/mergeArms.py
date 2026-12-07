@@ -172,7 +172,9 @@ class MergeArmsTask(PipelineTask):
         allSpectra = sum(spectra, [])
         for spec, lsf in zip(spectra, lsfList):
             for armSpec, armLsf in zip(spec, lsf):
-                if armLsf is not None and set(armSpec.fiberId) != set(armLsf):
+                if armSpec.lsf is not None or armLsf is None:
+                    continue  # The pickle, perhaps from an older run, isn't used
+                if set(armSpec.fiberId) != set(armLsf):
                     msg = "Set of fiberIds of LSFs != fiberIds for spectra: "
                     onlyFiberId = set(armSpec.fiberId) - set(armLsf)
                     onlyLsf = set(armLsf) - set(armSpec.fiberId)

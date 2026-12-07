@@ -517,12 +517,19 @@ def armFiberLsfs(spectra, legacy=None) -> Dict[int, Lsf]:
         LSF of each fibre: `ArmFiberLsf` if the detector's LSF is known (so
         that the combination's LSF can be written with the spectra);
         otherwise the legacy LSFs.
+
+    Raises
+    ------
+    RuntimeError
+        If the spectra have no ``lsf``, and there's no ``legacy``.
     """
     lsf = getattr(spectra, "lsf", None)
     if isinstance(lsf, BoundArmLsf):
         return {int(ff): ArmFiberLsf(lsf.detectorLsf, ff) for ff in spectra.fiberId}
     if legacy is None:
-        return {}
+        if len(spectra.fiberId) == 0:
+            return {}
+        raise RuntimeError(f"The spectra {spectra.identity} have no LSF, and no pickled pfsArmLsf was found")
     identity = spectra.identity
     gaussian = GaussianArmLsf.fromLegacy(identity.arm, identity.spectrograph,
                                          {ff: ll for ff, ll in legacy.items() if ll is not None})
