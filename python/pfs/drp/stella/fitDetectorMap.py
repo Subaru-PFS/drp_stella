@@ -950,12 +950,19 @@ class FitDetectorMapTask(Task):
         # Calculate scale of slit offsets in the slit coordinates, for converting measurements to slit offsets
         offsetDetectorMap = detectorMap.clone()
         offsetDetectorMap.applySlitOffset(1.0, 0.0)
-        xModelOffset = offsetDetectorMap.findPoint(lines.fiberId, lines.wavelength)
+        xModelOffset = np.full((len(lines), 2), np.nan, dtype=float)
+        xModelOffset[notTrace] = offsetDetectorMap.findPoint(
+            lines.fiberId[notTrace], lines.wavelength[notTrace]
+        )
         # Traces are modeled at their measured row, rather than at their (approximate) wavelength
         xModelOffset[isTrace, 0] = offsetDetectorMap.getXCenter(lines.fiberId[isTrace], lines.y[isTrace])
         offsetDetectorMap = detectorMap.clone()
         offsetDetectorMap.applySlitOffset(0.0, 1.0)
-        yModelOffset = offsetDetectorMap.findPoint(lines.fiberId, lines.wavelength)
+        # Traces have no spectral model (it's NaN), so their spectral scale is irrelevant
+        yModelOffset = np.full((len(lines), 2), np.nan, dtype=float)
+        yModelOffset[notTrace] = offsetDetectorMap.findPoint(
+            lines.fiberId[notTrace], lines.wavelength[notTrace]
+        )
 
         # spatialScale,spectralScale are in units of pixels per slit offset
         spatialScale = xModelOffset[:, 0] - model[:, 0]
