@@ -162,6 +162,31 @@ class InnerRadiusTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsEqual(cut[inside], 0.0)
         self.assertFloatsEqual(cut[~inside], full[~inside])
 
+    def testTaper(self):
+        """The taper is zero inside innerRadius - taperWidth, one outside innerRadius, monotonic between"""
+        full = ScatteredLightModel(halfSize=64).makeKernel()
+        model = ScatteredLightModel(halfSize=64, innerRadius=10.0, taperWidth=6.0)
+        tapered = model.makeKernel()
+        dx, dy = np.meshgrid(np.arange(-64, 65), np.arange(-64, 65))
+        rr = np.hypot(dx, dy)
+        self.assertFloatsEqual(tapered[rr <= 4.0], 0.0)
+        self.assertFloatsEqual(tapered[rr >= 10.0], full[rr >= 10.0])
+        radii = np.linspace(0.0, 12.0, 121)
+        self.assertTrue(np.all(np.diff(model.taper(radii)) >= 0))
+        self.assertFloatsAlmostEqual(model.taper(np.array([7.0])), np.array([0.5]), atol=1e-12)
+        # taperWidth = 0 is the hard cut
+        hard = ScatteredLightModel(halfSize=64, innerRadius=12.0, taperWidth=0.0).makeKernel()
+        cut = ScatteredLightModel(halfSize=64, innerRadius=12.0).makeKernel()
+        self.assertFloatsEqual(hard, cut)
+
+    def testTaperConfig(self):
+        """taperWidth is passed from the config to the model"""
+        config = ScatteredLightConfig()
+        config.innerRadius["r1"] = 10.0
+        config.taperWidth["r1"] = 6.0
+        self.assertEqual(config.getModel("r", 1).taperWidth, 6.0)
+        self.assertEqual(config.getModel("r", 2).taperWidth, 0.0)
+
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
     pass

@@ -231,9 +231,17 @@ class ScatteredLightModel:
     rejIter : `int`
         Number of spike rejection iterations.
     innerRadius : `float`
-        Radius (pixels) within which the kernel is set to zero; that part of
+        Radius (pixels) within which the kernel is suppressed; that part of
         the scattered light is then left to the fiber profiles, which must
         have been measured the same way.
+    taperWidth : `float`
+        Width (pixels) of the transition inside ``innerRadius``: the kernel is
+        multiplied by a raised cosine that rises from zero at
+        ``innerRadius - taperWidth`` to one at ``innerRadius``. Zero gives a
+        hard cut (the kernel is zero within ``innerRadius``). The kernel is
+        then at full strength outside ``innerRadius``, which should be no
+        larger than the fiber profiles' radius so that no light is left to
+        neither the profiles nor the kernel.
     ghost : `GhostModel` or `None`
         Model of a ghost, added to the scattered light.
     """
@@ -252,7 +260,8 @@ class ScatteredLightModel:
     rejThresh: float = 5.0  # Rejection threshold for spikes (sigma)
     rejSharpness: float = 1.0  # Rejection threshold for spikes (relative to feature amplitude)
     rejIter: int = 2        # Number of spike rejection iterations
-    innerRadius: float = 0.0  # Radius within which the kernel is zero (pixels)
+    innerRadius: float = 0.0  # Radius within which the kernel is suppressed (pixels)
+    taperWidth: float = 0.0  # Width of the transition inside innerRadius (pixels); 0: hard cut
     ghost: GhostModel | None = None  # Ghost model
 
     @property
@@ -331,8 +340,35 @@ class ScatteredLightModel:
             kernel += self.makeKernel2()
         if self.innerRadius > 0:
             dx, dy = self.grid
-            kernel[dx**2 + dy**2 < self.innerRadius**2] = 0.0
+            kernel *= self.taper(np.hypot(dx, dy))
         return kernel
+
+    def taper(self, radius: np.ndarray) -> np.ndarray:
+        """Multiplier applied to the kernel as a function of radius
+
+        Zero within ``innerRadius - taperWidth``, one from ``innerRadius``
+        outwards, and a raised cosine in between; a step at ``innerRadius``
+        if ``taperWidth`` is zero.
+
+        Parameters
+        ----------
+        radius : `numpy.ndarray`
+            Distance from the kernel centre (pixels).
+
+        Returns
+        -------
+        taper : `numpy.ndarray`
+            Multiplier, between 0 and 1.
+        """
+        radius = np.asarray(radius, dtype=float)
+        if self.innerRadius <= 0:
+            return np.ones_like(radius)
+        if self.taperWidth <= 0:
+            return np.where(radius < self.innerRadius, 0.0, 1.0)
+        start = max(self.innerRadius - self.taperWidth, 0.0)
+        width = self.innerRadius - start
+        phase = np.clip((radius - start)/width, 0.0, 1.0)
+        return 0.5*(1.0 - np.cos(np.pi*phase))
 
     def findSpikes(self, values: np.ndarray, bad: np.ndarray, noise: np.ndarray) -> np.ndarray:
         """Find narrow spikes that the mask missed
@@ -588,8 +624,17 @@ class ScatteredLightConfig(Config):
         keytype=str,
         itemtype=float,
         default=dict(default=0.0),
-        doc="Radius (pixels) within which the kernel is zero, indexed by camera name or 'default'; that part "
-            "of the scattered light is left to the fiber profiles, which must have been measured that way",
+        doc="Radius (pixels) within which the kernel is suppressed, indexed by camera name or 'default'; "
+            "that part of the scattered light is left to the fiber profiles, which must have been measured "
+            "that way",
+    )
+    taperWidth = DictField(
+        keytype=str,
+        itemtype=float,
+        default=dict(default=0.0),
+        doc="Width (pixels) of the raised-cosine transition inside innerRadius (zero at "
+            "innerRadius - taperWidth, one at innerRadius), indexed by camera name or 'default'; "
+            "0 gives a hard cut",
     )
     ghost = ConfigDictField(
         keytype=str,
@@ -678,6 +723,7 @@ class ScatteredLightConfig(Config):
             rejSharpness=self.rejSharpness,
             rejIter=self.rejIter,
             innerRadius=self.getValue("innerRadius", camera),
+            taperWidth=self.getValue("taperWidth", camera),
             ghost=self.ghost[camera].makeModel() if camera in self.ghost else None,
         )
 
