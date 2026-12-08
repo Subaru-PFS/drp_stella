@@ -187,6 +187,13 @@ class InnerRadiusTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(config.getModel("r", 1).taperWidth, 6.0)
         self.assertEqual(config.getModel("r", 2).taperWidth, 0.0)
 
+    def testScaleSourceConfig(self):
+        """scaleSource is passed from the config to the model; off by default"""
+        config = ScatteredLightConfig()
+        config.scaleSource["r4"] = True
+        self.assertTrue(config.getModel("r", 4).scaleSource)
+        self.assertFalse(config.getModel("r", 1).scaleSource)
+
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
     pass

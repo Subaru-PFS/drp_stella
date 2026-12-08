@@ -242,6 +242,14 @@ class ScatteredLightModel:
         then at full strength outside ``innerRadius``, which should be no
         larger than the fiber profiles' radius so that no light is left to
         neither the profiles nor the kernel.
+    scaleSource : `bool`
+        Apply the linear ``bottom``..``top`` scaling to the rows of the source
+        light before convolving (so the scattered light from each source row
+        is scaled by that row's factor), rather than to the rows of the
+        convolved image. The two agree near the traces, but for the broad
+        part of the kernel the light reaching a row comes from sources over
+        the whole detector, so scaling the output underestimates it at the
+        end where the factor is smallest. The kernel fits scale the source.
     ghost : `GhostModel` or `None`
         Model of a ghost, added to the scattered light.
     """
@@ -262,6 +270,7 @@ class ScatteredLightModel:
     rejIter: int = 2        # Number of spike rejection iterations
     innerRadius: float = 0.0  # Radius within which the kernel is suppressed (pixels)
     taperWidth: float = 0.0  # Width of the transition inside innerRadius (pixels); 0: hard cut
+    scaleSource: bool = False  # Apply the bottom..top scaling to the source rows rather than the output rows
     ghost: GhostModel | None = None  # Ghost model
 
     @property
@@ -491,6 +500,9 @@ class ScatteredLightModel:
 
         width = dims.getX()
         height = dims.getY()
+        self.scale = np.interp(np.arange(0, height), [0, height-1], [self.bottom, self.top])[:, np.newaxis]
+        if self.scaleSource:
+            model = self.scale*model
         xGap: int | None = None
         from .LayeredDetectorMapContinued import LayeredDetectorMap  # import here to avoid circular import
         if isinstance(detectorMap, LayeredDetectorMap):
@@ -503,8 +515,9 @@ class ScatteredLightModel:
             model = gapped
 
         # Convolve; zero-padded but that's OK as we're using a model with a background of zero
-        self.scale = np.interp(np.arange(0, height), [0, height-1], [self.bottom, self.top])[:, np.newaxis]
-        scattered = self.scale*signal.convolve(model, self.makeKernel(), mode='same')
+        scattered = signal.convolve(model, self.makeKernel(), mode='same')
+        if not self.scaleSource:
+            scattered *= self.scale
 
         if xGap is not None:
             ungapped = np.zeros((height, width))
@@ -636,6 +649,13 @@ class ScatteredLightConfig(Config):
             "innerRadius - taperWidth, one at innerRadius), indexed by camera name or 'default'; "
             "0 gives a hard cut",
     )
+    scaleSource = DictField(
+        keytype=str,
+        itemtype=bool,
+        default=dict(default=False),
+        doc="Apply the bottom..top scaling to the rows of the source light before convolving, rather than "
+            "to the rows of the convolved image, indexed by camera name or 'default'",
+    )
     ghost = ConfigDictField(
         keytype=str,
         itemtype=GhostConfig,
@@ -724,6 +744,7 @@ class ScatteredLightConfig(Config):
             rejIter=self.rejIter,
             innerRadius=self.getValue("innerRadius", camera),
             taperWidth=self.getValue("taperWidth", camera),
+            scaleSource=self.getValue("scaleSource", camera),
             ghost=self.ghost[camera].makeModel() if camera in self.ghost else None,
         )
 
