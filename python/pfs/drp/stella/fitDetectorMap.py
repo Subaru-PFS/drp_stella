@@ -102,12 +102,37 @@ def getDescriptionCounts(description, good: np.ndarray) -> str:
     return ", ".join(f"{key}: {counts[key]}" for key in sorted(counts))
 
 
+def getGroupIndices(values: np.ndarray) -> dict[int, np.ndarray]:
+    """Return the indices of each distinct value
+
+    This allows operating on groups (e.g., each fiber) without the cost of
+    comparing every element of the array for each group.
+
+    Parameters
+    ----------
+    values : `numpy.ndarray`
+        Values to group (e.g., ``fiberId``).
+
+    Returns
+    -------
+    indices : `dict` mapping value to `numpy.ndarray` of `int`
+        Indices of the elements with each value, in increasing order (so the
+        elements are in the same order as selection by boolean mask).
+    """
+    order = np.argsort(values, kind="stable")
+    unique, start, counts = np.unique(values[order], return_index=True, return_counts=True)
+    return {
+        value: order[ss:ss + nn] for value, ss, nn in zip(unique.tolist(), start.tolist(), counts.tolist())
+    }
+
+
 def calculateFitStatistics(
     fit: np.ndarray,
     lines: ArcLineSet,
     selection: np.ndarray,
     numParameters: int | Tuple[float, float],
     soften: Tuple[float, float] = (0.0, 0.0),
+    isTrace: np.ndarray | None = None,
     **kwargs,
 ):
     """Calculate statistics of the distortion fit
@@ -128,6 +153,9 @@ def calculateFitStatistics(
     soften : `tuple` (`float`, `float`), optional
         Systematic error in x and y to add in quadrature to measured errors
         (pixels).
+    isTrace : `numpy.ndarray` of `bool`, optional
+        Which of the ``lines`` are traces. Calculated from the ``lines`` if
+        not provided; providing it avoids an expensive string comparison.
     **kwargs
         Additional elements to add to results.
 
@@ -158,7 +186,8 @@ def calculateFitStatistics(
         Calculated systematic errors required to soften errors to attain
         chi^2/dof = 1.
     """
-    isTrace = lines.description == "Trace"
+    if isTrace is None:
+        isTrace = lines.description == "Trace"
     isLine = ~isTrace
 
     xModel = fit[:, 0]
@@ -991,6 +1020,9 @@ class FitDetectorMapTask(Task):
         spatial = np.zeros(numFibers, dtype=float)
         spectral = np.zeros(numFibers, dtype=float)
 
+        # Indices for each fiber; much faster than using a boolean mask over all lines for each fiber
+        fiberIndices = getGroupIndices(fiberId)
+
         noMeasurements = set()
         for ii, ff in enumerate(detectorMap.getFiberId()):
             haveSpatial = ff in self.config.spatialOffsets
@@ -1002,21 +1034,20 @@ class FitDetectorMapTask(Task):
                 # this method is merely refining the offsets, and the forced offsets shouldn't be refined.
                 continue
 
-            thisFiber = fiberId == ff
-
-            if not np.any(thisFiber):
+            thisFiber = fiberIndices.get(int(ff))  # indices of this fiber's measurements
+            if thisFiber is None:
                 self.log.debug("No measurements for fiberId=%d", ff)
                 noMeasurements.add(ff)
                 continue
 
             # If all lines were rejected in previous fits, restore all lines, just for this. Traces are left
             # alone: they don't constrain the spectral offset.
-            if not np.any(use & thisFiber & notTrace):
-                restore = thisFiber & notTrace
+            if not np.any(use[thisFiber] & notTrace[thisFiber]):
+                restore = thisFiber[notTrace[thisFiber]]
                 use[restore] = getUsable(restore)
 
-            choose = use & thisFiber
-            numChoose = choose.sum()
+            choose = thisFiber[use[thisFiber]]  # indices of this fiber's measurements to use
+            numChoose = choose.size
 
             chooseFiber = np.ones(numChoose, dtype=bool)
             notTraceFiber = notTrace[choose]
@@ -1047,7 +1078,7 @@ class FitDetectorMapTask(Task):
                 fitFiber[:, 0] = modelFiber[:, 0] + spatialFiber*spatialScaleFiber
                 fitFiber[:, 1] = modelFiber[:, 1] + spectralFiber*spectralScaleFiber
 
-                result = calculateFitStatistics(fitFiber, linesFiber, chooseFiber, 2)
+                result = calculateFitStatistics(fitFiber, linesFiber, chooseFiber, 2, isTrace=~notTraceFiber)
                 newChooseFiber = chooseFiber & self.rejectOutliers(result, linesFiber.xErr, linesFiber.yErr)
 
                 if np.all(newChooseFiber == chooseFiber):
@@ -1089,11 +1120,15 @@ class FitDetectorMapTask(Task):
             for ff, spatialFiber, spectralFiber in zip(
                 detectorMap.fiberId[badFibers], spatial[badFibers], spectral[badFibers]
             ):
-                choose = lines.fiberId == ff
+                choose = fiberIndices.get(int(ff))
+                if choose is None:
+                    continue
                 fit[choose, 0] = model[choose, 0] + spatialFiber*spatialScale[choose]
                 fit[choose, 1] = model[choose, 1] + spectralFiber*spectralScale[choose]
 
-        result = calculateFitStatistics(fit, lines, use, 2*(numFibers - len(noMeasurements)))
+        result = calculateFitStatistics(
+            fit, lines, use, 2*(numFibers - len(noMeasurements)), isTrace=isTrace
+        )
         self.log.info(
             "Slit offsets measurement: chi2=%f dof=%d xRMS=%f yRMS=%f xSoften=%f ySoften=%f "
             "from %d/%d lines (%s)",
@@ -1390,6 +1425,7 @@ class FitDetectorMapTask(Task):
 
         used = good & ~reserved
         result = None
+        fiberIndices = getGroupIndices(lines.fiberId) if self.config.doSlitOffsets else None
         if self.debugInfo.residuals:
             self.plotResiduals(lines, lines.x, lines.y, used, reserved, dispersion)
 
@@ -1406,7 +1442,7 @@ class FitDetectorMapTask(Task):
             if self.debugInfo.residuals:
                 self.plotResiduals(lines, result.xResid, result.yResid, used, reserved, dispersion)
             with np.errstate(invalid="ignore"):
-                stats = self.getRejectionStatistics(result, lines, used, isLine)
+                stats = self.getRejectionStatistics(result, lines, used, isLine, fiberIndices)
                 if self.config.doRejectBadLines:
                     # A bad line with high signal-to-noise can drag the fit, causing the outlier rejection to
                     # reject the good lines instead. So we reject bad lines and refit before rejecting
@@ -1426,7 +1462,7 @@ class FitDetectorMapTask(Task):
                             ii, result.chi2, result.dof, result.xRms, result.yRms, result.yRms*dispersion,
                             used.sum(), numGood - numReserved
                         )
-                        stats = self.getRejectionStatistics(result, lines, used, isLine)
+                        stats = self.getRejectionStatistics(result, lines, used, isLine, fiberIndices)
                 newUsed = used & self.rejectOutliers(stats, xErr, yErr)
 
             self.log.debug("Rejecting %d/%d lines in iteration %d", used.sum() - newUsed.sum(),
@@ -1450,7 +1486,7 @@ class FitDetectorMapTask(Task):
         # fit, so the statistics are comparable. The reserved lines weren't used in the fit, so there are
         # no parameters to subtract from the degrees of freedom.
         with np.errstate(invalid="ignore"):
-            stats = self.getRejectionStatistics(result, lines, used, isLine)
+            stats = self.getRejectionStatistics(result, lines, used, isLine, fiberIndices)
             reservedKeep = reserved & self.rejectOutliers(stats, xErr, yErr)
         reservedStats = calculateFitStatistics(
             fit, lines, reservedKeep, 0, soften, distortion=result.distortion
@@ -1803,7 +1839,12 @@ class FitDetectorMapTask(Task):
         return results
 
     def getRejectionStatistics(
-        self, result: Struct, lines: ArcLineSet, used: np.ndarray, isLine: np.ndarray
+        self,
+        result: Struct,
+        lines: ArcLineSet,
+        used: np.ndarray,
+        isLine: np.ndarray,
+        fiberIndices: dict[int, np.ndarray] | None = None,
     ) -> Struct:
         """Get the fit statistics to use for rejection
 
@@ -1821,6 +1862,9 @@ class FitDetectorMapTask(Task):
         isLine : `np.ndarray` of `bool`
             Array indicating which measurements are of lines (as opposed to
             traces).
+        fiberIndices : `dict` mapping `int` to `numpy.ndarray` of `int`
+            Indices of the ``lines`` for each fiberId (from
+            `getGroupIndices`). Calculated if not provided.
 
         Returns
         -------
@@ -1830,18 +1874,19 @@ class FitDetectorMapTask(Task):
         """
         if not self.config.doSlitOffsets:
             return result
+        if fiberIndices is None:
+            fiberIndices = getGroupIndices(lines.fiberId)
         xResid = result.xResid.copy()
         yResid = result.yResid.copy()
-        for fiberId in set(lines.fiberId[used]):
-            thisFiber = lines.fiberId == fiberId
-            choose = used & thisFiber
-            if not np.any(choose):
+        for thisFiber in fiberIndices.values():
+            choose = thisFiber[used[thisFiber]]
+            if choose.size == 0:
                 continue
             # Offsets are measured from the lines used in the fit, but applied to all lines of the fiber
             # (e.g., so that the reserved lines can be treated the same way).
             xResid[thisFiber] -= np.median(result.xResid[choose])
-            yChoose = choose & isLine
-            if np.any(yChoose):
+            yChoose = choose[isLine[choose]]
+            if yChoose.size > 0:
                 yResid[thisFiber] -= np.median(result.yResid[yChoose])
         xSelection = used & np.isfinite(xResid)
         ySelection = xSelection & isLine & np.isfinite(yResid)
