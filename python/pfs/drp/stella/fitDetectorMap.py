@@ -1425,12 +1425,14 @@ class FitDetectorMapTask(Task):
 
         used = good & ~reserved
         result = None
+        resultUsed = None  # Selection with which the current result was fit
         fiberIndices = getGroupIndices(lines.fiberId) if self.config.doSlitOffsets else None
         if self.debugInfo.residuals:
             self.plotResiduals(lines, lines.x, lines.y, used, reserved, dispersion)
 
         for ii in range(self.config.iterations):
             result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass)
+            resultUsed = used.copy()
             self.log.debug(
                 "Fit iteration %d: chi2=%f dof=%d xRMS=%f yRMS=%f (%f nm) from %d/%d lines",
                 ii, result.chi2, result.dof, result.xRms, result.yRms, result.yRms*dispersion, used.sum(),
@@ -1456,6 +1458,7 @@ class FitDetectorMapTask(Task):
                     reserved &= keepLines
                     if rejectedBad and ii == 0:
                         result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass)
+                        resultUsed = used.copy()
                         self.log.debug(
                             "Fit iteration %d after rejecting bad lines: chi2=%f dof=%d xRMS=%f yRMS=%f "
                             "(%f nm) from %d/%d lines",
@@ -1472,7 +1475,9 @@ class FitDetectorMapTask(Task):
                 break
             used = newUsed
 
-        result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass)
+        if resultUsed is None or not np.array_equal(used, resultUsed):
+            result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass)
+        # Otherwise, the selection hasn't changed since the last fit, so refitting would give the same result
         self.log.info("Final fit: "
                       "chi2=%f dof=%d xRMS=%f yRMS=%f (%f nm) xSoften=%f ySoften=%f from %d/%d lines (%s)",
                       result.chi2, result.dof, result.xRms, result.yRms, result.yRms*dispersion,
