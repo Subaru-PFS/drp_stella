@@ -5,6 +5,7 @@ import lsst.afw.image
 
 from pfs.datamodel import Identity
 from pfs.drp.stella import SpectrumSet
+from pfs.drp.stella.scatteredLight import GhostConfig, GhostModel, ScatteredLightConfig, ScatteredLightModel
 from pfs.drp.stella.scatteredLight import ScatteredLightTask
 from pfs.drp.stella.synthetic import SyntheticConfig, makeSyntheticDetectorMap
 from pfs.drp.stella.tests.utils import runTests
@@ -73,6 +74,93 @@ class ScatteredLightTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(metadata["modelMean"], 0.0)
         self.assertEqual(metadata["modelMax"], 0.0)
         self.assertFloatsEqual(self.image.image.array, 0.0)
+
+
+class GhostTestCase(lsst.utils.tests.TestCase):
+    """Tests of the ghost component of the scattered light model"""
+    height = 1024
+    width = 1024
+
+    def makeSource(self, points):
+        """Image with point sources of unit flux at (y, x) positions"""
+        source = np.zeros((self.height, self.width))
+        for yy, xx in points:
+            source[yy, xx] = 1.0
+        return source
+
+    def centroid(self, image):
+        yy, xx = np.mgrid[:self.height, :self.width]
+        total = image.sum()
+        return (image*yy).sum()/total, (image*xx).sum()/total
+
+    def testNull(self):
+        """A ghost with zero amplitude contributes nothing"""
+        ghost = GhostModel()
+        self.assertTrue(ghost.isNull)
+        image = ghost.calculateImage(self.makeSource([(500, 500)]))
+        self.assertFloatsEqual(image, 0.0)
+
+    def testPositionAndFlux(self):
+        """The ghost lands at centre + mag*(source - centre) + offset, with the requested flux"""
+        amplitude = 0.05
+        ghost = GhostModel(dx=30.0, dy=-50.0, alphaX=20.0, alphaY=30.0, beta=5.0, magX=0.5, magY=0.8,
+                           amplitude=(amplitude,)*4, binSize=4, pad=64)
+        point = (400, 700)
+        image = ghost.calculateImage(self.makeSource([point]))
+        self.assertFloatsAlmostEqual(image.sum(), amplitude, rtol=1.0e-3)
+        center = (0.5*(self.height - 1), 0.5*(self.width - 1))
+        # The source is binned, so it is moved to the centre of its bin
+        binned = [(pp//4 + 0.5)*4 - 0.5 for pp in point]
+        expect = [cc + mm*(pp - cc) + dd for cc, mm, pp, dd in zip(center, (0.8, 0.5), binned, (-50.0, 30.0))]
+        self.assertFloatsAlmostEqual(np.array(self.centroid(image)), np.array(expect), atol=1.0)
+
+    def testAmplitudeVariation(self):
+        """The amplitude follows the piecewise-linear nodes in slit position and row"""
+        # Ghost only from the left end of the slit (u = -1) and the bottom of the detector (t = 0)
+        ghost = GhostModel(alphaX=20.0, alphaY=20.0, beta=5.0, uNodes=(-1.0, 1.0), tNodes=(0.0, 1.0),
+                           amplitude=(1.0, 0.0, 0.0, 0.0), binSize=4, pad=64)
+        for yy, xx in ((100, 100), (900, 100), (100, 900), (512, 256)):
+            image = ghost.calculateImage(self.makeSource([(yy, xx)]))
+            # The source is moved to the centre of its bin
+            yBin = (yy//4 + 0.5)*4 - 0.5
+            xBin = (xx//4 + 0.5)*4 - 0.5
+            uu = (xBin - 0.5*(self.width - 1))/(0.5*self.width)
+            tt = yBin/(self.height - 1)
+            expect = 0.5*(1 - uu)*(1 - tt)
+            self.assertFloatsAlmostEqual(image.sum(), expect, rtol=1.0e-3)
+
+    def testConfig(self):
+        """The config produces the ghost only for the cameras listed"""
+        config = ScatteredLightConfig()
+        self.assertIsNone(config.getModel("b", 4).ghost)
+        ghostConfig = GhostConfig()
+        ghostConfig.dy = -200.0
+        ghostConfig.amplitude = [0.1, 0.2, 0.3, 0.4]
+        config.ghost["b4"] = ghostConfig
+        config.innerRadius["b4"] = 12.0
+        config.validate()
+        model = config.getModel("b", 4)
+        self.assertEqual(model.ghost.dy, -200.0)
+        self.assertEqual(model.ghost.amplitude, (0.1, 0.2, 0.3, 0.4))
+        self.assertEqual(model.innerRadius, 12.0)
+        self.assertIsNone(config.getModel("b", 1).ghost)
+        self.assertEqual(config.getModel("b", 1).innerRadius, 0.0)
+
+    def testBadAmplitude(self):
+        """The number of amplitudes must match the nodes"""
+        with self.assertRaises(ValueError):
+            GhostModel(uNodes=(-1.0, 0.0, 1.0), tNodes=(0.0, 1.0), amplitude=(0.0,)*4)
+
+
+class InnerRadiusTestCase(lsst.utils.tests.TestCase):
+    def testInnerRadius(self):
+        """The kernel is zero within innerRadius, and unchanged outside"""
+        full = ScatteredLightModel(halfSize=64).makeKernel()
+        cut = ScatteredLightModel(halfSize=64, innerRadius=12.0).makeKernel()
+        dx, dy = np.meshgrid(np.arange(-64, 65), np.arange(-64, 65))
+        inside = dx**2 + dy**2 < 12**2
+        self.assertFloatsEqual(cut[inside], 0.0)
+        self.assertFloatsEqual(cut[~inside], full[~inside])
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

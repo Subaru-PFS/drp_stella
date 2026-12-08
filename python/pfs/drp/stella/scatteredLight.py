@@ -5,7 +5,7 @@ import numpy as np
 import scipy.ndimage as ndimage
 import scipy.signal as signal
 
-from lsst.pex.config import Config, DictField, Field, ListField
+from lsst.pex.config import Config, ConfigDictField, DictField, Field, ListField
 from lsst.pipe.base import Task, Struct
 from lsst.afw.image import Image, ImageF, MaskedImage
 
@@ -18,7 +18,175 @@ if TYPE_CHECKING:
     from .DetectorMapContinued import DetectorMap
 
 
-__all__ = ("ScatteredLightTask", "ScatteredLightConfig", "ScatteredLightModel")
+__all__ = ("ScatteredLightTask", "ScatteredLightConfig", "ScatteredLightModel", "GhostModel", "GhostConfig")
+
+
+def _hats(values: np.ndarray, nodes: np.ndarray) -> list[np.ndarray]:
+    """Piecewise-linear ("hat") basis functions
+
+    Parameters
+    ----------
+    values : `numpy.ndarray`
+        Values at which to evaluate the basis; clipped to the range of
+        ``nodes``.
+    nodes : `numpy.ndarray`
+        Increasing node positions.
+
+    Returns
+    -------
+    hats : `list` of `numpy.ndarray`
+        Value of each basis function; they sum to unity.
+    """
+    values = np.clip(values, nodes[0], nodes[-1])
+    result = []
+    for ii, node in enumerate(nodes):
+        hat = np.zeros_like(values)
+        if ii > 0:
+            select = (values >= nodes[ii - 1]) & (values <= node)
+            hat[select] = (values[select] - nodes[ii - 1])/(node - nodes[ii - 1])
+        if ii < len(nodes) - 1:
+            select = (values >= node) & (values <= nodes[ii + 1])
+            hat[select] = (nodes[ii + 1] - values[select])/(nodes[ii + 1] - node)
+        result.append(hat)
+    return result
+
+
+@dataclass
+class GhostModel:
+    """Model of a ghost: a blurred, possibly magnified, image of the light
+
+    Light falling on the detector at ``(x, y)`` produces a ghost centred at
+    ``(xc + magX*(x - xc) + dx, yc + magY*(y - yc) + dy)``, where ``(xc, yc)``
+    is the centre of the detector, blurred by an elliptical Moffat profile
+    ``(1 + (dx/alphaX)**2 + (dy/alphaY)**2)**-beta`` of unit sum. The fraction
+    of the light that goes into the ghost depends on the position along the
+    slit, ``u = (x - xc)/(width/2)``, and on the row, ``t = y/(height - 1)``
+    (i.e., wavelength), as a sum of piecewise-linear functions with nodes
+    ``uNodes`` and ``tNodes`` and non-negative coefficients ``amplitude``
+    (``len(uNodes)*len(tNodes)`` of them, ``t`` varying fastest).
+
+    With ``magX = magY = 1`` the ghost is a convolution, i.e., an off-centre
+    component of the scattered-light kernel.
+
+    Parameters
+    ----------
+    dx, dy : `float`
+        Offset of the ghost (pixels).
+    alphaX, alphaY : `float`
+        Moffat scale lengths (pixels).
+    beta : `float`
+        Moffat index.
+    magX, magY : `float`
+        Magnification of the ghost image.
+    uNodes, tNodes : `tuple` of `float`
+        Nodes for the slit position and row dependence of the amplitude.
+    amplitude : `tuple` of `float`
+        Fraction of the light in the ghost at each node.
+    binSize : `int`
+        Binning (pixels) used to calculate the ghost; it is smooth.
+    pad : `int`
+        Padding (binned pixels) around the detector, to hold the ghost of
+        light near the edges.
+    """
+    dx: float = 0.0
+    dy: float = 0.0
+    alphaX: float = 1000.0
+    alphaY: float = 1000.0
+    beta: float = 2.5
+    magX: float = 1.0
+    magY: float = 1.0
+    uNodes: tuple[float, ...] = (-1.0, 1.0)
+    tNodes: tuple[float, ...] = (0.0, 1.0)
+    amplitude: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0)
+    binSize: int = 16
+    pad: int = 256
+
+    def __post_init__(self):
+        if len(self.amplitude) != len(self.uNodes)*len(self.tNodes):
+            raise ValueError(
+                f"Ghost amplitude has {len(self.amplitude)} values; expected "
+                f"{len(self.uNodes)}*{len(self.tNodes)}"
+            )
+
+    @property
+    def isNull(self) -> bool:
+        """Does the ghost contain no light?"""
+        return not np.any(np.asarray(self.amplitude) != 0)
+
+    def calculateImage(self, source: np.ndarray) -> np.ndarray:
+        """Calculate the ghost image
+
+        Parameters
+        ----------
+        source : `numpy.ndarray`
+            Image of the light falling on the detector (e.g., the extracted
+            flux at the centre of each fiber trace).
+
+        Returns
+        -------
+        ghost : `numpy.ndarray`
+            Image of the ghost, the same shape as ``source``.
+        """
+        height, width = source.shape
+        if self.isNull:
+            return np.zeros_like(source, dtype=float)
+        binSize = self.binSize
+        pad = self.pad
+        numBinY = -(-height//binSize)
+        numBinX = -(-width//binSize)
+        binned = np.zeros((numBinY*binSize, numBinX*binSize))
+        binned[:height, :width] = source
+        binned = binned.reshape(numBinY, binSize, numBinX, binSize).sum(axis=(1, 3))
+        iy, ix = np.nonzero(binned)
+        flux = binned[iy, ix]
+        yy = (iy + 0.5)*binSize - 0.5
+        xx = (ix + 0.5)*binSize - 0.5
+        xCenter = 0.5*(width - 1)
+        yCenter = 0.5*(height - 1)
+
+        # Fraction of the light going into the ghost
+        uu = (xx - xCenter)/(0.5*width)
+        tt = yy/(height - 1)
+        uHats = _hats(uu, np.asarray(self.uNodes, dtype=float))
+        tHats = _hats(tt, np.asarray(self.tNodes, dtype=float))
+        amplitude = np.asarray(self.amplitude, dtype=float).reshape(len(uHats), len(tHats))
+        weight = np.zeros_like(flux)
+        for ii, uHat in enumerate(uHats):
+            for jj, tHat in enumerate(tHats):
+                if amplitude[ii, jj] != 0:
+                    weight += amplitude[ii, jj]*uHat*tHat
+
+        # Ghost positions, on the padded binned grid
+        shape = (numBinY + 2*pad, numBinX + 2*pad)
+        gy = (yCenter + self.magY*(yy - yCenter) + self.dy + 0.5)/binSize - 0.5 + pad
+        gx = (xCenter + self.magX*(xx - xCenter) + self.dx + 0.5)/binSize - 0.5 + pad
+        y0 = np.floor(gy).astype(int)
+        x0 = np.floor(gx).astype(int)
+        fy = gy - y0
+        fx = gx - x0
+        good = (y0 >= 0) & (y0 < shape[0] - 1) & (x0 >= 0) & (x0 < shape[1] - 1)
+        values = (flux*weight)[good]
+        y0, x0, fy, fx = y0[good], x0[good], fy[good], fx[good]
+        grid = np.zeros(shape[0]*shape[1])
+        for yOff, yWeight in ((0, 1 - fy), (1, fy)):
+            for xOff, xWeight in ((0, 1 - fx), (1, fx)):
+                index = (y0 + yOff)*shape[1] + x0 + xOff
+                grid += np.bincount(index, weights=values*yWeight*xWeight, minlength=grid.size)
+        grid = grid.reshape(shape)
+
+        # Blur with the Moffat profile (circular convolution on the padded grid)
+        offsetY = np.fft.fftfreq(shape[0])*shape[0]*binSize
+        offsetX = np.fft.fftfreq(shape[1])*shape[1]*binSize
+        moffat = (1 + (offsetX[np.newaxis, :]/self.alphaX)**2 + (offsetY[:, np.newaxis]/self.alphaY)**2)
+        moffat **= -self.beta
+        moffat /= moffat.sum()
+        grid = np.fft.irfft2(np.fft.rfft2(grid)*np.fft.rfft2(moffat), shape)
+        grid /= binSize**2  # flux per pixel
+
+        # Interpolate to the pixels
+        rows = (np.arange(height) + 0.5)/binSize - 0.5 + pad
+        cols = (np.arange(width) + 0.5)/binSize - 0.5 + pad
+        return ndimage.map_coordinates(grid, np.meshgrid(rows, cols, indexing="ij"), order=1)
 
 
 @dataclass
@@ -62,6 +230,12 @@ class ScatteredLightModel:
         preserve sharp lines at the expense of leaving spikes behind.
     rejIter : `int`
         Number of spike rejection iterations.
+    innerRadius : `float`
+        Radius (pixels) within which the kernel is set to zero; that part of
+        the scattered light is then left to the fiber profiles, which must
+        have been measured the same way.
+    ghost : `GhostModel` or `None`
+        Model of a ghost, added to the scattered light.
     """
     top: float = 1.0        # Scale factor for the scattered light model at top
     bottom: float = 1.0     # Scale factor for the scattered light model at bottom
@@ -78,6 +252,8 @@ class ScatteredLightModel:
     rejThresh: float = 5.0  # Rejection threshold for spikes (sigma)
     rejSharpness: float = 1.0  # Rejection threshold for spikes (relative to feature amplitude)
     rejIter: int = 2        # Number of spike rejection iterations
+    innerRadius: float = 0.0  # Radius within which the kernel is zero (pixels)
+    ghost: GhostModel | None = None  # Ghost model
 
     @property
     def grid(self):
@@ -153,6 +329,9 @@ class ScatteredLightModel:
         kernel = self.makeKernel1()
         if self.frac2 != 0:
             kernel += self.makeKernel2()
+        if self.innerRadius > 0:
+            dx, dy = self.grid
+            kernel[dx**2 + dy**2 < self.innerRadius**2] = 0.0
         return kernel
 
     def findSpikes(self, values: np.ndarray, bad: np.ndarray, noise: np.ndarray) -> np.ndarray:
@@ -272,6 +451,7 @@ class ScatteredLightModel:
 
         spectra = SpectrumSet.fromPfsArm(pfsArm)
         model = spectra.makeImage(dims, traces).array
+        source = model  # the light falling on the detector, before any gap is inserted
 
         width = dims.getX()
         height = dims.getY()
@@ -296,7 +476,39 @@ class ScatteredLightModel:
             ungapped[:, -width//2:] = scattered[:, -width//2:]
             scattered = ungapped
 
+        if self.ghost is not None and not self.ghost.isNull:
+            scattered = scattered + self.ghost.calculateImage(source)
+
         return ImageF(scattered.astype(np.float32))
+
+
+class GhostConfig(Config):
+    """Configuration for a ghost; see `GhostModel`"""
+    dx = Field(dtype=float, default=0.0, doc="Offset of the ghost in x (pixels)")
+    dy = Field(dtype=float, default=0.0, doc="Offset of the ghost in y (pixels)")
+    alphaX = Field(dtype=float, default=1000.0, doc="Moffat scale length in x (pixels)")
+    alphaY = Field(dtype=float, default=1000.0, doc="Moffat scale length in y (pixels)")
+    beta = Field(dtype=float, default=2.5, doc="Moffat index")
+    magX = Field(dtype=float, default=1.0, doc="Magnification of the ghost image in x")
+    magY = Field(dtype=float, default=1.0, doc="Magnification of the ghost image in y")
+    uNodes = ListField(dtype=float, default=[-1.0, 1.0],
+                       doc="Nodes in slit position, (x - xCenter)/(width/2), for the amplitude")
+    tNodes = ListField(dtype=float, default=[0.0, 1.0], doc="Nodes in row/(height - 1) for the amplitude")
+    amplitude = ListField(
+        dtype=float,
+        default=[0.0, 0.0, 0.0, 0.0],
+        doc="Fraction of the light in the ghost at each (uNode, tNode); tNodes vary fastest",
+    )
+    binSize = Field(dtype=int, default=16, doc="Binning (pixels) used to calculate the ghost")
+    pad = Field(dtype=int, default=256, doc="Padding (binned pixels) around the detector")
+
+    def makeModel(self) -> GhostModel:
+        """Construct the ghost model"""
+        return GhostModel(
+            dx=self.dx, dy=self.dy, alphaX=self.alphaX, alphaY=self.alphaY, beta=self.beta,
+            magX=self.magX, magY=self.magY, uNodes=tuple(self.uNodes), tNodes=tuple(self.tNodes),
+            amplitude=tuple(self.amplitude), binSize=self.binSize, pad=self.pad,
+        )
 
 
 class ScatteredLightConfig(Config):
@@ -371,6 +583,19 @@ class ScatteredLightConfig(Config):
         itemtype=float,
         default=dict(default=5.0),
         doc="Softening (pixels) of the second component, indexed by camera name or 'default'",
+    )
+    innerRadius = DictField(
+        keytype=str,
+        itemtype=float,
+        default=dict(default=0.0),
+        doc="Radius (pixels) within which the kernel is zero, indexed by camera name or 'default'; that part "
+            "of the scattered light is left to the fiber profiles, which must have been measured that way",
+    )
+    ghost = ConfigDictField(
+        keytype=str,
+        itemtype=GhostConfig,
+        default={},
+        doc="Ghost models, indexed by camera name (no ghost if absent)",
     )
     halfSize = Field(dtype=int, default=4096, doc="Half-size of the kernel")
     mask = ListField(
@@ -452,6 +677,8 @@ class ScatteredLightConfig(Config):
             rejThresh=self.rejThresh,
             rejSharpness=self.rejSharpness,
             rejIter=self.rejIter,
+            innerRadius=self.getValue("innerRadius", camera),
+            ghost=self.ghost[camera].makeModel() if camera in self.ghost else None,
         )
 
 
