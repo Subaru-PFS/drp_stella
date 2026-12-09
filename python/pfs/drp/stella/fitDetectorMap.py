@@ -1431,7 +1431,7 @@ class FitDetectorMapTask(Task):
             self.plotResiduals(lines, lines.x, lines.y, used, reserved, dispersion)
 
         for ii in range(self.config.iterations):
-            result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass)
+            result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass, isLine=isLine)
             resultUsed = used.copy()
             self.log.debug(
                 "Fit iteration %d: chi2=%f dof=%d xRMS=%f yRMS=%f (%f nm) from %d/%d lines",
@@ -1457,7 +1457,9 @@ class FitDetectorMapTask(Task):
                     used &= keepLines
                     reserved &= keepLines
                     if rejectedBad and ii == 0:
-                        result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass)
+                        result = self.fitModel(
+                            bbox, lines, used, weights, DistortionClass=DistortionClass, isLine=isLine
+                        )
                         resultUsed = used.copy()
                         self.log.debug(
                             "Fit iteration %d after rejecting bad lines: chi2=%f dof=%d xRMS=%f yRMS=%f "
@@ -1476,7 +1478,7 @@ class FitDetectorMapTask(Task):
             used = newUsed
 
         if resultUsed is None or not np.array_equal(used, resultUsed):
-            result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass)
+            result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass, isLine=isLine)
         # Otherwise, the selection hasn't changed since the last fit, so refitting would give the same result
         self.log.info("Final fit: "
                       "chi2=%f dof=%d xRMS=%f yRMS=%f (%f nm) xSoften=%f ySoften=%f from %d/%d lines (%s)",
@@ -1494,7 +1496,7 @@ class FitDetectorMapTask(Task):
             stats = self.getRejectionStatistics(result, lines, used, isLine, fiberIndices)
             reservedKeep = reserved & self.rejectOutliers(stats, xErr, yErr)
         reservedStats = calculateFitStatistics(
-            fit, lines, reservedKeep, 0, soften, distortion=result.distortion
+            fit, lines, reservedKeep, 0, soften, isTrace=~isLine, distortion=result.distortion
         )
         self.log.info("Fit quality from reserved lines: "
                       "chi2=%f xRMS=%f yRMS=%f (%f nm) xSoften=%f ySoften=%f from %d/%d lines (%.1f%%) (%s)",
@@ -1514,7 +1516,7 @@ class FitDetectorMapTask(Task):
             self.plotResiduals(lines, result.xResid, result.yResid, used, reserved, dispersion)
         return result
 
-    def fitModel(self, bbox, lines, select, weights, soften=None, DistortionClass=None):
+    def fitModel(self, bbox, lines, select, weights, soften=None, DistortionClass=None, isLine=None):
         """Fit a model to the arc lines
 
         Parameters
@@ -1535,6 +1537,10 @@ class FitDetectorMapTask(Task):
         DistortionClass : subclass of `pfs.drp.stella.Distortion`
             Class to use for distortion. If ``None``, uses
             `MosaicPolynomialDistortion`.
+        isLine : `numpy.ndarray` of `bool`, optional
+            Which of the ``lines`` are lines (rather than traces). Calculated
+            from the ``lines`` if not provided; providing it avoids an
+            expensive string comparison.
 
         Returns
         -------
@@ -1556,7 +1562,8 @@ class FitDetectorMapTask(Task):
         """
         if not np.any(select):
             raise FittingError("No selected lines to fit")
-        numWavelengths = len(set(lines.wavelength[select]))
+        # Equivalent to len(set(...)), but much faster
+        numWavelengths = len(np.unique(lines.wavelength[select], equal_nan=False))
         if numWavelengths < self.config.minNumWavelengths:
             raise FittingError(f"Insufficient discrete wavelengths ({numWavelengths} vs "
                                f"{self.config.minNumWavelengths} required)")
@@ -1565,6 +1572,8 @@ class FitDetectorMapTask(Task):
         if soften is None:
             soften = (self.config.soften, self.config.soften)
         xSoften, ySoften = soften
+        if isLine is None:
+            isLine = lines.description != "Trace"
 
         xx = lines.x[select].astype(float)
         yy = lines.y[select].astype(float)
@@ -1572,15 +1581,14 @@ class FitDetectorMapTask(Task):
         yBase = lines.yBase[select]
         with np.errstate(invalid="ignore", divide="ignore"):
             xErr = np.hypot(lines.xErr[select].astype(float), xSoften)/weights[select]
-            yErr = np.where(lines.description[select] == "Trace", np.inf,
+            yErr = np.where(~isLine[select], np.inf,
                             np.hypot(lines.yErr[select].astype(float), ySoften)/weights[select])
-
-        isLine = lines.description != "Trace"
 
         # The correction for applying the right CCD affine transform at the
         # distorted position depends on the solution, so we iterate.
         correction = np.zeros((xx.size, 2), dtype=float)
-        for _ in range(max(self.config.mosaicIterations, 1)):
+        numIterations = max(self.config.mosaicIterations, 1)
+        for iteration in range(numIterations):
             distortion = self.fitModelImpl(
                 Box2D(bbox),
                 xBase,
@@ -1592,13 +1600,13 @@ class FitDetectorMapTask(Task):
                 isLine[select],
                 DistortionClass,
             )
-            if not isinstance(distortion, MosaicPolynomialDistortion):
-                break
+            if not isinstance(distortion, MosaicPolynomialDistortion) or iteration == numIterations - 1:
+                break  # Correction not needed
             correction = self.calculateMosaicCorrection(distortion, xBase, yBase)
         fit = self.evaluateModel(distortion, lines.xBase, lines.yBase, isLine)
 
         return calculateFitStatistics(
-            fit, lines, select, distortion.getNumParameters(), soften, distortion=distortion
+            fit, lines, select, distortion.getNumParameters(), soften, isTrace=~isLine, distortion=distortion
         )
 
     def fitModelImpl(
@@ -1790,7 +1798,7 @@ class FitDetectorMapTask(Task):
             fitPosition[isTrace, 0] = detectorMap.getXCenter(lines.fiberId[isTrace], lines.y[isTrace])
             fitPosition[isTrace, 1] = np.nan
         results = calculateFitStatistics(
-            fitPosition, lines, selection, numParameters, detectorMap=detectorMap
+            fitPosition, lines, selection, numParameters, isTrace=isTrace, detectorMap=detectorMap
         )
         self.log.info("Final result: chi2=%f dof=%d xRMS=%f yRMS=%f xSoften=%f ySoften=%f from %d lines (%s)",
                       results.chi2, results.dof, results.xRms, results.yRms,
@@ -1802,7 +1810,7 @@ class FitDetectorMapTask(Task):
         speciesStats = []
         for descr in speciesNames:
             choose = selection & (lines.description == descr)
-            stats = calculateFitStatistics(fitPosition, lines, choose, 0)
+            stats = calculateFitStatistics(fitPosition, lines, choose, 0, isTrace=isTrace)
             self.log.info(
                 "Stats for %s: chi2=%f dof=%d xRMS=%f yRMS=%f xSoften=%f ySoften=%f from %d lines (%s)",
                 descr, stats.chi2, stats.dof, stats.xRms, stats.yRms,
@@ -1819,7 +1827,7 @@ class FitDetectorMapTask(Task):
         qaFiberStats = []
         for ff in qaFiberId:
             choose = selection & (lines.fiberId == ff)
-            stats = calculateFitStatistics(fitPosition, lines, choose, 0)
+            stats = calculateFitStatistics(fitPosition, lines, choose, 0, isTrace=isTrace)
             self.log.info("Stats for fiberId=%d: chi2=%f dof=%d xRMS=%f yRMS=%f xSoften=%f ySoften=%f "
                           "from %d lines (%s)",
                           ff, stats.chi2, stats.dof, stats.xRms, stats.yRms,
@@ -1834,7 +1842,7 @@ class FitDetectorMapTask(Task):
             for wl in sorted(set(lines.wavelength[good].tolist())):
                 choose = good & (lines.wavelength == wl)
                 description = ", ".join(set(lines.description[choose]))
-                stats = calculateFitStatistics(fitPosition, lines, choose, 0)
+                stats = calculateFitStatistics(fitPosition, lines, choose, 0, isTrace=isTrace)
                 self.log.info("Stats for wavelength=%f (%s): chi2=%f dof=%d xRMS=%f yRMS=%f "
                               "xSoften=%f ySoften=%f from %d fibers (%s)",
                               wl, description, stats.chi2, stats.dof, stats.xRms, stats.yRms,
