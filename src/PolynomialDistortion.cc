@@ -136,7 +136,6 @@ PolynomialDistortion AnalyticDistortion<PolynomialDistortion>::fit(
     ndarray::Array<double, 1, 1> const& params
 ) {
     using Array1D = PolynomialDistortion::Array1D;
-    using Array2D = ndarray::Array<double, 2, 1>;
     std::size_t const length = xx.size();
     utils::checkSize(yy.size(), length, "y");
     utils::checkSize(xMeas.size(), length, "xMeas");
@@ -158,20 +157,19 @@ PolynomialDistortion AnalyticDistortion<PolynomialDistortion>::fit(
     // ensures that the eigenvalue threshold for each dimension is relative to
     // that dimension only, which is important when the number of measurements
     // in each dimension is very different (traces only provide x).
-    std::size_t const numLines = std::count(isLine.begin(), isLine.end(), true);
-    Array2D xDesign = ndarray::allocate(length, numPoly);
-    Array2D yDesign = ndarray::allocate(numLines, numPoly);
-    Array1D yMeasLines = ndarray::allocate(numLines);
-    Array1D yErrLines = ndarray::allocate(numLines);
-    for (std::size_t ii = 0, jj = 0; ii < length; ++ii) {
-        auto const terms = poly.getDFuncDParameters(xx[ii], yy[ii]);
-        assert(terms.size() == numPoly);
-        std::copy(terms.begin(), terms.end(), xDesign[ii].begin());
+    //
+    // We accumulate the normal equations rather than building the design
+    // matrix, which can be prohibitively large for many measurements.
+    math::NormalEquationsAccumulator xEquations(numPoly);
+    math::NormalEquationsAccumulator yEquations(numPoly);
+    Array1D terms = ndarray::allocate(numPoly);
+    for (std::size_t ii = 0; ii < length; ++ii) {
+        auto const polyTerms = poly.getDFuncDParameters(xx[ii], yy[ii]);
+        assert(polyTerms.size() == numPoly);
+        std::copy(polyTerms.begin(), polyTerms.end(), terms.begin());
+        xEquations.add(terms, xMeas[ii], xErr[ii]);
         if (isLine[ii]) {
-            std::copy(terms.begin(), terms.end(), yDesign[jj].begin());
-            yMeasLines[jj] = yMeas[ii];
-            yErrLines[jj] = yErr[ii];
-            ++jj;
+            yEquations.add(terms, yMeas[ii], yErr[ii]);
         }
     }
 
@@ -181,13 +179,11 @@ PolynomialDistortion AnalyticDistortion<PolynomialDistortion>::fit(
     std::iota(xIndices.begin(), xIndices.end(), 0);
     std::iota(yIndices.begin(), yIndices.end(), numPoly);
 
-    Array1D const xSolution = math::solveLeastSquaresDesign(
-        xDesign, xMeas, xErr, threshold,
-        detail::takeOptional(forced, xIndices), detail::takeOptional(params, xIndices)
+    Array1D const xSolution = xEquations.solve(
+        threshold, detail::takeOptional(forced, xIndices), detail::takeOptional(params, xIndices)
     );
-    Array1D const ySolution = math::solveLeastSquaresDesign(
-        yDesign, yMeasLines, yErrLines, threshold,
-        detail::takeOptional(forced, yIndices), detail::takeOptional(params, yIndices)
+    Array1D const ySolution = yEquations.solve(
+        threshold, detail::takeOptional(forced, yIndices), detail::takeOptional(params, yIndices)
     );
     return PolynomialDistortion(distortionOrder, range, xSolution, ySolution);
 }

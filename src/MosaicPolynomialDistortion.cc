@@ -172,7 +172,6 @@ MosaicPolynomialDistortion AnalyticDistortion<MosaicPolynomialDistortion>::fit(
     ndarray::Array<double, 1, 1> const& params
 ) {
     using Array1D = MosaicPolynomialDistortion::Array1D;
-    using Array2D = ndarray::Array<double, 2, 1>;
     using Parameters = lsst::geom::AffineTransform::Parameters;
     std::size_t const length = xx.size();
     utils::checkSize(yy.size(), length, "y");
@@ -201,37 +200,27 @@ MosaicPolynomialDistortion AnalyticDistortion<MosaicPolynomialDistortion>::fit(
     //
     // For each dimension, the parameters are the polynomial coefficients
     // followed by the affine terms (constant, x, y) for the right CCD.
-    std::size_t const numLines = std::count(isLine.begin(), isLine.end(), true);
-    Array2D xDesign = ndarray::allocate(length, numParams);
-    Array2D yDesign = ndarray::allocate(numLines, numParams);
-    xDesign.deep() = 0.0;
-    yDesign.deep() = 0.0;
-    Array1D yMeasLines = ndarray::allocate(numLines);
-    Array1D yErrLines = ndarray::allocate(numLines);
-    for (std::size_t ii = 0, jj = 0; ii < length; ++ii) {
+    //
+    // We accumulate the normal equations rather than building the design
+    // matrix, which can be prohibitively large for many measurements.
+    math::NormalEquationsAccumulator xEquations(numParams);
+    math::NormalEquationsAccumulator yEquations(numParams);
+    Array1D terms = ndarray::allocate(numParams);
+    for (std::size_t ii = 0; ii < length; ++ii) {
         lsst::geom::Point2D const xy(xx[ii], yy[ii]);
-        auto const terms = poly.getDFuncDParameters(xy.getX(), xy.getY());
-        assert(terms.size() == numPoly);
+        auto const polyTerms = poly.getDFuncDParameters(xy.getX(), xy.getY());
+        assert(polyTerms.size() == numPoly);
         bool const onRightCcd = xy.getX() > xMiddle;
         lsst::geom::Point2D const xyNorm = poly.normalize(xy);
 
-        std::copy(terms.begin(), terms.end(), xDesign[ii].begin());
-        if (onRightCcd) {
-            xDesign[ii][numPoly] = 1.0;
-            xDesign[ii][numPoly + 1] = xyNorm.getX();
-            xDesign[ii][numPoly + 2] = xyNorm.getY();
-        }
+        std::copy(polyTerms.begin(), polyTerms.end(), terms.begin());
+        terms[numPoly] = onRightCcd ? 1.0 : 0.0;
+        terms[numPoly + 1] = onRightCcd ? xyNorm.getX() : 0.0;
+        terms[numPoly + 2] = onRightCcd ? xyNorm.getY() : 0.0;
 
+        xEquations.add(terms, xMeas[ii], xErr[ii]);
         if (isLine[ii]) {
-            std::copy(terms.begin(), terms.end(), yDesign[jj].begin());
-            if (onRightCcd) {
-                yDesign[jj][numPoly] = 1.0;
-                yDesign[jj][numPoly + 1] = xyNorm.getX();
-                yDesign[jj][numPoly + 2] = xyNorm.getY();
-            }
-            yMeasLines[jj] = yMeas[ii];
-            yErrLines[jj] = yErr[ii];
-            ++jj;
+            yEquations.add(terms, yMeas[ii], yErr[ii]);
         }
     }
 
@@ -244,13 +233,11 @@ MosaicPolynomialDistortion AnalyticDistortion<MosaicPolynomialDistortion>::fit(
     std::iota(xIndices.begin() + numPoly, xIndices.end(), 2*numPoly);
     std::iota(yIndices.begin() + numPoly, yIndices.end(), 2*numPoly + numAffine);
 
-    Array1D const xSolution = math::solveLeastSquaresDesign(
-        xDesign, xMeas, xErr, threshold,
-        detail::takeOptional(forced, xIndices), detail::takeOptional(params, xIndices)
+    Array1D const xSolution = xEquations.solve(
+        threshold, detail::takeOptional(forced, xIndices), detail::takeOptional(params, xIndices)
     );
-    Array1D const ySolution = math::solveLeastSquaresDesign(
-        yDesign, yMeasLines, yErrLines, threshold,
-        detail::takeOptional(forced, yIndices), detail::takeOptional(params, yIndices)
+    Array1D const ySolution = yEquations.solve(
+        threshold, detail::takeOptional(forced, yIndices), detail::takeOptional(params, yIndices)
     );
 
     Array1D affine = ndarray::allocate(NUM_AFFINE);
