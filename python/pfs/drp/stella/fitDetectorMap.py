@@ -3,14 +3,13 @@ from collections import defaultdict, Counter
 from typing import Optional, Tuple, Type
 
 import numpy as np
-import scipy.optimize
 
 import lsstDebug
 
 from lsst.utils import getPackageDir
-from lsst.pex.config import Config, Field, ListField, DictField
+from lsst.pex.config import Config, Field, ListField, DictField, ConfigurableField
 from lsst.pipe.base import Task, Struct
-from lsst.geom import Box2D, Box2I, Extent2I
+from lsst.geom import Box2D, Box2I, Extent2I, Point2D, Extent2D, AffineTransform, LinearTransform
 from lsst.afw.image import VisitInfo
 from lsst.daf.base import PropertyList
 
@@ -23,8 +22,9 @@ from .OpticalModelDetectorMapContinued import OpticalModelDetectorMap
 from .SplinedDetectorMapContinued import SplinedDetectorMap
 from .applyExclusionZone import getExclusionZone
 from .arcLine import ArcLineSet
+from .fitDetectorCorrection import FitDetectorCorrectionTask, addBSplineDistortions
 from .referenceLine import ReferenceLineStatus
-from .utils.math import robustRms
+from .utils.math import robustRms, calculateSoftening
 from .table import Table
 
 
@@ -58,15 +58,12 @@ class LineResiduals(PfsTableWithSeparateStrings):
         Original measured positions (pixels).
     xBase, yBase : `np.ndarray` of `float`
         Expected position from base detectorMap.
-    slope : `np.ndarray` of `float`
-        (Inverse) slope of trace, dx/dy (pixels/pixel).
     """
     schema = ArcLineSet.DamdClass.schema + [
         Column("xOrig", np.float64, "Original measured x position (pixels)", np.nan),
         Column("yOrig", np.float64, "Original measured y position (pixels)", np.nan),
         Column("xBase", np.float64, "Expected x position from base detectorMap (pixels)", np.nan),
         Column("yBase", np.float64, "Expected y position from base detectorMap (pixels)", np.nan),
-        Column("slope", np.float64, "Inverse slope of trace, dx/dy (pixels/pixel)", np.nan),
     ]
     fitsExtName = "RESID"
 
@@ -105,13 +102,37 @@ def getDescriptionCounts(description, good: np.ndarray) -> str:
     return ", ".join(f"{key}: {counts[key]}" for key in sorted(counts))
 
 
+def getGroupIndices(values: np.ndarray) -> dict[int, np.ndarray]:
+    """Return the indices of each distinct value
+
+    This allows operating on groups (e.g., each fiber) without the cost of
+    comparing every element of the array for each group.
+
+    Parameters
+    ----------
+    values : `numpy.ndarray`
+        Values to group (e.g., ``fiberId``).
+
+    Returns
+    -------
+    indices : `dict` mapping value to `numpy.ndarray` of `int`
+        Indices of the elements with each value, in increasing order (so the
+        elements are in the same order as selection by boolean mask).
+    """
+    order = np.argsort(values, kind="stable")
+    unique, start, counts = np.unique(values[order], return_index=True, return_counts=True)
+    return {
+        value: order[ss:ss + nn] for value, ss, nn in zip(unique.tolist(), start.tolist(), counts.tolist())
+    }
+
+
 def calculateFitStatistics(
     fit: np.ndarray,
     lines: ArcLineSet,
     selection: np.ndarray,
-    numParameters: int,
+    numParameters: int | Tuple[float, float],
     soften: Tuple[float, float] = (0.0, 0.0),
-    maxSoften: float = 1.0,
+    isTrace: np.ndarray | None = None,
     **kwargs,
 ):
     """Calculate statistics of the distortion fit
@@ -125,13 +146,16 @@ def calculateFitStatistics(
     selection : `numpy.ndarray` of `bool`
         Flags indicating which of the ``lines`` are to be used in the
         calculation.
-    numParameters : `int`
-        Number of parameters in fit.
+    numParameters : `int` or `tuple` (`float`, `float`)
+        Number of parameters in fit. If a single number, the parameters are
+        assumed to be shared equally between x and y; otherwise, the number
+        of parameters for x and y separately.
     soften : `tuple` (`float`, `float`), optional
         Systematic error in x and y to add in quadrature to measured errors
         (pixels).
-    maxSoften : `float`
-        Maximum softening value to consider.
+    isTrace : `numpy.ndarray` of `bool`, optional
+        Which of the ``lines`` are traces. Calculated from the ``lines`` if
+        not provided; providing it avoids an expensive string comparison.
     **kwargs
         Additional elements to add to results.
 
@@ -149,7 +173,7 @@ def calculateFitStatistics(
         Degrees of freedom.
     num : `int`
         Number of points selected.
-    numParameters : `int`
+    numParameters : `float`
         Number of parameters in fit.
     selection : `numpy.ndarray` of `bool`
         Selection used in calculating statistics.
@@ -162,7 +186,8 @@ def calculateFitStatistics(
         Calculated systematic errors required to soften errors to attain
         chi^2/dof = 1.
     """
-    isTrace = lines.description == "Trace"
+    if isTrace is None:
+        isTrace = lines.description == "Trace"
     isLine = ~isTrace
 
     xModel = fit[:, 0]
@@ -193,59 +218,16 @@ def calculateFitStatistics(
 
     chi2 = np.sum(xResid2/xErr2) + np.sum(yResid2/yErr2)
 
-    def calculateSoftening(residuals, errors, dof):
-        """Calculate systematic error that softens chi^2/dof to 1
-
-        Parameters
-        ----------
-        residuals : `numpy.ndarray` of `float`
-            Residual values.
-        errors : `numpy.ndarray` of `float`
-            Estimated error values.
-        dof : `int`
-            Number of degrees of freedom.
-
-        Returns
-        -------
-        softenChi2 : callable
-            Function that calculates chi^2 given a softening parameter.
-        """
-        if residuals.size == 0:
-            return 0.0
-        residuals2 = residuals**2
-        errors2 = errors**2
-
-        def softenChi2(soften):
-            """Return chi^2/dof (minus 1) with the softening applied
-
-            This allows us to find the softening parameter that results in
-            chi^2/dof = 1 by bisection.
-
-            Parameters
-            ----------
-            soften : `float`
-                Systematic error to add in quadrature to measured errors
-                (pixels).
-
-            Returns
-            -------
-            chi2 : `float`
-                chi^2/dof - 1
-            """
-            with np.errstate(invalid="ignore", divide="ignore"):
-                return np.sum(residuals2/(soften**2 + errors2))/dof - 1
-
-        if softenChi2(0.0) < 0:
-            return 0.0
-        if softenChi2(maxSoften) > 0:
-            return np.nan
-        return scipy.optimize.bisect(softenChi2, 0.0, maxSoften)
-
+    if np.isscalar(numParameters):
+        # Assume equipartition of number of parameters between dimensions
+        xNumParameters = yNumParameters = numParameters/2
+    else:
+        xNumParameters, yNumParameters = numParameters
+    numParameters = xNumParameters + yNumParameters
     num = xNum + yNum
     dof = num - numParameters
-    # Assume equipartition of number of parameters between dimensions
-    xDof = xNum - numParameters/2
-    yDof = yNum - numParameters/2
+    xDof = xNum - xNumParameters
+    yDof = yNum - yNumParameters
     xSoften = calculateSoftening(xResid[xSelection], lines.xErr[xSelection], xDof)
     ySoften = calculateSoftening(yResid[ySelection], lines.yErr[ySelection], yDof)
 
@@ -318,12 +300,12 @@ class FittingError(RuntimeError):
 class FitDetectorMapConfig(Config):
     """Configuration for FitDetectorMapTask"""
     lineFlags = ListField(dtype=str, default=["BAD"], doc="ReferenceLineStatus flags for lines to ignore")
-    traceIterations = Field(dtype=int, default=1, doc="Number of iterations for updating trace wavleengths")
+    traceIterations = Field(dtype=int, default=2, doc="Number of iterations for updating trace wavelengths")
     iterations = Field(dtype=int, default=3, doc="Number of rejection iterations")
     rejection = Field(dtype=float, default=4.0, doc="Rejection threshold (stdev)")
     order = Field(dtype=int, default=7, doc="Distortion order")
     reserveFraction = Field(dtype=float, default=0.1, doc="Fraction of lines to reserve in the final fit")
-    soften = Field(dtype=float, default=0.003, doc="Systematic error to apply")
+    soften = Field(dtype=float, default=0.01, doc="Systematic error to apply (pixels)")
     lsqThreshold = Field(dtype=float, default=1.0e-6, doc="Eigenvaluethreshold for solving least-squares")
     doSlitOffsets = Field(dtype=bool, default=False, doc="Fit for new slit offsets?")
     slitOffsetIterations = Field(dtype=int, default=2, doc="Number of iterations for measuring slit offsets")
@@ -346,8 +328,23 @@ class FitDetectorMapConfig(Config):
     qaNumFibers = Field(dtype=int, default=5, doc="Number of fibers to use for QA")
     exclusionRadius = Field(dtype=float, default=0,
                             doc="Exclusion radius to apply to reference lines (pixels)")
-    doRejectBadLines = Field(dtype=bool, default=False,
-                             doc="Reject reference lines for all fibers that have a bad mean residual?")
+    doRejectBadLines = Field(
+        dtype=bool,
+        default=True,
+        doc="Reject reference lines (for all fibers) whose median spectral residual departs from that of the "
+            "other lines? This catches bad line list entries (e.g., misidentifications and blends).",
+    )
+    badLineMinNum = Field(
+        dtype=int,
+        default=10,
+        doc="Minimum number of measurements of a reference line for it to be tested as bad",
+    )
+    badLineMinThreshold = Field(
+        dtype=float,
+        default=0.05,
+        doc="Minimum threshold (pixels) for the departure of a reference line's median spectral residual "
+            "from the consensus of all lines, for the line to be rejected as bad",
+    )
     forced = ListField(
         dtype=bool,
         default=[],
@@ -363,6 +360,33 @@ class FitDetectorMapConfig(Config):
     spatialOffsets = DictField(keytype=int, itemtype=float, default={}, doc="Spatial offsets to force")
     spectralOffsets = DictField(keytype=int, itemtype=float, default={}, doc="Spectral offsets to force")
     chipGap = Field(dtype=float, default=1.040/0.015, doc="Chip gap (pixels) for brm arms")
+    mosaicIterations = Field(
+        dtype=int,
+        default=2,
+        doc=(
+            "Number of fitting iterations to correct for the right CCD affine transform being applied "
+            "at the distorted position (only for MosaicPolynomialDistortion)"
+        ),
+    )
+    doDetectorCorrection = Field(
+        dtype=bool,
+        default=False,
+        doc="Fit an empirical correction for detector effects (e.g., epoxy bumps) from the traces?",
+    )
+    detectorCorrection = ConfigurableField(
+        target=FitDetectorCorrectionTask, doc="Fit empirical correction for detector effects"
+    )
+    detectorCorrectionIterations = Field(
+        dtype=int,
+        default=1,
+        doc="Number of iterations of fitting the detector correction and refitting the detectorMap",
+    )
+    correctionSlitOffsetIterations = Field(
+        dtype=int,
+        default=1,
+        doc="Number of iterations for measuring slit offsets when refitting the detectorMap after applying "
+        "the detector correction (starting from the previous slit offsets)",
+    )
 
 
 class FitDetectorMapTask(Task):
@@ -371,6 +395,7 @@ class FitDetectorMapTask(Task):
 
     def __init__(self, *args, **kwargs):
         Task.__init__(self, *args, **kwargs)
+        self.makeSubtask("detectorCorrection")
         self.debugInfo = lsstDebug.Info(__name__)
 
     def run(self, dataId, bbox, lines, visitInfo, metadata=None,
@@ -413,7 +438,7 @@ class FitDetectorMapTask(Task):
             Degrees of freedom.
         num : `int`
             Number of points selected.
-        numParameters : `int`
+        numParameters : `float`
             Number of parameters in fit.
         selection : `numpy.ndarray` of `bool`
             Selection used in calculating statistics.
@@ -443,24 +468,58 @@ class FitDetectorMapTask(Task):
         DistortionClass = self.getDistortionClass(dataId["arm"])
         if self.config.doSlitOffsets:
             self.initializeSlitOffsets(base, lines, dispersion)
-        for ii in range(self.config.traceIterations or 1):
-            self.log.debug("Commencing trace iteration %d", ii)
-            residuals = self.calculateBaseResiduals(base, lines)
+        if self.config.doDetectorCorrection:
+            # Fit the detector correction afresh, rather than on top of any existing correction
+            base = self.setDetectorDistortions(base, [])
+        numCorrectionIterations = (
+            self.config.detectorCorrectionIterations if self.config.doDetectorCorrection else 0
+        )
+        correction = None
+        for correctionIteration in range(numCorrectionIterations + 1):
+            for ii in range(self.config.traceIterations or 1):
+                self.log.debug("Commencing trace iteration %d", ii)
+                residuals = self.calculateBaseResiduals(base, lines)
 
-            weights = self.calculateWeights(lines)
-            results = self.fitDistortion(
-                base.bbox, residuals, weights, dispersion, seed=visitInfo.id, DistortionClass=DistortionClass
-            )
-            reserved = results.reserved
-            detectorMap = self.makeDetectorMap(base, bbox, results.distortion, visitInfo, metadata)
-            numParameters = results.numParameters
-            if self.config.doSlitOffsets:
-                for _ in range(self.config.slitOffsetIterations):
-                    offsets = self.measureSlitOffsets(detectorMap, lines, results.selection, weights)
-                numParameters += offsets.numParameters
-            if not self.updateTraceWavelengths(lines, detectorMap):
+                weights = self.calculateWeights(lines)
+                results = self.fitDistortion(
+                    base.bbox,
+                    residuals,
+                    weights,
+                    dispersion,
+                    seed=visitInfo.id,
+                    DistortionClass=DistortionClass,
+                )
+                reserved = results.reserved
+                detectorMap = self.makeDetectorMap(base, bbox, results.distortion, visitInfo, metadata)
+                numParameters = results.numParameters
+                if self.config.doSlitOffsets:
+                    numSlitOffsetIterations = (
+                        self.config.slitOffsetIterations
+                        if correctionIteration == 0
+                        else self.config.correctionSlitOffsetIterations
+                    )
+                    for _ in range(numSlitOffsetIterations):
+                        offsets = self.measureSlitOffsets(detectorMap, lines, results.selection, weights)
+                    numParameters += offsets.numParameters
+                if not self.updateTraceWavelengths(lines, detectorMap):
+                    break
+
+            if correctionIteration == numCorrectionIterations:
                 break
+            increment = self.fitDetectorCorrection(lines, detectorMap, results.selection)
+            if increment is None:
+                break
+            correction = addBSplineDistortions(correction, increment)
+            base = self.setDetectorDistortions(base, [correction])
+            if self.config.doSlitOffsets:
+                # Start from the slit offsets we've measured, so that the outlier rejection in the next fit
+                # isn't dominated by the slit offsets, and the slit offsets need less refinement.
+                base.setSlitOffsets(detectorMap.getSpatialOffsets(), detectorMap.getSpectralOffsets())
 
+        if correction is not None:
+            # The detector correction applies only to x. It is regularized, so this overestimates the
+            # effective number of parameters.
+            numParameters = (numParameters/2 + correction.getNumParameters(), numParameters/2)
         results = self.measureQuality(lines, detectorMap, results.selection, numParameters)
         results.detectorMap = detectorMap
         results.reserved = reserved
@@ -529,6 +588,77 @@ class FitDetectorMapTask(Task):
         detector = DetectorModel(jeg.getBBox())
         return OpticalModelDetectorMap(slit, optics, detector, jeg.getVisitInfo(), jeg.getMetadata())
 
+    def fitDetectorCorrection(
+        self, lines: ArcLineSet, detectorMap: OpticalModelDetectorMap, selection: np.ndarray
+    ) -> Optional[Distortion]:
+        """Fit an (incremental) empirical correction for detector effects
+
+        The correction is fit to the residuals in x of the trace measurements
+        used in the fit.
+
+        Parameters
+        ----------
+        lines : `pfs.drp.stella.ArcLineSet`
+            Line measurements.
+        detectorMap : `pfs.drp.stella.OpticalModelDetectorMap`
+            Current detectorMap.
+        selection : `numpy.ndarray` of `bool`
+            Which measurements were used in the fit.
+
+        Returns
+        -------
+        correction : `pfs.drp.stella.BSplineDistortion` or `None`
+            Correction to add to the current correction, or `None` if there are
+            no trace measurements.
+        """
+        isTrace = selection & (lines.description == "Trace")
+        if not np.any(isTrace):
+            self.log.warning("No trace measurements with which to fit the detector correction")
+            return None
+        fiberId = lines.fiberId[isTrace]
+        xx = lines.x[isTrace].astype(float)
+        yy = lines.y[isTrace].astype(float)
+        dx = xx - detectorMap.getXCenter(fiberId, yy)
+        correction = self.detectorCorrection.run(
+            detectorMap.bbox, detectorMap.detectorModel.getIsDivided(), fiberId, xx, yy, dx
+        )
+        values = correction(xx, yy)[:, 0]
+        self.log.info(
+            "Fit detector correction from %d traces: rms %f, max %f pixels",
+            isTrace.sum(), np.sqrt(np.mean(values**2)), np.max(np.abs(values)),
+        )
+        return correction
+
+    def setDetectorDistortions(
+        self, detectorMap: OpticalModelDetectorMap, distortions: list[Distortion]
+    ) -> OpticalModelDetectorMap:
+        """Return a copy of the detectorMap with different detector distortions
+
+        Parameters
+        ----------
+        detectorMap : `pfs.drp.stella.OpticalModelDetectorMap`
+            DetectorMap to copy.
+        distortions : `list` of `pfs.drp.stella.Distortion`
+            Distortions to apply in the detector model.
+
+        Returns
+        -------
+        detectorMap : `pfs.drp.stella.OpticalModelDetectorMap`
+            Copy of the detectorMap, with the new detector distortions.
+        """
+        model = detectorMap.detectorModel
+        if model.getIsDivided():
+            detector = DetectorModel(model.getBBox(), model.getRightCcd(), distortions)
+        else:
+            detector = DetectorModel(model.getBBox(), distortions)
+        return OpticalModelDetectorMap(
+            detectorMap.slitModel.copy(),
+            detectorMap.opticsModel.copy(),
+            detector,
+            detectorMap.visitInfo,
+            detectorMap.metadata,
+        )
+
     def getDistortionClass(self, arm: str) -> Type:
         """Return the class to use for the distortion
 
@@ -554,6 +684,9 @@ class FitDetectorMapTask(Task):
     ) -> DetectorMap:
         """Make a DetectorMap from a base and distortion
 
+        The detector distortions (e.g., the detector correction) of the base are
+        carried over to the new detectorMap.
+
         Parameters
         ----------
         base : `pfs.drp.stella.OpticalModelDetectorMap`
@@ -571,17 +704,39 @@ class FitDetectorMapTask(Task):
             DetectorMap with distortion applied.
         """
         slit = base.slitModel.copy()
+        # Detector distortions (e.g., the detector correction) are carried over from the base
+        detectorDistortions = [dd.clone() for dd in base.detectorModel.getDistortions()]
         if isinstance(distortion, MosaicPolynomialDistortion):
-            rightCcd = distortion.getAffine()
+            # The MosaicPolynomialDistortion evaluates its affine transform
+            # on positions normalized by the distortion range (the base
+            # bbox, which includes the chip gap), but the DetectorModel
+            # normalizes by the detector bbox. Re-express the affine
+            # transform in the DetectorModel's normalization.
+            fitRange = distortion.getRange()
+            fitOffset = Point2D(fitRange.getCenterX(), fitRange.getCenterY())
+            fitScale = Extent2D(2.0/fitRange.getWidth(), 2.0/fitRange.getHeight())
+            detOffset = Point2D(0.5*(bbox.getMinX() + bbox.getMaxX()), 0.5*(bbox.getMinY() + bbox.getMaxY()))
+            detScale = Extent2D(2.0/(bbox.getMaxX() - bbox.getMinX()), 2.0/(bbox.getMaxY() - bbox.getMinY()))
+            # Transform from DetectorModel normalization to fit normalization
+            renormalize = AffineTransform(
+                LinearTransform.makeScaling(
+                    fitScale.getX()/detScale.getX(), fitScale.getY()/detScale.getY()
+                ),
+                Extent2D(
+                    fitScale.getX()*(detOffset.getX() - fitOffset.getX()),
+                    fitScale.getY()*(detOffset.getY() - fitOffset.getY()),
+                ),
+            )
+            rightCcd = distortion.getAffine()*renormalize
             distortion = PolynomialDistortion(
                 distortion.getOrder(),
                 distortion.getRange(),
                 distortion.getXCoefficients(),
                 distortion.getYCoefficients(),
             )
-            detector = DetectorModel(bbox, rightCcd)
+            detector = DetectorModel(bbox, rightCcd, detectorDistortions)
         elif isinstance(distortion, PolynomialDistortion):
-            detector = DetectorModel(bbox)
+            detector = DetectorModel(bbox, detectorDistortions)
         else:
             raise RuntimeError(f"Unknown distortion type: {distortion}")
         optics = OpticsModel(
@@ -621,8 +776,6 @@ class FitDetectorMapTask(Task):
         self.log.debug("%d good lines after line status (%s)", good.sum(), getCounts())
         good &= np.isfinite(lines.x) & np.isfinite(lines.y)
         good &= np.isfinite(lines.xErr) & np.isfinite(lines.yErr)
-        if hasattr(lines, "slope"):
-            good &= np.isfinite(lines.slope) | ~isTrace
         self.log.debug("%d good lines after finite positions (%s)", good.sum(), getCounts())
         if self.config.minSignalToNoise > 0:
             good &= np.isfinite(lines.flux) & np.isfinite(lines.fluxErr)
@@ -644,6 +797,95 @@ class FitDetectorMapTask(Task):
             self.log.debug("%d good lines after %.2f nm exclusion zone (%s)",
                            good.sum(), exclusionRadius, getCounts())
         return good
+
+    def calculateSlitPositions(
+        self,
+        detectorMap: DetectorMap,
+        lines: ArcLineSet,
+    ) -> Struct:
+        """Calculate the positions in the preslit frame for each measurement
+
+        The "preslit" frame is the slit frame before applying the slit offsets,
+        in units of pixels. It is useful for measuring the slit offsets and any
+        distortion in the slit frame.
+
+        Parameters
+        ----------
+        detectorMap : `pfs.drp.stella.DetectorMap`
+            DetectorMap to use for calculating residuals.
+        lines : `ArcLineSet`
+            Arc line measurements.
+
+        Returns
+        -------
+        xiModel, etaModel : `numpy.ndarray` of `float`
+            Expected position in the preslit frame (pixels).
+        xiMeas, etaMeas : `numpy.ndarray` of `float`
+            Measured position in the preslit frame (pixels).
+        """
+        numLines = len(lines)
+        xiModel = np.full(numLines, np.nan, dtype=float)
+        etaModel = np.full(numLines, np.nan, dtype=float)
+        xiMeas = np.full(numLines, np.nan, dtype=float)
+        etaMeas = np.full(numLines, np.nan, dtype=float)
+
+        isTrace = lines.description == "Trace"
+        isLine = ~isTrace
+
+        # We don't apply any slit distortions, since we're going to fit those.
+        # This prevents us from applying distortion on top of distortions
+        # It also ensures that the fiberPitch is positive, which is important for fitting the distortions.
+        dummy = OpticalModelDetectorMap(
+            detectorMap.slitModel.withoutDistortion(),
+            detectorMap.opticsModel.copy(),
+            detectorMap.detectorModel.copy(),
+        )
+
+        if np.any(isLine):
+            modelSlit = dummy.slitModel.spectrographToPreSlit(
+                lines.fiberId[isLine], lines.wavelength[isLine]
+            )
+            measSlit = dummy.slitModel.slitToPreSlit(
+                dummy.opticsModel.detectorToSlit(
+                    dummy.detectorModel.pixelsToDetector(lines.x[isLine], lines.y[isLine])
+                )
+            )
+
+            xiMeas[isLine] = measSlit[:, 0]
+            etaMeas[isLine] = measSlit[:, 1]
+            xiModel[isLine] = modelSlit[:, 0]
+            etaModel[isLine] = modelSlit[:, 1]
+
+        if np.any(isTrace):
+            # We need to calculate the position of the trace in pre-slit coordinates
+            # but we don't have a wavelength for it. We have splines for each fiber
+            # that we can use to calculate the model pre-slit x position.
+            for ff in np.unique(lines.fiberId[isTrace]):
+                select = (lines.fiberId == ff) & isTrace
+                if not np.any(select):
+                    continue
+                xiSpline = dummy.getSpline(
+                    ff,
+                    OpticalModelDetectorMap.Coordinate.DETECTOR_Y,
+                    OpticalModelDetectorMap.Coordinate.PRESLIT_XI,
+                )
+                etaSpline = dummy.getSpline(
+                    ff,
+                    OpticalModelDetectorMap.Coordinate.DETECTOR_Y,
+                    OpticalModelDetectorMap.Coordinate.PRESLIT_ETA,
+                )
+                measSlit = dummy.slitModel.slitToPreSlit(
+                    dummy.opticsModel.detectorToSlit(
+                        dummy.detectorModel.pixelsToDetector(lines.x[select], lines.y[select])
+                    )
+                )
+
+                xiModel[select] = xiSpline(lines.y[select].astype(float))
+                etaModel[select] = etaSpline(lines.y[select].astype(float))
+                xiMeas[select] = measSlit[:, 0]
+                etaMeas[select] = measSlit[:, 1]
+
+        return Struct(xiModel=xiModel, etaModel=etaModel, xiMeas=xiMeas, etaMeas=etaMeas)
 
     def initializeSlitOffsets(
         self,
@@ -672,16 +914,8 @@ class FitDetectorMapTask(Task):
         select = self.getGoodLines(lines, dispersion)
         select &= lines.description != "Trace"
 
-        modelSlit = detectorMap.slitModel.spectrographToPreSlit(
-            lines.fiberId[select], lines.wavelength[select]
-        )
-        measSlit = detectorMap.slitModel.slitToPreSlit(
-            detectorMap.opticsModel.detectorToSlit(
-                detectorMap.detectorModel.pixelsToDetector(lines.x[select], lines.y[select])
-            )
-        )
-
-        spectralResidual = measSlit[:, 1] - modelSlit[:, 1]
+        positions = self.calculateSlitPositions(detectorMap, lines[select])
+        spectralResidual = positions.etaMeas - positions.etaModel
 
         spatial = 0.0  # This works better than the median spatial residual
         spectral = np.median(spectralResidual)
@@ -738,15 +972,26 @@ class FitDetectorMapTask(Task):
         notTrace = ~isTrace
 
         # Predicted pixel positions
-        model = detectorMap.findPoint(lines.fiberId, lines.wavelength)
+        model = np.full((len(lines), 2), np.nan, dtype=float)
+        model[notTrace] = detectorMap.findPoint(lines.fiberId[notTrace], lines.wavelength[notTrace])
+        model[isTrace, 0] = detectorMap.getXCenter(lines.fiberId[isTrace], lines.y[isTrace])
 
         # Calculate scale of slit offsets in the slit coordinates, for converting measurements to slit offsets
         offsetDetectorMap = detectorMap.clone()
         offsetDetectorMap.applySlitOffset(1.0, 0.0)
-        xModelOffset = offsetDetectorMap.findPoint(lines.fiberId, lines.wavelength)
+        xModelOffset = np.full((len(lines), 2), np.nan, dtype=float)
+        xModelOffset[notTrace] = offsetDetectorMap.findPoint(
+            lines.fiberId[notTrace], lines.wavelength[notTrace]
+        )
+        # Traces are modeled at their measured row, rather than at their (approximate) wavelength
+        xModelOffset[isTrace, 0] = offsetDetectorMap.getXCenter(lines.fiberId[isTrace], lines.y[isTrace])
         offsetDetectorMap = detectorMap.clone()
         offsetDetectorMap.applySlitOffset(0.0, 1.0)
-        yModelOffset = offsetDetectorMap.findPoint(lines.fiberId, lines.wavelength)
+        # Traces have no spectral model (it's NaN), so their spectral scale is irrelevant
+        yModelOffset = np.full((len(lines), 2), np.nan, dtype=float)
+        yModelOffset[notTrace] = offsetDetectorMap.findPoint(
+            lines.fiberId[notTrace], lines.wavelength[notTrace]
+        )
 
         # spatialScale,spectralScale are in units of pixels per slit offset
         spatialScale = xModelOffset[:, 0] - model[:, 0]
@@ -760,10 +1005,23 @@ class FitDetectorMapTask(Task):
 
         fit = np.full((len(lines), 2), np.nan, dtype=float)
 
-        use = select & np.isfinite(dx) & np.isfinite(dy) & np.isfinite(xErr) & np.isfinite(yErr)
+        def getUsable(subset: np.ndarray | slice) -> np.ndarray:
+            """Return which measurements are usable
+
+            Traces have no spectral position, so we only require the spatial
+            measurement for them.
+            """
+            spatialOk = np.isfinite(dx[subset]) & np.isfinite(xErr[subset])
+            spectralOk = np.isfinite(dy[subset]) & np.isfinite(yErr[subset])
+            return spatialOk & (spectralOk | isTrace[subset])
+
+        use = select & getUsable(slice(None))
 
         spatial = np.zeros(numFibers, dtype=float)
         spectral = np.zeros(numFibers, dtype=float)
+
+        # Indices for each fiber; much faster than using a boolean mask over all lines for each fiber
+        fiberIndices = getGroupIndices(fiberId)
 
         noMeasurements = set()
         for ii, ff in enumerate(detectorMap.getFiberId()):
@@ -776,20 +1034,20 @@ class FitDetectorMapTask(Task):
                 # this method is merely refining the offsets, and the forced offsets shouldn't be refined.
                 continue
 
-            thisFiber = fiberId == ff
-
-            if not np.any(thisFiber):
+            thisFiber = fiberIndices.get(int(ff))  # indices of this fiber's measurements
+            if thisFiber is None:
                 self.log.debug("No measurements for fiberId=%d", ff)
                 noMeasurements.add(ff)
                 continue
 
-            # If all measurements were rejected in previous fits, restore all measurements, just for this.
-            if not np.any(use & thisFiber & notTrace):
-                use[thisFiber] = np.isfinite(dx[thisFiber]) & np.isfinite(dy[thisFiber])
-                use[thisFiber] &= np.isfinite(xErr[thisFiber]) & np.isfinite(yErr[thisFiber])
+            # If all lines were rejected in previous fits, restore all lines, just for this. Traces are left
+            # alone: they don't constrain the spectral offset.
+            if not np.any(use[thisFiber] & notTrace[thisFiber]):
+                restore = thisFiber[notTrace[thisFiber]]
+                use[restore] = getUsable(restore)
 
-            choose = use & thisFiber
-            numChoose = choose.sum()
+            choose = thisFiber[use[thisFiber]]  # indices of this fiber's measurements to use
+            numChoose = choose.size
 
             chooseFiber = np.ones(numChoose, dtype=bool)
             notTraceFiber = notTrace[choose]
@@ -820,7 +1078,7 @@ class FitDetectorMapTask(Task):
                 fitFiber[:, 0] = modelFiber[:, 0] + spatialFiber*spatialScaleFiber
                 fitFiber[:, 1] = modelFiber[:, 1] + spectralFiber*spectralScaleFiber
 
-                result = calculateFitStatistics(fitFiber, linesFiber, chooseFiber, 2)
+                result = calculateFitStatistics(fitFiber, linesFiber, chooseFiber, 2, isTrace=~notTraceFiber)
                 newChooseFiber = chooseFiber & self.rejectOutliers(result, linesFiber.xErr, linesFiber.yErr)
 
                 if np.all(newChooseFiber == chooseFiber):
@@ -862,16 +1120,20 @@ class FitDetectorMapTask(Task):
             for ff, spatialFiber, spectralFiber in zip(
                 detectorMap.fiberId[badFibers], spatial[badFibers], spectral[badFibers]
             ):
-                choose = lines.fiberId == ff
+                choose = fiberIndices.get(int(ff))
+                if choose is None:
+                    continue
                 fit[choose, 0] = model[choose, 0] + spatialFiber*spatialScale[choose]
                 fit[choose, 1] = model[choose, 1] + spectralFiber*spectralScale[choose]
 
-        result = calculateFitStatistics(fit, lines, use, 2*(numFibers - len(noMeasurements)))
+        result = calculateFitStatistics(
+            fit, lines, use, 2*(numFibers - len(noMeasurements)), isTrace=isTrace
+        )
         self.log.info(
             "Slit offsets measurement: chi2=%f dof=%d xRMS=%f yRMS=%f xSoften=%f ySoften=%f "
             "from %d/%d lines (%s)",
             result.chi2, result.dof, result.xRms, result.yRms, result.xSoften, result.ySoften,
-            use.sum(), select.sum(), getDescriptionCounts(lines.description, select)
+            use.sum(), select.sum(), getDescriptionCounts(lines.description, use)
         )
 
         self.log.debug("Median slit offset changes: %f,%f", np.median(spatial), np.median(spectral))
@@ -963,16 +1225,28 @@ class FitDetectorMapTask(Task):
         isLine = ~isTrace
         points = np.full((len(lines), 2), np.nan, dtype=float)
         points[isLine] = base.findPoint(lines.fiberId[isLine], lines.wavelength[isLine])
-        points[:, 0][isTrace] = base.getXCenter(lines.fiberId[isTrace], lines.y[isTrace])
-        points[:, 1][isTrace] = lines.y[isTrace]
+        # Traces are evaluated at their wavelength, not their row: the fitted distortion moves a trace
+        # along itself (in y) as well as across (in x), so the same row in the base and in the final
+        # detectorMap don't correspond. Only the x position of a trace is used in the fit.
+        traceIndex = np.flatnonzero(isTrace)
+        hasWavelength = np.isfinite(lines.wavelength[traceIndex])
+        withWavelength = traceIndex[hasWavelength]
+        withoutWavelength = traceIndex[~hasWavelength]
+        if withWavelength.size > 0:
+            points[withWavelength] = base.findPoint(
+                lines.fiberId[withWavelength], lines.wavelength[withWavelength]
+            )
+        if withoutWavelength.size > 0:
+            points[withoutWavelength, 0] = base.getXCenter(
+                lines.fiberId[withoutWavelength], lines.y[withoutWavelength]
+            )
+            points[withoutWavelength, 1] = lines.y[withoutWavelength]
         xx = lines.x
         yy = lines.y
 
         # Measurement minus model: our fitted distortions get added to the model
         dx = xx - points[:, 0]
         dy = yy - points[:, 1]
-
-        slope = base.getSlope(lines.fiberId, lines.y, isTrace)  # inverse slope, dx/dy
 
         if self.debugInfo.baseResiduals:
             import matplotlib.pyplot as plt
@@ -1036,7 +1310,6 @@ class FitDetectorMapTask(Task):
             y=dy,
             xOrig=xx,
             yOrig=yy,
-            slope=slope,
             xBase=points[:, 0],
             yBase=points[:, 1],
             xErr=lines.xErr,
@@ -1082,10 +1355,11 @@ class FitDetectorMapTask(Task):
         The statistics of the final fit and of the reserved lines are recorded
         in the task metadata as ``fit*`` and ``reserved*``
         (`recordFitStatistics`), with ``fitNumAvailable``, the number of good
-        lines that were not reserved. The RMS that the reserved-lines log
-        message reports is ``reservedXRobustRms``, ``reservedYRobustRms``;
-        ``reservedDof`` subtracts the parameters of a model that was not fit to
-        those lines. A later failure (e.g., in a following trace iteration)
+        lines that were not reserved, and ``reservedNumAvailable``, the number
+        of reserved lines (before outlier rejection). The RMS that the
+        reserved-lines log message reports is ``reservedXRobustRms``,
+        ``reservedYRobustRms``; ``reservedDof`` subtracts no parameters, since
+        the model was not fit to those lines. A later failure (e.g., in a following trace iteration)
         leaves these in place: the ``final*`` keys of `measureQuality` mark a
         fit that completed.
 
@@ -1148,15 +1422,17 @@ class FitDetectorMapTask(Task):
         # Errors used in rejection
         xErr = np.hypot(lines.xErr, self.config.soften)
         yErr = np.hypot(lines.yErr, self.config.soften)
-        rejection = self.config.rejection
 
         used = good & ~reserved
         result = None
+        resultUsed = None  # Selection with which the current result was fit
+        fiberIndices = getGroupIndices(lines.fiberId) if self.config.doSlitOffsets else None
         if self.debugInfo.residuals:
             self.plotResiduals(lines, lines.x, lines.y, used, reserved, dispersion)
 
         for ii in range(self.config.iterations):
-            result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass)
+            result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass, isLine=isLine)
+            resultUsed = used.copy()
             self.log.debug(
                 "Fit iteration %d: chi2=%f dof=%d xRMS=%f yRMS=%f (%f nm) from %d/%d lines",
                 ii, result.chi2, result.dof, result.xRms, result.yRms, result.yRms*dispersion, used.sum(),
@@ -1168,25 +1444,31 @@ class FitDetectorMapTask(Task):
             if self.debugInfo.residuals:
                 self.plotResiduals(lines, result.xResid, result.yResid, used, reserved, dispersion)
             with np.errstate(invalid="ignore"):
-                newUsed = used.copy()
-                if self.config.doSlitOffsets:
-                    # There may be fiber-specific offsets, so do rejection for individual fibers
-                    for fiberId in set(lines.fiberId[used]):
-                        choose = used & (lines.fiberId == fiberId)
-                        yChoose = choose & isLine
-                        if not np.any(choose):
-                            continue
-                        dx = np.median(result.xResid[choose])
-                        newUsed[choose] &= np.abs((result.xResid[choose] - dx)/xErr[choose]) < rejection
-                        if not np.any(yChoose):
-                            continue
-                        dy = np.median(result.yResid[yChoose])
-                        newUsed[choose] &= np.abs((result.yResid[choose] - dy)/yErr[choose]) < rejection
-                else:
-                    keep = self.rejectOutliers(result, xErr, yErr)
-                    if self.config.doRejectBadLines:
-                        keep &= self.rejectBadLines(result, lines)
-                    newUsed &= keep
+                stats = self.getRejectionStatistics(result, lines, used, isLine, fiberIndices)
+                if self.config.doRejectBadLines:
+                    # A bad line with high signal-to-noise can drag the fit, causing the outlier rejection to
+                    # reject the good lines instead. So we reject bad lines and refit before rejecting
+                    # outliers. Bad lines may only become apparent in later iterations (once the outliers
+                    # have been rejected), so we test for them in every iteration. But the drag is worst in
+                    # the first iteration, so we only refit there; in later iterations, the bad lines are
+                    # simply excluded from the next fit, which saves refitting.
+                    keepLines = self.rejectBadLines(stats, lines)
+                    rejectedBad = np.any(used & ~keepLines)
+                    used &= keepLines
+                    reserved &= keepLines
+                    if rejectedBad and ii == 0:
+                        result = self.fitModel(
+                            bbox, lines, used, weights, DistortionClass=DistortionClass, isLine=isLine
+                        )
+                        resultUsed = used.copy()
+                        self.log.debug(
+                            "Fit iteration %d after rejecting bad lines: chi2=%f dof=%d xRMS=%f yRMS=%f "
+                            "(%f nm) from %d/%d lines",
+                            ii, result.chi2, result.dof, result.xRms, result.yRms, result.yRms*dispersion,
+                            used.sum(), numGood - numReserved
+                        )
+                        stats = self.getRejectionStatistics(result, lines, used, isLine, fiberIndices)
+                newUsed = used & self.rejectOutliers(stats, xErr, yErr)
 
             self.log.debug("Rejecting %d/%d lines in iteration %d", used.sum() - newUsed.sum(),
                            used.sum(), ii)
@@ -1195,7 +1477,9 @@ class FitDetectorMapTask(Task):
                 break
             used = newUsed
 
-        result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass)
+        if resultUsed is None or not np.array_equal(used, resultUsed):
+            result = self.fitModel(bbox, lines, used, weights, DistortionClass=DistortionClass, isLine=isLine)
+        # Otherwise, the selection hasn't changed since the last fit, so refitting would give the same result
         self.log.info("Final fit: "
                       "chi2=%f dof=%d xRMS=%f yRMS=%f (%f nm) xSoften=%f ySoften=%f from %d/%d lines (%s)",
                       result.chi2, result.dof, result.xRms, result.yRms, result.yRms*dispersion,
@@ -1203,47 +1487,26 @@ class FitDetectorMapTask(Task):
                       getDescriptionCounts(lines.description, used))
         recordFitStatistics(self.metadata, "fit", result)
         self.metadata["fitNumAvailable"] = int(numGood - numReserved)
-        fit = self.evaluateModel(result.distortion, lines.xBase, lines.yBase, lines.slope, isLine)
+        fit = self.evaluateModel(result.distortion, lines.xBase, lines.yBase, isLine)
         soften = (self.config.soften, self.config.soften)
+        # Apply the same outlier rejection to the reserved lines as was applied to the lines used in the
+        # fit, so the statistics are comparable. The reserved lines weren't used in the fit, so there are
+        # no parameters to subtract from the degrees of freedom.
+        with np.errstate(invalid="ignore"):
+            stats = self.getRejectionStatistics(result, lines, used, isLine, fiberIndices)
+            reservedKeep = reserved & self.rejectOutliers(stats, xErr, yErr)
         reservedStats = calculateFitStatistics(
-            fit, lines, reserved, result.distortion.getNumParameters(), soften, distortion=result.distortion
+            fit, lines, reservedKeep, 0, soften, isTrace=~isLine, distortion=result.distortion
         )
         self.log.info("Fit quality from reserved lines: "
-                      "chi2=%f xRMS=%f yRMS=%f (%f nm) xSoften=%f ySoften=%f from %d lines (%.1f%%) (%s)",
+                      "chi2=%f xRMS=%f yRMS=%f (%f nm) xSoften=%f ySoften=%f from %d/%d lines (%.1f%%) (%s)",
                       reservedStats.chi2, reservedStats.xRobustRms, reservedStats.yRobustRms,
                       reservedStats.yRobustRms*dispersion, reservedStats.xSoften, reservedStats.ySoften,
-                      reserved.sum(), reserved.sum()/numGood*100,
-                      getDescriptionCounts(lines.description, reserved))
+                      reservedKeep.sum(), reserved.sum(), reserved.sum()/numGood*100,
+                      getDescriptionCounts(lines.description, reservedKeep))
         recordFitStatistics(self.metadata, "reserved", reservedStats)
+        self.metadata["reservedNumAvailable"] = int(reserved.sum())
         self.log.debug("    Final fit model: %s", result.distortion)
-
-        if False:
-            soften = (result.xSoften, result.ySoften)
-            if not np.all(np.isfinite(soften)):
-                self.log.warn("Non-finite softening, probably a bad fit")
-            else:
-                result = self.fitModel(bbox, lines, used, weights, soften, DistortionClass=DistortionClass)
-                self.log.info(
-                    "Softened fit: "
-                    "chi2=%f dof=%d xRMS=%f yRMS=%f (%f nm) xSoften=%f ySoften=%f from %d lines (%s)",
-                    result.chi2, result.dof, result.xRms, result.yRms, result.yRms*dispersion,
-                    result.xSoften, result.ySoften, used.sum(),
-                    getDescriptionCounts(lines.description, used),
-                )
-
-            reservedStats = calculateFitStatistics(
-                fit, lines, reserved, result.distortion.getNumParameters(), soften,
-                distortion=result.distortion
-            )
-            self.log.info(
-                "Softened fit quality from reserved lines: "
-                "chi2=%f xRMS=%f yRMS=%f (%f nm) xSoften=%f ySoften=%f from %d lines (%s)",
-                reservedStats.chi2, reservedStats.xRobustRms, reservedStats.yRobustRms,
-                reservedStats.yRobustRms*dispersion, reservedStats.xSoften, reservedStats.ySoften,
-                reserved.sum(), getDescriptionCounts(lines.description, reserved),
-            )
-            self.log.debug("    Softened fit model: %s", result.distortion)
-
         result.reserved = reserved
         if self.debugInfo.plot:
             self.plotModel(lines, used, result)
@@ -1253,7 +1516,7 @@ class FitDetectorMapTask(Task):
             self.plotResiduals(lines, result.xResid, result.yResid, used, reserved, dispersion)
         return result
 
-    def fitModel(self, bbox, lines, select, weights, soften=None, DistortionClass=None):
+    def fitModel(self, bbox, lines, select, weights, soften=None, DistortionClass=None, isLine=None):
         """Fit a model to the arc lines
 
         Parameters
@@ -1274,6 +1537,10 @@ class FitDetectorMapTask(Task):
         DistortionClass : subclass of `pfs.drp.stella.Distortion`
             Class to use for distortion. If ``None``, uses
             `MosaicPolynomialDistortion`.
+        isLine : `numpy.ndarray` of `bool`, optional
+            Which of the ``lines`` are lines (rather than traces). Calculated
+            from the ``lines`` if not provided; providing it avoids an
+            expensive string comparison.
 
         Returns
         -------
@@ -1295,7 +1562,8 @@ class FitDetectorMapTask(Task):
         """
         if not np.any(select):
             raise FittingError("No selected lines to fit")
-        numWavelengths = len(set(lines.wavelength[select]))
+        # Equivalent to len(set(...)), but much faster
+        numWavelengths = len(np.unique(lines.wavelength[select], equal_nan=False))
         if numWavelengths < self.config.minNumWavelengths:
             raise FittingError(f"Insufficient discrete wavelengths ({numWavelengths} vs "
                                f"{self.config.minNumWavelengths} required)")
@@ -1304,25 +1572,41 @@ class FitDetectorMapTask(Task):
         if soften is None:
             soften = (self.config.soften, self.config.soften)
         xSoften, ySoften = soften
+        if isLine is None:
+            isLine = lines.description != "Trace"
 
         xx = lines.x[select].astype(float)
         yy = lines.y[select].astype(float)
         xBase = lines.xBase[select]
         yBase = lines.yBase[select]
-        slope = lines.slope[select]
         with np.errstate(invalid="ignore", divide="ignore"):
             xErr = np.hypot(lines.xErr[select].astype(float), xSoften)/weights[select]
-            yErr = np.where(lines.description[select] == "Trace", np.inf,
+            yErr = np.where(~isLine[select], np.inf,
                             np.hypot(lines.yErr[select].astype(float), ySoften)/weights[select])
 
-        isLine = lines.description != "Trace"
-        distortion = self.fitModelImpl(
-            Box2D(bbox), xBase, yBase, xx, yy, xErr, yErr, slope, isLine[select], DistortionClass
-        )
-        fit = self.evaluateModel(distortion, lines.xBase, lines.yBase, lines.slope, isLine)
+        # The correction for applying the right CCD affine transform at the
+        # distorted position depends on the solution, so we iterate.
+        correction = np.zeros((xx.size, 2), dtype=float)
+        numIterations = max(self.config.mosaicIterations, 1)
+        for iteration in range(numIterations):
+            distortion = self.fitModelImpl(
+                Box2D(bbox),
+                xBase,
+                yBase,
+                xx - correction[:, 0],
+                yy - correction[:, 1],
+                xErr,
+                yErr,
+                isLine[select],
+                DistortionClass,
+            )
+            if not isinstance(distortion, MosaicPolynomialDistortion) or iteration == numIterations - 1:
+                break  # Correction not needed
+            correction = self.calculateMosaicCorrection(distortion, xBase, yBase)
+        fit = self.evaluateModel(distortion, lines.xBase, lines.yBase, isLine)
 
         return calculateFitStatistics(
-            fit, lines, select, distortion.getNumParameters(), soften, True, distortion=distortion
+            fit, lines, select, distortion.getNumParameters(), soften, isTrace=~isLine, distortion=distortion
         )
 
     def fitModelImpl(
@@ -1334,7 +1618,6 @@ class FitDetectorMapTask(Task):
         yMeas: np.ndarray,
         xErr: np.ndarray,
         yErr: np.ndarray,
-        slope: np.ndarray,
         isLine: np.ndarray,
         DistortionClass: Type[Distortion],
     ) -> Distortion:
@@ -1353,11 +1636,9 @@ class FitDetectorMapTask(Task):
             Measured position for each line (pixels).
         xErr, yErr : `numpy.ndarray` of `float`
             Error in measured position for each line (pixels).
-        slope : `numpy.ndarray` of `float`
-            (Inverse) slope of trace (dx/dy; pixels per pixel). Only set for
-            lines where ``isLine`` is `False`.
         isLine : `numpy.ndarray` of `bool`
-            Is this point a line? Otherwise, it's a trace.
+            Is this point a line? Otherwise, it's a trace, which has no
+            spectral measurement.
         DistortionClass : subclass of `pfs.drp.stella.Distortion`
             Class to use for distortion.
 
@@ -1376,7 +1657,6 @@ class FitDetectorMapTask(Task):
             xErr,
             yErr,
             isLine,
-            slope,
             self.config.lsqThreshold,
             self.config.forced or None,
             self.config.parameters or None,
@@ -1387,15 +1667,9 @@ class FitDetectorMapTask(Task):
         distortion: Distortion,
         xBase: np.ndarray,
         yBase: np.ndarray,
-        slope: np.ndarray,
         isLine: np.ndarray,
     ) -> np.ndarray:
         """Evaluate the distortion model
-
-        When fitting distortions, the trace positions are calculated with a
-        guessed wavelength, so the model spectral distortion needs to be
-        converted into spatial distortion, which requires that the ``lines``
-        includes a ``slope`` field.
 
         Parameters
         ----------
@@ -1403,11 +1677,10 @@ class FitDetectorMapTask(Task):
             Distortion model to evaluate.
         xBase, yBase : `numpy.ndarray` of `float`
             Base position for each line (pixels).
-        slope : `numpy.ndarray` of `float`
-            (Inverse) slope of trace (dx/dy; pixels per pixel). Only set for
-            lines where ``isLine`` is `False`.
         isLine : `numpy.ndarray` of `bool`
-            Is this point a line? Otherwise, it's a trace.
+            Is this point a line? Otherwise, it's a trace, which has no
+            spectral measurement (its spectral residual is zero by
+            construction), so the spectral model is set to zero.
 
         Returns
         -------
@@ -1415,20 +1688,56 @@ class FitDetectorMapTask(Task):
             Fitted position for each line (pixels).
         """
         fit = distortion(xBase, yBase)
-
-        if not np.all(isLine):
-            # If dy from the distortion model is positive, the observed position of
-            # a line with the corresponding wavelength would be at larger y. That
-            # means that the wavelength we're using for the trace sample is smaller
-            # than what it should be. That means that the magnitude of the dx should
-            # be smaller. Hence we subtract the correction.
-            isTrace = ~isLine
-            xModel = fit[:, 0]
-            yModel = fit[:, 1]
-            xModel[isTrace] -= slope[isTrace]*yModel[isTrace]
-            yModel[isTrace] = 0.0
-
+        fit += self.calculateMosaicCorrection(distortion, xBase, yBase)
+        fit[~isLine, 1] = 0.0
         return fit
+
+    def calculateMosaicCorrection(
+        self, distortion: Distortion, xBase: np.ndarray, yBase: np.ndarray
+    ) -> np.ndarray:
+        """Calculate the correction for the right CCD of a mosaic distortion
+
+        The `MosaicPolynomialDistortion` applies its affine transform for the
+        right CCD at the base position, but the `OpticalModelDetectorMap`
+        applies it (through the `DetectorModel`) at the distorted position.
+        The difference is the linear part of the affine transform applied to
+        the (normalized) polynomial distortion. This correction is to be added
+        to the `MosaicPolynomialDistortion` evaluation to get the position
+        produced by the `OpticalModelDetectorMap`.
+
+        Parameters
+        ----------
+        distortion : `Distortion`
+            Distortion model. The correction is zero unless this is a
+            `MosaicPolynomialDistortion`.
+        xBase, yBase : `numpy.ndarray` of `float`
+            Base position for each line (pixels).
+
+        Returns
+        -------
+        correction : `numpy.ndarray` of `float`, shape ``(N, 2)``
+            Correction to the distortion for each line (pixels).
+        """
+        correction = np.zeros((len(xBase), 2), dtype=float)
+        if not isinstance(distortion, MosaicPolynomialDistortion):
+            return correction
+        onRightCcd = distortion.getOnRightCcd(np.asarray(xBase, dtype=float))
+        if not np.any(onRightCcd):
+            return correction
+        poly = PolynomialDistortion(
+            distortion.getOrder(),
+            distortion.getRange(),
+            distortion.getXCoefficients(),
+            distortion.getYCoefficients(),
+        )
+        polyDistortion = poly(
+            np.asarray(xBase[onRightCcd], dtype=float), np.asarray(yBase[onRightCcd], dtype=float)
+        )
+        fitRange = distortion.getRange()
+        scale = np.array([2.0/fitRange.getWidth(), 2.0/fitRange.getHeight()])
+        linear = distortion.getAffine().getLinear().getMatrix()
+        correction[onRightCcd] = (polyDistortion*scale) @ linear.T
+        return correction
 
     def measureQuality(self, lines: ArcLineSet, detectorMap: DetectorMap, selection, numParameters) -> Struct:
         """Measure and log fit quality information
@@ -1450,8 +1759,8 @@ class FitDetectorMapTask(Task):
         selection : `numpy.ndarray` of `bool`
             Boolean array indicating which lines are good (not rejected during
             fit).
-        numParameters : `int`
-            Number of parameters in fitting.
+        numParameters : `int` or `tuple` (`float`, `float`)
+            Number of parameters in fitting: total, or for x and y separately.
 
         Returns
         -------
@@ -1467,7 +1776,7 @@ class FitDetectorMapTask(Task):
             Degrees of freedom.
         num : `int`
             Number of points selected.
-        numParameters : `int`
+        numParameters : `float`
             Number of parameters in fit.
         selection : `numpy.ndarray` of `bool`
             Selection used in calculating statistics.
@@ -1489,7 +1798,7 @@ class FitDetectorMapTask(Task):
             fitPosition[isTrace, 0] = detectorMap.getXCenter(lines.fiberId[isTrace], lines.y[isTrace])
             fitPosition[isTrace, 1] = np.nan
         results = calculateFitStatistics(
-            fitPosition, lines, selection, numParameters, detectorMap=detectorMap
+            fitPosition, lines, selection, numParameters, isTrace=isTrace, detectorMap=detectorMap
         )
         self.log.info("Final result: chi2=%f dof=%d xRMS=%f yRMS=%f xSoften=%f ySoften=%f from %d lines (%s)",
                       results.chi2, results.dof, results.xRms, results.yRms,
@@ -1501,7 +1810,7 @@ class FitDetectorMapTask(Task):
         speciesStats = []
         for descr in speciesNames:
             choose = selection & (lines.description == descr)
-            stats = calculateFitStatistics(fitPosition, lines, choose, 0)
+            stats = calculateFitStatistics(fitPosition, lines, choose, 0, isTrace=isTrace)
             self.log.info(
                 "Stats for %s: chi2=%f dof=%d xRMS=%f yRMS=%f xSoften=%f ySoften=%f from %d lines (%s)",
                 descr, stats.chi2, stats.dof, stats.xRms, stats.yRms,
@@ -1518,7 +1827,7 @@ class FitDetectorMapTask(Task):
         qaFiberStats = []
         for ff in qaFiberId:
             choose = selection & (lines.fiberId == ff)
-            stats = calculateFitStatistics(fitPosition, lines, choose, 0)
+            stats = calculateFitStatistics(fitPosition, lines, choose, 0, isTrace=isTrace)
             self.log.info("Stats for fiberId=%d: chi2=%f dof=%d xRMS=%f yRMS=%f xSoften=%f ySoften=%f "
                           "from %d lines (%s)",
                           ff, stats.chi2, stats.dof, stats.xRms, stats.yRms,
@@ -1533,7 +1842,7 @@ class FitDetectorMapTask(Task):
             for wl in sorted(set(lines.wavelength[good].tolist())):
                 choose = good & (lines.wavelength == wl)
                 description = ", ".join(set(lines.description[choose]))
-                stats = calculateFitStatistics(fitPosition, lines, choose, 0)
+                stats = calculateFitStatistics(fitPosition, lines, choose, 0, isTrace=isTrace)
                 self.log.info("Stats for wavelength=%f (%s): chi2=%f dof=%d xRMS=%f yRMS=%f "
                               "xSoften=%f ySoften=%f from %d fibers (%s)",
                               wl, description, stats.chi2, stats.dof, stats.xRms, stats.yRms,
@@ -1541,6 +1850,67 @@ class FitDetectorMapTask(Task):
                               getDescriptionCounts(lines.description, stats.selection))
 
         return results
+
+    def getRejectionStatistics(
+        self,
+        result: Struct,
+        lines: ArcLineSet,
+        used: np.ndarray,
+        isLine: np.ndarray,
+        fiberIndices: dict[int, np.ndarray] | None = None,
+    ) -> Struct:
+        """Get the fit statistics to use for rejection
+
+        If we're fitting slit offsets, there may be fiber-specific offsets, so
+        we remove those before applying rejection.
+
+        Parameters
+        ----------
+        result : `lsst.pipe.base.Struct`
+            Fit statistics; the output of ``calculateFitStatistics``.
+        lines : `pfs.drp.stella.ArcLineSet`
+            Arc line measurements.
+        used : `np.ndarray` of `bool`
+            Array indicating which lines were used in the fit.
+        isLine : `np.ndarray` of `bool`
+            Array indicating which measurements are of lines (as opposed to
+            traces).
+        fiberIndices : `dict` mapping `int` to `numpy.ndarray` of `int`
+            Indices of the ``lines`` for each fiberId (from
+            `getGroupIndices`). Calculated if not provided.
+
+        Returns
+        -------
+        stats : `lsst.pipe.base.Struct`
+            Fit statistics to use for rejection, with ``xResid``, ``yResid``,
+            ``isTrace``, ``selection``, ``xRobustRms`` and ``yRobustRms``.
+        """
+        if not self.config.doSlitOffsets:
+            return result
+        if fiberIndices is None:
+            fiberIndices = getGroupIndices(lines.fiberId)
+        xResid = result.xResid.copy()
+        yResid = result.yResid.copy()
+        for thisFiber in fiberIndices.values():
+            choose = thisFiber[used[thisFiber]]
+            if choose.size == 0:
+                continue
+            # Offsets are measured from the lines used in the fit, but applied to all lines of the fiber
+            # (e.g., so that the reserved lines can be treated the same way).
+            xResid[thisFiber] -= np.median(result.xResid[choose])
+            yChoose = choose[isLine[choose]]
+            if yChoose.size > 0:
+                yResid[thisFiber] -= np.median(result.yResid[yChoose])
+        xSelection = used & np.isfinite(xResid)
+        ySelection = xSelection & isLine & np.isfinite(yResid)
+        return Struct(
+            xResid=xResid,
+            yResid=yResid,
+            isTrace=result.isTrace,
+            selection=xSelection,
+            xRobustRms=robustRms(xResid[xSelection]) if np.any(xSelection) else np.nan,
+            yRobustRms=robustRms(yResid[ySelection]) if np.any(ySelection) else np.nan,
+        )
 
     def rejectOutliers(self, fitStats: Struct, xErr: np.ndarray, yErr: np.ndarray) -> np.ndarray:
         """Reject outliers from distortion fit
@@ -1563,9 +1933,14 @@ class FitDetectorMapTask(Task):
         yResid = np.abs(fitStats.yResid/np.hypot(yErr, ySoften))
         keep = (xResid < self.config.rejection) & ((yResid < self.config.rejection) | fitStats.isTrace)
         minKeepFrac = 1.0 - self.config.maxRejectionFrac
-        if keep.sum() < minKeepFrac*fitStats.selection.sum():
-            xResidLimit = np.percentile(xResid[fitStats.selection], minKeepFrac*100)
-            yResidLimit = np.percentile(yResid[fitStats.selection], minKeepFrac*100)
+        selection = fitStats.selection
+        if (keep & selection).sum() < minKeepFrac*selection.sum():
+            xResidLimit = np.percentile(xResid[selection], minKeepFrac*100)
+            # Traces have no spectral residual, so they don't contribute to the spectral limit
+            ySelection = selection & ~fitStats.isTrace & np.isfinite(yResid)
+            yResidLimit = (
+                np.percentile(yResid[ySelection], minKeepFrac*100) if np.any(ySelection) else np.inf
+            )
             keep = (xResid < xResidLimit) & ((yResid < yResidLimit) | fitStats.isTrace)
             self.log.debug(
                 "Standard rejection limit (%f) too severe; using %f, %f",
@@ -1578,16 +1953,23 @@ class FitDetectorMapTask(Task):
     def rejectBadLines(self, fitStats: Struct, lines: ArcLineSet) -> np.ndarray:
         """Reject bad lines from distortion fit
 
-        If a particular reference line has a mean spectral residual across all
-        fibers exceeding the spectral RMS, it is rejected for all fibers. This
-        can help rejecting bad entries in the line list that haven't been
-        manually flagged.
+        A reference line whose median spectral residual departs from the
+        consensus (median) of the other lines by more than the threshold is
+        rejected for all fibers. This rejects bad entries in the line list that
+        haven't been manually flagged (e.g., misidentifications and blends).
+
+        The comparison is with the other lines rather than the fit, since a bad
+        line with high signal-to-noise can drag the fit. The threshold is
+        ``rejection`` times the (MAD-based) scatter of the per-line medians, but
+        no less than ``badLineMinThreshold``. Only lines with at least
+        ``badLineMinNum`` measurements are tested; the remainder are left to the
+        standard outlier rejection.
 
         Parameters
         ----------
         fitStats : `lsst.pipe.base.Struct`
-            Fit statistics; the output of ``calculateFitStatistics``.
-        lines : `lsst.pipe.tasks.ArcLineSet`
+            Fit statistics; the output of ``getRejectionStatistics``.
+        lines : `pfs.drp.stella.ArcLineSet`
             Arc line measurements.
 
         Returns
@@ -1595,18 +1977,34 @@ class FitDetectorMapTask(Task):
         keep : `np.ndarray` of `bool`
             Array indicating which points should be kept.
         """
-        select = fitStats.selection & (lines.description != "Trace")
-        lineMeanResid = {}
-        for wl in np.unique(lines.wavelength[select]):
-            line = select & (lines.wavelength == wl)
-            lineMeanResid[wl] = np.mean(fitStats.yResid[line])
+        keep = np.ones(len(lines), dtype=bool)
+        isLine = ~fitStats.isTrace
+        select = fitStats.selection & isLine & np.isfinite(fitStats.yResid)
+        wavelength = lines.wavelength[select]
+        yResid = fitStats.yResid[select]
 
-        lineMeanResidWl = np.array(list(lineMeanResid.keys()))
-        lineMeanResidValues = np.array(list(lineMeanResid.values()))
-        badLines = lineMeanResidWl[np.abs(lineMeanResidValues) > self.config.rejection*fitStats.yRobustRms]
-        self.log.debug("Rejecting lines at wavelengths: %s", badLines)
+        # Median residual for each line with enough measurements
+        order = np.argsort(wavelength, kind="stable")
+        unique, start, counts = np.unique(wavelength[order], return_index=True, return_counts=True)
+        enough = counts >= self.config.badLineMinNum
+        if enough.sum() < self.config.minNumWavelengths:
+            return keep
+        sortedResid = yResid[order]
+        unique = unique[enough]
+        medians = np.array(
+            [np.median(sortedResid[ss:ss + nn]) for ss, nn in zip(start[enough], counts[enough])]
+        )
 
-        return np.isin(lines.wavelength, badLines, invert=True)
+        consensus = np.median(medians)
+        scatter = 1.4826*np.median(np.abs(medians - consensus))
+        threshold = max(self.config.rejection*scatter, self.config.badLineMinThreshold)
+        badLines = unique[np.abs(medians - consensus) > threshold]
+        self.log.debug(
+            "Rejecting %d/%d lines with median residual departing from %f by more than %f pixels: %s",
+            len(badLines), len(unique), consensus, threshold, badLines
+        )
+        keep[isLine & np.isin(lines.wavelength, badLines)] = False
+        return keep
 
     def lineQa(self, lines, detectorMap):
         """Check the quality of the model fit by looking at the lines
@@ -1866,42 +2264,67 @@ class FitDetectorMapTask(Task):
 
         good = self.getGoodLines(lines, dispersion) & np.isfinite(dx) & np.isfinite(dy)
 
-        fig, axes = plt.subplots(ncols=2)
+        fig, axes = plt.subplots(ncols=2, nrows=2)
 
         notTrace = lines.description != "Trace"
         fiberId = sorted(set(lines.fiberId[good]))
         numFibers = len(fiberId)
-        spatial = np.full(numFibers, np.nan, dtype=float)
-        spectral = np.full(numFibers, np.nan, dtype=float)
+        spatialMedian = np.full(numFibers, np.nan, dtype=float)
+        spectralMedian = np.full(numFibers, np.nan, dtype=float)
+        spatialRms = np.full(numFibers, np.nan, dtype=float)
+        spectralRms = np.full(numFibers, np.nan, dtype=float)
         for ii, ff in enumerate(fiberId):
             choose = good & (lines.fiberId == ff)
-            spatial[ii] = np.median(dx[choose])
-            spectral[ii] = np.median(dy[choose & notTrace])
+            spatialMedian[ii] = np.median(dx[choose])
+            spectralMedian[ii] = np.median(dy[choose & notTrace])
+            spatialRms[ii] = robustRms(dx[choose])
+            spectralRms[ii] = robustRms(dy[choose & notTrace])
 
-        axes[0].scatter(fiberId, spatial, marker=".", color="b", label="dx")
-        axes[0].scatter(fiberId, spectral, marker=".", color="r", label="dy")
-        axes[0].legend()
-        axes[0].set_xlabel("fiberId")
-        axes[0].set_ylabel("Median residual (pixels)")
+        axes[0][0].scatter(fiberId, spatialMedian, marker=".", color="b", label="dx")
+        axes[0][0].scatter(fiberId, spectralMedian, marker=".", color="r", label="dy")
+        axes[0][0].legend()
+        axes[0][0].set_xlabel("fiberId")
+        axes[0][0].set_ylabel("Median residual (pixels)")
+        axes[0][0].set_title("Median fiber residuals")
+
+        axes[0][1].scatter(fiberId, spatialRms, marker=".", color="b", label="dx")
+        axes[0][1].scatter(fiberId, spectralRms, marker=".", color="r", label="dy")
+        axes[0][1].legend()
+        axes[0][1].set_xlabel("fiberId")
+        axes[0][1].set_ylabel("RMS residual (pixels)")
+        axes[0][1].set_title("RMS fiber residuals")
 
         counts = Counter(lines.wavelength[good & notTrace])
         threshold = 0.7*numFibers
         wavelengths = [wl for wl, count in counts.items() if count > threshold]
         numLines = len(wavelengths)
 
-        spatial = np.full(numLines, np.nan, dtype=float)
-        spectral = np.full(numLines, np.nan, dtype=float)
+        spatialMedian = np.full(numLines, np.nan, dtype=float)
+        spectralMedian = np.full(numLines, np.nan, dtype=float)
+        spatialRms = np.full(numLines, np.nan, dtype=float)
+        spectralRms = np.full(numLines, np.nan, dtype=float)
         for ii, wl in enumerate(wavelengths):
             choose = good & (lines.wavelength == wl)
-            spatial[ii] = np.median(dx[choose])
-            spectral[ii] = np.median(dy[choose])
+            spatialMedian[ii] = np.median(dx[choose])
+            spectralMedian[ii] = np.median(dy[choose])
+            spatialRms[ii] = robustRms(dx[choose])
+            spectralRms[ii] = robustRms(dy[choose])
 
-        axes[1].scatter(wavelengths, spatial, marker=".", color="b", label="dx")
-        axes[1].scatter(wavelengths, spectral, marker=".", color="r", label="dy")
-        axes[1].legend()
-        axes[1].set_xlabel("Wavelength (nm)")
-        axes[1].set_ylabel("Median residual (pixels)")
-        axes[1].set_xlim(lines.wavelength.min(), lines.wavelength.max())
+        axes[1][0].scatter(wavelengths, spatialMedian, marker=".", color="b", label="dx")
+        axes[1][0].scatter(wavelengths, spectralMedian, marker=".", color="r", label="dy")
+        axes[1][0].legend()
+        axes[1][0].set_xlabel("Wavelength (nm)")
+        axes[1][0].set_ylabel("Median residual (pixels)")
+        axes[1][0].set_xlim(lines.wavelength.min(), lines.wavelength.max())
+        axes[1][0].set_title("Median line residuals")
+
+        axes[1][1].scatter(wavelengths, spatialRms, marker=".", color="b", label="dx")
+        axes[1][1].scatter(wavelengths, spectralRms, marker=".", color="r", label="dy")
+        axes[1][1].legend()
+        axes[1][1].set_xlabel("Wavelength (nm)")
+        axes[1][1].set_ylabel("RMS residual (pixels)")
+        axes[1][1].set_xlim(lines.wavelength.min(), lines.wavelength.max())
+        axes[1][1].set_title("RMS line residuals")
 
         fig.tight_layout()
 
@@ -2017,6 +2440,11 @@ class FitDetectorMapTask(Task):
         import matplotlib.pyplot as plt
         from matplotlib.font_manager import FontProperties
 
+        notTrace = lines.description != "Trace"
+        lines = lines[notTrace]  # Only want lines with wavelengths
+        used = used[notTrace]
+        reserved = reserved[notTrace]
+
         fiberId = np.array(list(sorted(set(lines.fiberId))))
         numFibers = len(fiberId)
 
@@ -2051,12 +2479,10 @@ class FitDetectorMapTask(Task):
         font.set_size('xx-small')
 
         legend = axes.flatten()[0].legend(prop=font)
-        for lh in legend.legendHandles:
+        for lh in legend.legend_handles:
             lh.set_alpha(1)
-        for ax in axes.flatten():
-            ax.set_xlabel("Row (pixels)")
-        for ax in axes[:, 0]:
-            ax.set_ylabel("Residual (nm)")
+        fig.supxlabel("Row (pixels)")
+        fig.supylabel("Wavelength residual (nm)")
 
         fig.suptitle("Wavelength residuals")
         plt.show()

@@ -92,6 +92,26 @@ def solveLeastSquaresDesign(
     forced: Optional[np.ndarray] = None,
     params: Optional[np.ndarray] = None,
 ) -> np.ndarray: ...
+def solveNormalEquations(
+    fisher: np.ndarray,
+    rhs: np.ndarray,
+    threshold: float = 1.0e-6,
+    forced: Optional[np.ndarray] = None,
+    params: Optional[np.ndarray] = None,
+) -> np.ndarray: ...
+
+class NormalEquationsAccumulator:
+    def __init__(self, numParams: int, blockSize: int = 1024): ...
+    def add(self, terms: np.ndarray, meas: float, err: float) -> None: ...
+    def getNumParameters(self) -> int: ...
+    def getNumMeasurements(self) -> int: ...
+    def solve(
+        self,
+        threshold: float = 1.0e-6,
+        forced: Optional[np.ndarray] = None,
+        params: Optional[np.ndarray] = None,
+    ) -> np.ndarray: ...
+
 @overload
 def calculateMedian(values: np.ndarray, mask: np.ndarray) -> float: ...
 @overload

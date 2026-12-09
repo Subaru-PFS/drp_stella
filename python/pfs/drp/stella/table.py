@@ -120,10 +120,22 @@ class Table:
             Columns of table. Must include at least the names in the ``schema``,
             and each column must be ``array_like``.
         """
+        def makeColumn(values, dtype: type) -> np.ndarray:
+            """Make a column array of the appropriate type
+
+            Strings are stored by pandas as an object array, so we convert
+            string arrays directly to that, avoiding an expensive (in time
+            and memory) round trip through a fixed-width string array.
+            """
+            if issubclass(dtype, str) and isinstance(values, np.ndarray):
+                if values.dtype == object:
+                    return values.copy()
+                if values.dtype.kind == "U":
+                    return values.astype(object)
+            return np.array(values, dtype=dtype)
+
         return cls(
-            DataFrame(
-                {name: np.array(columns[name], dtype=dtype.dtype) for name, dtype in cls._schema.items()}
-            )
+            DataFrame({name: makeColumn(columns[name], col.dtype) for name, col in cls._schema.items()})
         )
 
     @classmethod

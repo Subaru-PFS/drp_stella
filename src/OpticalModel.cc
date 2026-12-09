@@ -47,6 +47,23 @@ double calculateWavelengthDispersion(DetectorMap const& detMap) {
 }
 
 
+// Return a copy of the slit offsets, negated if the corresponding scale is negative
+//
+// The slit offsets are applied in the preslit frame (pixels), and converted to
+// the slit frame by dividing by the scale (fiberPitch or wavelengthDispersion).
+// If we change the sign of the scale (to make it positive), we need to negate
+// the offsets in order to preserve the positions.
+ndarray::Array<double, 1, 1> copyOffsets(ndarray::Array<double, 1, 1> const& offsets, double scale) {
+    ndarray::Array<double, 1, 1> result = ndarray::copy(offsets);
+    if (scale < 0) {
+        for (auto & value : result) {
+            value = -value;
+        }
+    }
+    return result;
+}
+
+
 }  // anonymous namespace
 
 
@@ -69,6 +86,10 @@ SlitModel::SlitModel(
     _fiberMap(makeFiberMap(fiberId)),
     _distortions(distortions)
 {
+    if (fiberPitch < 0 || wavelengthDispersion < 0) {
+        std::cerr << "Warning: fiberPitch and wavelengthDispersion should be positive; got "
+                  << fiberPitch << " and " << wavelengthDispersion << std::endl;
+    }
     utils::checkSize(fiberId.size(), spatialOffsets.size(), "fiberId vs spatialOffsets");
     utils::checkSize(fiberId.size(), spectralOffsets.size(), "fiberId vs spectralOffsets");
 }
@@ -79,12 +100,12 @@ SlitModel::SlitModel(
     DistortionList const& distortions
 ) : SlitModel(
         source.getFiberId(),
-        calculateFiberPitch(source),
+        std::abs(calculateFiberPitch(source)),
         utils::arrayMin(source.getFiberId()),
-        calculateWavelengthDispersion(source),
+        std::abs(calculateWavelengthDispersion(source)),
         utils::arrayMin(source.getWavelength(source.getFiberId()[source.getFiberId().size()/2])),
-        source.getSpatialOffsets(),
-        source.getSpectralOffsets(),
+        copyOffsets(source.getSpatialOffsets(), calculateFiberPitch(source)),
+        copyOffsets(source.getSpectralOffsets(), calculateWavelengthDispersion(source)),
         distortions
     )
 {}
@@ -135,14 +156,18 @@ SlitModel SlitModel::withDistortion(std::shared_ptr<Distortion> distortion) cons
 
 
 SlitModel SlitModel::withoutDistortion() const {
+    // Before PIPE2D-1823, the fiberPitch could be negative, and this leads to worse distortion fits
+    // because the normalized range is outside the expected bounds. But if there's no distortion,
+    // we can fix it without causing any further problems, and get better fits in the future.
+    // Changing the sign of the scales requires changing the sign of the slit offsets too.
     return SlitModel(
         ndarray::copy(getFiberId()),
-        getFiberPitch(),
+        std::abs(getFiberPitch()),
         getFiberMin(),
-        getWavelengthDispersion(),
+        std::abs(getWavelengthDispersion()),
         getWavelengthMin(),
-        ndarray::copy(getSpatialOffsets()),
-        ndarray::copy(getSpectralOffsets()),
+        copyOffsets(getSpatialOffsets(), getFiberPitch()),
+        copyOffsets(getSpectralOffsets(), getWavelengthDispersion()),
         DistortionList()
     );
 }
@@ -403,11 +428,10 @@ DetectorModel::DetectorModel(
     _yOffset(0.5*(getBBox().getMinY() + getBBox().getMaxY())),
     _yScale(2.0/(getBBox().getMaxY() - getBBox().getMinY()))
 {
-    if (!_distortions.empty()) {
-        throw LSST_EXCEPT(
-            lsst::pex::exceptions::LogicError,
-            "Distortions are not supported"
-        );
+    for (auto const& dd : _distortions) {
+        if (!dd) {
+            throw LSST_EXCEPT(lsst::pex::exceptions::InvalidParameterError, "Null distortion");
+        }
     }
 }
 
@@ -432,6 +456,24 @@ DetectorModel DetectorModel::copy() const {
 
 
 lsst::geom::Point2D DetectorModel::detectorToPixels(lsst::geom::Point2D const& detector) const {
+    lsst::geom::Point2D const pixels = applyRightCcd(detector);
+    if (_distortions.empty() || !std::isfinite(pixels.getX()) || !std::isfinite(pixels.getY())) {
+        return pixels;
+    }
+    return pixels + calculateDistortion(pixels);
+}
+
+
+lsst::geom::Extent2D DetectorModel::calculateDistortion(lsst::geom::Point2D const& pixels) const {
+    lsst::geom::Extent2D distortion{0.0, 0.0};
+    for (auto const& dd : _distortions) {
+        distortion += lsst::geom::Extent2D((*dd)(pixels));
+    }
+    return distortion;
+}
+
+
+lsst::geom::Point2D DetectorModel::applyRightCcd(lsst::geom::Point2D const& detector) const {
     if (!_isDivided || detector.getX() < _xCenter) {
         return detector;
     }
@@ -454,14 +496,44 @@ lsst::geom::Point2D DetectorModel::detectorToPixels(lsst::geom::Point2D const& d
 
 
 lsst::geom::Point2D DetectorModel::pixelsToDetector(lsst::geom::Point2D const& pixels) const {
-    if (!_isDivided) {
-        return pixels;
-    }
     lsst::geom::Point2D const nanPoint = lsst::geom::Point2D(NOT_A_NUMBER, NOT_A_NUMBER);
     if (!std::isfinite(pixels.getX()) || !std::isfinite(pixels.getY())) {
         // No idea where we are
         return nanPoint;
     }
+    if (_distortions.empty()) {
+        return invertRightCcd(pixels);
+    }
+
+    // Remove the distortions: find the undistorted position for which
+    //     undistorted + distortion(undistorted) == pixels
+    // The distortions are small and smooth, so fixed-point iteration converges quickly.
+    lsst::geom::Point2D undistorted = pixels - calculateDistortion(pixels);
+    std::size_t iter = 0;
+    while (true) {
+        lsst::geom::Extent2D const distortion = calculateDistortion(undistorted);
+        if (!std::isfinite(distortion.getX()) || !std::isfinite(distortion.getY())) {
+            return nanPoint;
+        }
+        lsst::geom::Point2D const next = pixels - distortion;
+        double const change = (next - undistorted).computeSquaredNorm();
+        undistorted = next;
+        if (change <= std::pow(INVERSE_PRECISION, 2)) {
+            break;
+        }
+        if (++iter > INVERSE_MAX_ITER) {
+            return nanPoint;
+        }
+    }
+    return invertRightCcd(undistorted);
+}
+
+
+lsst::geom::Point2D DetectorModel::invertRightCcd(lsst::geom::Point2D const& pixels) const {
+    if (!_isDivided) {
+        return pixels;
+    }
+    lsst::geom::Point2D const nanPoint = lsst::geom::Point2D(NOT_A_NUMBER, NOT_A_NUMBER);
     if (pixels.getX() < _xCenter) {
         return pixels;
     }
@@ -472,7 +544,7 @@ lsst::geom::Point2D DetectorModel::pixelsToDetector(lsst::geom::Point2D const& p
     lsst::geom::Extent2D delta;
     std::size_t iter = 0;
     do {
-        lsst::geom::Point2D newPixels = detectorToPixels(detector);
+        lsst::geom::Point2D newPixels = applyRightCcd(detector);
         if (!std::isfinite(newPixels.getX()) || !std::isfinite(newPixels.getY())) {
             // Is there something I can do here?
             return nanPoint;

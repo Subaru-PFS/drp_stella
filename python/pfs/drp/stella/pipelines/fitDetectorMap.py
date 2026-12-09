@@ -297,7 +297,7 @@ class FitDetectorMapTask(PipelineTask):
         lines : `ArcLineSet`
             Line measurements with status updated to reflect detectorMap fit.
         """
-        lines = sum(arcLines, ArcLineSet.empty())
+        lines = ArcLineSet.fromMultiple(*arcLines)
         result = self.fitDetectorMap.run(
             dataId,
             bbox,

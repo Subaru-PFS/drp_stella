@@ -76,7 +76,21 @@ class ReadLineListConfig(Config):
     assumeSkyIfNoLamps = Field(dtype=bool, default=True,
                                doc="Assume that we're looking at sky if no lamps are active?")
     minIntensity = Field(dtype=float, default=0.0, doc="Minimum linelist intensity; <= 0 means no filtering")
+    flagNoIntensity = Field(
+        dtype=bool,
+        default=True,
+        doc="Flag lines with non-positive or NaN intensity as NOT_VISIBLE? Line lists with measured "
+            "intensities use zero for lines that weren't detected.",
+    )
     exclusionRadius = Field(dtype=float, default=0.0, doc="Exclusion radius around lines (nm)")
+    exclusionMinRelativeIntensity = Field(
+        dtype=float,
+        default=0.05,
+        doc="Lines fainter than this fraction of the intensity of another line within the exclusion "
+            "radius are treated as not visible when applying the exclusion zone to that line: the faint "
+            "line is flagged, but the bright line is not. Zero or negative disables this, so that all "
+            "lines within the exclusion radius are flagged.",
+    )
 
     def validate(self):
         """Validate input config parameters"""
@@ -106,7 +120,7 @@ class ReadLineListTask(Task):
     _DefaultName = "readLineList"
     _isSpeciesPattern = re.compile(r'^[A-Z][A-Za-z]*[IVX]+')
 
-    def run(self, detectorMap=None, metadata=None, arm: str | None = None):
+    def run(self, detectorMap=None, metadata=None, exclusionRadius=None, arm: str | None = None):
         """Read a linelist
 
         This serves as a wrapper around the common operation of looking up the
@@ -120,6 +134,12 @@ class ReadLineListTask(Task):
         metadata : `lsst.daf.base.PropertyList`, optional
             FITS header, containing the lamp indicators. This is required in
             order to restrict the linelist by the list of active lamps.
+        exclusionRadius : `float`, optional
+            Exclusion radius (nm) to apply instead of ``config.exclusionRadius``
+            for this call only. Useful for callers that need a one-off override
+            (e.g. disabling exclusion for a bootstrap pass) without modifying
+            ``self.config``, which may be frozen (e.g. when run as a subtask
+            under ``pipetask``).
         arm : `str`, optional
             Spectrograph arm (``b``, ``r``, ``n``, ``m``). Only required if a
             selected ``lightSourceMap`` entry contains an ``{arm}`` placeholder.
@@ -179,10 +199,12 @@ class ReadLineListTask(Task):
 
         if lampElements:
             lines = self.filterByLampElements(lines, lampElements)
+        self.flagNoIntensity(lines)
         lines = self.filterByIntensity(lines)
         lines = self.filterByWavelength(lines, detectorMap)
         self.filterDuplicates(lines)
-        lines.applyExclusionZone(self.config.exclusionRadius)
+        radius = self.config.exclusionRadius if exclusionRadius is None else exclusionRadius
+        lines.applyExclusionZone(radius, minRelativeIntensity=self.config.exclusionMinRelativeIntensity)
         return lines
 
     def filterDuplicates(self, lines: ReferenceLineSet) -> None:
@@ -238,6 +260,23 @@ class ReadLineListTask(Task):
         self.log.info("Filtered line lists %s by %s, keeping species %s.",
                       sorted({ll.description for ll in lines}), lampElements, speciesKept)
         return ReferenceLineSet.fromRows(keep)
+
+    def flagNoIntensity(self, lines: ReferenceLineSet) -> None:
+        """Flag lines with non-positive or NaN intensity as ``NOT_VISIBLE``
+
+        This is performed in-place, and only if ``config.flagNoIntensity``.
+
+        Parameters
+        ----------
+        lines : `pfs.drp.stella.ReferenceLineSet`
+            List of reference lines.
+        """
+        if not self.config.flagNoIntensity:
+            return
+        with np.errstate(invalid="ignore"):
+            noIntensity = ~(lines.intensity > 0)  # catches NaN
+        lines.status[noIntensity] |= ReferenceLineStatus.NOT_VISIBLE
+        self.log.debug("Flagged %d/%d lines with no intensity as NOT_VISIBLE", noIntensity.sum(), len(lines))
 
     def filterByIntensity(self, lines):
         """Filter the line list by intensity level

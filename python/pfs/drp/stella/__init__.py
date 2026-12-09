@@ -6,6 +6,7 @@ except ImportError:
 
 import pfs.drp.stella.astropyFix  # noqa: monkey-patch astropy's lazyproperty to avoid deadlocks
 import pfs.drp.stella.pickleUtils  # noqa: register pickle functions
+import pfs.drp.stella.piffFix  # noqa: monkey-patch PiffPsf's bbox at half-integer positions
 from .datamodel import *
 from .SpectrumContinued import *
 from .SpectrumSetContinued import *
@@ -19,6 +20,8 @@ from .spline import *
 from .lsf import *
 from .combinedLsf import *
 from .buildFiberProfiles import *
+from .psfMatch import *
+from .centroidBias import *
 from .fiberProfile import *
 from .fiberProfileSet import *
 from .fitPolynomial import *
@@ -35,6 +38,7 @@ from .centroidImage import *
 from .DistortionContinued import *
 from .PolynomialDistortionContinued import *
 from .MosaicPolynomialDistortionContinued import *
+from .BSplineDistortionContinued import *
 from .LayeredDetectorMapContinued import *
 from .OpticalModelDetectorMapContinued import *
 
