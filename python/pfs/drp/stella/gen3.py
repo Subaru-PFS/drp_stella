@@ -569,6 +569,7 @@ def certifyDatasets(
     target: str,
     timespan: Timespan,
     transfer: Optional[str] = "copy",
+    dataIds: Optional[Iterable[dict[str, Any]]] = None,
 ) -> list[DatasetRef]:
     """Ingest and certify datasets.
 
@@ -600,6 +601,10 @@ def certifyDatasets(
         Transfer mode to use for ingest. If not `None`, must be one of 'auto',
         'move', 'copy', 'direct', 'split', 'hardlink', 'relsymlink' or
         'symlink'.
+    dataIds : iterable of `dict` [`str`: `str`], optional
+        Data identifiers (possibly partial, e.g., ``dict(arm="b")``) selecting
+        the datasets to certify. If `None`, all datasets in the collection
+        are certified.
     """
     log = getLogger("pfs.certifyDatasets")
     run = collection + "/certify"
@@ -610,17 +615,29 @@ def certifyDatasets(
     fromType = registry.getDatasetType(sourceDatasetType)
     toType = registry.getDatasetType(calibDatasetType)
 
-    query = [ref for ref in registry.queryDatasets(
-        fromType, collections=collection, instrument=instrumentName
-    )]
+    coords = (
+        [getDataCoordinate(dict(instrument=instrumentName, **ident), butler.dimensions) for ident in dataIds]
+        if dataIds
+        else [None]
+    )
+
+    def queryCandidates(findFirst: bool) -> list[DatasetRef]:
+        """Query the datasets to certify, for all of the dataIds"""
+        refs: dict[DatasetRef, None] = {}  # dict rather than set, to preserve order
+        for coord in coords:
+            for ref in registry.queryDatasets(
+                fromType, collections=collection, dataId=coord, instrument=instrumentName, findFirst=findFirst
+            ):
+                refs[ref] = None
+        return list(refs)
+
+    query = queryCandidates(False)
     if not query:
         log.warning("No %s datasets found.", sourceDatasetType)
         return []
 
     # Refuse to certify superseded datasets (e.g., from an earlier run in a chain)
-    latest = set(registry.queryDatasets(
-        fromType, collections=collection, instrument=instrumentName, findFirst=True
-    ))
+    latest = set(queryCandidates(True))
     superseded = sorted(
         (ref for ref in query if ref not in latest),
         key=lambda ref: (ref.dataId["arm"], ref.dataId["spectrograph"], ref.run),
@@ -693,6 +710,7 @@ def certifyDetectorMaps(
     target: str,
     timespan: Timespan,
     transfer: Optional[str] = "copy",
+    dataIds: Optional[Iterable[dict[str, Any]]] = None,
 ) -> list[DatasetRef]:
     """Ingest and certify detectorMaps.
 
@@ -720,6 +738,10 @@ def certifyDetectorMaps(
         Transfer mode to use for ingest. If not `None`, must be one of 'auto',
         'move', 'copy', 'direct', 'split', 'hardlink', 'relsymlink' or
         'symlink'.
+    dataIds : iterable of `dict` [`str`: `str`], optional
+        Data identifiers (possibly partial, e.g., ``dict(arm="b")``) selecting
+        the datasets to certify. If `None`, all datasets in the collection
+        are certified.
     """
     return certifyDatasets(
         repo,
@@ -731,6 +753,7 @@ def certifyDetectorMaps(
         target,
         timespan,
         transfer=transfer,
+        dataIds=dataIds,
     )
 
 
@@ -742,6 +765,7 @@ def certifyFiberProfiles(
     target: str,
     timespan: Timespan,
     transfer: Optional[str] = "copy",
+    dataIds: Optional[Iterable[dict[str, Any]]] = None,
 ) -> list[DatasetRef]:
     """Ingest and certify fiberProfiles.
 
@@ -768,6 +792,10 @@ def certifyFiberProfiles(
         Transfer mode to use for ingest. If not `None`, must be one of 'auto',
         'move', 'copy', 'direct', 'split', 'hardlink', 'relsymlink' or
         'symlink'.
+    dataIds : iterable of `dict` [`str`: `str`], optional
+        Data identifiers (possibly partial, e.g., ``dict(arm="b")``) selecting
+        the datasets to certify. If `None`, all datasets in the collection
+        are certified.
     """
     return certifyDatasets(
         repo,
@@ -779,6 +807,7 @@ def certifyFiberProfiles(
         target,
         timespan,
         transfer=transfer,
+        dataIds=dataIds,
     )
 
 
@@ -790,6 +819,7 @@ def certifyImagePsfs(
     target: str,
     timespan: Timespan,
     transfer: Optional[str] = "copy",
+    dataIds: Optional[Iterable[dict[str, Any]]] = None,
 ) -> list[DatasetRef]:
     """Ingest and certify imagePsfs.
 
@@ -818,6 +848,10 @@ def certifyImagePsfs(
         Transfer mode to use for ingest. If not `None`, must be one of 'auto',
         'move', 'copy', 'direct', 'split', 'hardlink', 'relsymlink' or
         'symlink'.
+    dataIds : iterable of `dict` [`str`: `str`], optional
+        Data identifiers (possibly partial, e.g., ``dict(arm="b")``) selecting
+        the datasets to certify. If `None`, all datasets in the collection
+        are certified.
     """
     return certifyDatasets(
         repo,
@@ -829,6 +863,7 @@ def certifyImagePsfs(
         target,
         timespan,
         transfer=transfer,
+        dataIds=dataIds,
     )
 
 
