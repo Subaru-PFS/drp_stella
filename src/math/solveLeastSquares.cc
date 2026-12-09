@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <vector>
 
 #include "ndarray.h"
 #include "ndarray/eigen.h"
@@ -14,6 +15,48 @@ namespace pfs {
 namespace drp {
 namespace stella {
 namespace math {
+
+namespace {
+
+/// Solve the normal equations, with no forced parameters
+ndarray::Array<double, 1, 1> solveUnforced(
+    ndarray::Array<double, 2, 2> const& fisher,
+    ndarray::Array<double, 1, 1> const& rhs,
+    double threshold
+) {
+    if (asEigenMatrix(fisher).isZero(0.0)) {
+        ndarray::Array<double, 1, 1> solution = ndarray::allocate(rhs.size());
+        solution.deep() = 0.0;
+        return solution;
+    }
+
+    auto lsq = lsst::afw::math::LeastSquares::fromNormalEquations(fisher, rhs);
+    auto const diag = lsq.getDiagnostic(lsst::afw::math::LeastSquares::NORMAL_EIGENSYSTEM);
+    double const sum = asEigenArray(diag).sum();
+    lsq.setThreshold(threshold*sum/diag[0]);
+    return ndarray::copy(lsq.getSolution());  // solution is owned by lsq
+}
+
+
+/// Expand a solution for the free parameters to include the forced parameters
+ndarray::Array<double, 1, 1> expandForced(
+    ndarray::Array<double, 1, 1> const& solution,
+    ndarray::Array<bool, 1, 1> const& forced,
+    ndarray::Array<double, 1, 1> const& params
+) {
+    ndarray::Array<double, 1, 1> expanded = ndarray::allocate(forced.size());
+    for (std::size_t ii = 0, jj = 0; ii < forced.size(); ++ii) {
+        if (forced[ii]) {
+            expanded[ii] = params.isEmpty() ? 0.0 : params[ii];
+        } else {
+            expanded[ii] = solution[jj];
+            ++jj;
+        }
+    }
+    return expanded;
+}
+
+}  // anonymous namespace
 
 
 ndarray::Array<double, 1, 1> solveLeastSquaresDesign(
@@ -78,36 +121,120 @@ ndarray::Array<double, 1, 1> solveLeastSquaresDesign(
     }
     auto const dd = asEigenMatrix(designNorm);
 
-    ndarray::Array<double, 2, 1> fisher = ndarray::allocate(numParams, numParams);
+    ndarray::Array<double, 2, 2> fisher = ndarray::allocate(numParams, numParams);
     ndarray::Array<double, 1, 1> rhs = ndarray::allocate(numParams);
     asEigenMatrix(fisher) = dd.transpose()*dd;
     asEigenMatrix(rhs) = dd.transpose()*asEigenMatrix(measNorm);
 
-    if (asEigenMatrix(fisher).isZero(0.0)) {
-        rhs.deep() = 0.0;
-        return rhs;
+    ndarray::Array<double, 1, 1> const solution = solveUnforced(fisher, rhs, threshold);
+    return forced.isEmpty() ? solution : expandForced(solution, forced, params);
+}
+
+
+ndarray::Array<double, 1, 1> solveNormalEquations(
+    ndarray::Array<double, 2, 2> const& fisher,
+    ndarray::Array<double, 1, 1> const& rhs,
+    double threshold,
+    ndarray::Array<bool, 1, 1> const& forced,
+    ndarray::Array<double, 1, 1> const& params
+) {
+    std::size_t const numParams = rhs.size();
+    utils::checkSize(fisher.getShape()[0], numParams, "fisher rows vs rhs");
+    utils::checkSize(fisher.getShape()[1], numParams, "fisher columns vs rhs");
+    if (forced.isEmpty()) {
+        return solveUnforced(fisher, rhs, threshold);
+    }
+    utils::checkSize(forced.size(), numParams, "forced vs rhs");
+    if (!params.isEmpty()) {
+        utils::checkSize(params.size(), numParams, "params vs rhs");
     }
 
-    auto lsq = lsst::afw::math::LeastSquares::fromNormalEquations(fisher, rhs);
-    auto const diag = lsq.getDiagnostic(lsst::afw::math::LeastSquares::NORMAL_EIGENSYSTEM);
-    double const sum = asEigenArray(diag).sum();
-    lsq.setThreshold(threshold*sum/diag[0]);
-    ndarray::Array<double const, 1, 1> const& solution = lsq.getSolution();  // owned by lsq
-
-    if (!forced.isEmpty()) {
-        ndarray::Array<double, 1, 1> modifiedSolution = ndarray::allocate(forced.size());
-        for (std::size_t ii = 0, jj = 0; ii < forced.size(); ++ii) {
-            if (forced[ii]) {
-                modifiedSolution[ii] = params.isEmpty() ? 0.0 : params[ii];
-            } else {
-                modifiedSolution[ii] = lsq.getSolution()[jj];
-                ++jj;
+    // Remove the forced parameters: subtract their contribution from the right-hand side, and solve for
+    // the remaining (free) parameters.
+    std::vector<std::size_t> free;
+    free.reserve(numParams);
+    for (std::size_t ii = 0; ii < numParams; ++ii) {
+        if (!forced[ii]) {
+            free.push_back(ii);
+        }
+    }
+    std::size_t const numFree = free.size();
+    ndarray::Array<double, 2, 2> freeFisher = ndarray::allocate(numFree, numFree);
+    ndarray::Array<double, 1, 1> freeRhs = ndarray::allocate(numFree);
+    for (std::size_t ii = 0; ii < numFree; ++ii) {
+        double value = rhs[free[ii]];
+        for (std::size_t jj = 0; jj < numParams; ++jj) {
+            if (forced[jj]) {
+                value -= fisher[free[ii]][jj]*(params.isEmpty() ? 0.0 : params[jj]);
             }
         }
-        return modifiedSolution;
+        freeRhs[ii] = value;
+        for (std::size_t jj = 0; jj < numFree; ++jj) {
+            freeFisher[ii][jj] = fisher[free[ii]][free[jj]];
+        }
     }
+    ndarray::Array<double, 1, 1> const solution = numFree > 0 ? solveUnforced(freeFisher, freeRhs, threshold) :
+        ndarray::Array<double, 1, 1>(ndarray::allocate(0));
+    return expandForced(solution, forced, params);
+}
 
-    return copy(solution);
+
+NormalEquationsAccumulator::NormalEquationsAccumulator(std::size_t numParams, std::size_t blockSize)
+  : _numParams(numParams),
+    _blockSize(std::max(blockSize, std::size_t(1))),
+    _numBuffered(0),
+    _numMeas(0),
+    _design(ndarray::allocate(_blockSize, numParams)),
+    _meas(ndarray::allocate(_blockSize)),
+    _fisher(ndarray::allocate(numParams, numParams)),
+    _rhs(ndarray::allocate(numParams))
+{
+    _fisher.deep() = 0.0;
+    _rhs.deep() = 0.0;
+}
+
+
+void NormalEquationsAccumulator::add(
+    ndarray::Array<double const, 1, 1> const& terms,
+    double meas,
+    double err
+) {
+    utils::checkSize(terms.size(), _numParams, "terms");
+    double const invErr = 1.0/err;
+    auto row = _design[_numBuffered];
+    for (std::size_t ii = 0; ii < _numParams; ++ii) {
+        row[ii] = terms[ii]*invErr;
+    }
+    _meas[_numBuffered] = meas*invErr;
+    ++_numBuffered;
+    ++_numMeas;
+    if (_numBuffered == _blockSize) {
+        _flush();
+    }
+}
+
+
+void NormalEquationsAccumulator::_flush() {
+    if (_numBuffered == 0) {
+        return;
+    }
+    auto const design = asEigenMatrix(_design).topRows(_numBuffered);
+    auto fisher = asEigenMatrix(_fisher);
+    fisher.selfadjointView<Eigen::Lower>().rankUpdate(design.transpose());
+    asEigenMatrix(_rhs) += design.transpose()*asEigenMatrix(_meas).head(_numBuffered);
+    _numBuffered = 0;
+}
+
+
+ndarray::Array<double, 1, 1> NormalEquationsAccumulator::solve(
+    double threshold,
+    ndarray::Array<bool, 1, 1> const& forced,
+    ndarray::Array<double, 1, 1> const& params
+) {
+    _flush();
+    ndarray::Array<double, 2, 2> fisher = ndarray::allocate(_numParams, _numParams);
+    asEigenMatrix(fisher) = asEigenMatrix(_fisher).selfadjointView<Eigen::Lower>();
+    return solveNormalEquations(fisher, ndarray::copy(_rhs), threshold, forced, params);
 }
 
 
