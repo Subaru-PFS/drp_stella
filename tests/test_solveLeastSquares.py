@@ -5,7 +5,7 @@ import numpy as np
 import lsst.utils.tests
 from lsst.pipe.base import Struct
 
-from pfs.drp.stella.math import solveLeastSquaresDesign
+from pfs.drp.stella.math import solveLeastSquaresDesign, solveNormalEquations, NormalEquationsAccumulator
 from pfs.drp.stella.tests.utils import runTests, methodParametersProduct
 
 display = None
@@ -155,6 +155,87 @@ class SolveLeastSquaresTestCase(lsst.utils.tests.TestCase):
             self.assertFloatsEqual(results.params[:2], coeffs[:2])
             self.assertFloatsAlmostEqual(results.params[2], coeffs[2], atol=5.0e-2)
             self.assertFloatsAlmostEqual(results.fit, results.y, atol=3 * noise)
+
+
+class NormalEquationsTestCase(lsst.utils.tests.TestCase):
+    """Tests of NormalEquationsAccumulator and solveNormalEquations
+
+    These should give the same results as solveLeastSquaresDesign.
+    """
+
+    def setUp(self):
+        self.rng = np.random.RandomState(12345)
+        self.num = 1000
+        self.numParams = 6
+        self.design = self.rng.normal(size=(self.num, self.numParams))
+        self.coeffs = self.rng.normal(size=self.numParams)
+        self.err = self.rng.uniform(0.5, 2.0, size=self.num)
+        self.meas = self.design @ self.coeffs + self.rng.normal(size=self.num) * self.err
+
+    def accumulate(self, blockSize: int) -> NormalEquationsAccumulator:
+        """Accumulate the normal equations for our data"""
+        accumulator = NormalEquationsAccumulator(self.numParams, blockSize)
+        for terms, meas, err in zip(self.design, self.meas, self.err):
+            accumulator.add(terms, meas, err)
+        self.assertEqual(accumulator.getNumParameters(), self.numParams)
+        self.assertEqual(accumulator.getNumMeasurements(), self.num)
+        return accumulator
+
+    @methodParametersProduct(blockSize=(1, 7, 1000, 4096))
+    def testAccumulator(self, blockSize: int):
+        """Test that the accumulator matches solveLeastSquaresDesign
+
+        Block sizes cover a single row, a partial final block, exactly one
+        block and a block larger than the number of measurements.
+        """
+        expect = solveLeastSquaresDesign(self.design, self.meas, self.err)
+        self.assertFloatsAlmostEqual(expect, self.coeffs, atol=0.2)  # Sanity check of the test data
+        solution = self.accumulate(blockSize).solve()
+        self.assertFloatsAlmostEqual(solution, expect, rtol=1.0e-12, atol=1.0e-12)
+
+    def testForced(self):
+        """Test forced parameters"""
+        forced = np.zeros(self.numParams, dtype=bool)
+        forced[[1, 4]] = True
+        params = np.full(self.numParams, np.nan)  # NaN for free parameters shouldn't matter
+        params[forced] = [1.23, -4.56]
+        expect = solveLeastSquaresDesign(self.design, self.meas, self.err, forced=forced, params=params)
+        solution = self.accumulate(100).solve(forced=forced, params=params)
+        self.assertFloatsEqual(solution[forced], params[forced])
+        self.assertFloatsAlmostEqual(solution, expect, rtol=1.0e-12, atol=1.0e-12)
+
+        # Forcing all parameters
+        forced[:] = True
+        params = self.rng.normal(size=self.numParams)
+        solution = self.accumulate(100).solve(forced=forced, params=params)
+        self.assertFloatsEqual(solution, params)
+
+        # Forcing without params forces to zero
+        forced[:] = False
+        forced[0] = True
+        solution = self.accumulate(100).solve(forced=forced)
+        self.assertEqual(solution[0], 0.0)
+
+    def testInfiniteErrors(self):
+        """Test that measurements with infinite errors are ignored"""
+        expect = self.accumulate(100).solve()
+        accumulator = self.accumulate(100)
+        for terms in self.rng.normal(size=(10, self.numParams)):
+            accumulator.add(terms, 1.0e6, np.inf)
+        self.assertFloatsAlmostEqual(accumulator.solve(), expect, rtol=1.0e-12, atol=1.0e-12)
+
+    def testEmpty(self):
+        """Test that no measurements gives zeros"""
+        accumulator = NormalEquationsAccumulator(self.numParams)
+        self.assertFloatsEqual(accumulator.solve(), 0.0)
+
+    def testSolveNormalEquations(self):
+        """Test solveNormalEquations directly"""
+        normalized = self.design / self.err[:, np.newaxis]
+        fisher = normalized.T @ normalized
+        rhs = normalized.T @ (self.meas / self.err)
+        expect = solveLeastSquaresDesign(self.design, self.meas, self.err)
+        self.assertFloatsAlmostEqual(solveNormalEquations(fisher, rhs), expect, rtol=1.0e-12, atol=1.0e-12)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
