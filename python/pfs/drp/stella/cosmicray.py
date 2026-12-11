@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import ClassVar, Iterable, List, Type, TYPE_CHECKING
 
 import numpy as np
+from scipy import ndimage
 from lsst.afw.detection import setMaskFromFootprintList
 from lsst.afw.image import MaskedImageF
 from lsst.ip.isr.isrFunctions import growMasks
@@ -28,7 +29,147 @@ if TYPE_CHECKING:
     from lsst.afw.image import Exposure, MaskedImage, Mask
     from lsst.afw.detection import Psf
 
-__all__ = ("CosmicRayTask",)
+__all__ = ("CosmicRayTask", "findSlowProtons")
+
+
+def findSlowProtons(
+    image: np.ndarray,
+    variance: np.ndarray,
+    crMask: np.ndarray,
+    coreThreshold: float,
+    linkThreshold: float,
+    nSigma: float,
+    maxLink: int,
+    nGrow: int,
+    clean: np.ndarray | None = None,
+    minContrast: float = 10.0,
+    saturated: np.ndarray | None = None,
+    saturationLevel: np.ndarray | float | None = None,
+) -> np.ndarray:
+    """Find the pixels contaminated by slow protons in a difference image
+
+    Slow protons (and other heavily-ionising events) deposit so much charge
+    that the bright parts of their tracks are as wide as the PSF, so the
+    morphological CR finder misses them; it usually only flags the narrow
+    ends of the track. We use those flagged ends to identify the event, and
+    link in the rest of it by hysteresis:
+
+    - seeds: pixels brighter than ``coreThreshold`` lying in a connected
+      ``nSigma`` region that either contains at least one CR pixel, or (if
+      ``clean`` is provided) whose peak exceeds ``minContrast`` times the
+      largest absolute value of ``clean`` within two pixels of the region.
+      The latter catches events that the CR finder doesn't flag at all
+      (very wide events, and events that are saturated and interpolated in
+      ISR), while rejecting residuals of bright features in ``clean``.
+      Pixels in ``saturated`` are treated as part of a bright core, whatever
+      value ISR interpolated into them, but must pass the same tests (for
+      which their value is taken to be ``saturationLevel``);
+    - link (unbounded) through connected pixels brighter than
+      ``linkThreshold``;
+    - link (at most ``maxLink`` steps) through pixels above ``nSigma``;
+    - grow the pixels not already in ``crMask`` by ``nGrow`` pixels (so
+      that the narrow, already-masked, parts of tracks aren't broadened).
+
+    Bounding the final, faint, link stops the mask leaking along imperfectly
+    subtracted spectral traces.
+
+    Parameters
+    ----------
+    image : `numpy.ndarray`
+        Difference image (the exposure minus the clean image), in electrons.
+    variance : `numpy.ndarray`
+        Variance of ``image``.
+    crMask : `numpy.ndarray` of `bool`
+        Pixels already identified as cosmic rays.
+    coreThreshold : `float`
+        Minimum value of a pixel in the bright core of an event.
+    linkThreshold : `float`
+        Minimum value of a bright pixel linked to the core.
+    nSigma : `float`
+        Significance threshold for the faint wings of an event.
+    maxLink : `int`
+        Maximum number of steps to link into the faint wings.
+    nGrow : `int`
+        Number of pixels by which to grow the pixels not in ``crMask``.
+    clean : `numpy.ndarray`, optional
+        The clean image (scaled to match ``image``) that was subtracted to
+        make ``image``. If not provided, seeds must touch a CR.
+    minContrast : `float`
+        Minimum ratio of the peak of an event not touching a CR to the
+        nearby absolute value of ``clean``.
+    saturated : `numpy.ndarray` of `bool`, optional
+        Pixels saturated in this exposure but not in all of the exposures
+        from which ``clean`` was made (e.g., the saturated parts of a CR).
+    saturationLevel : `numpy.ndarray` or `float`, optional
+        Saturation level (electrons) of each pixel, or of all pixels: the
+        smallest value a saturated pixel can have had. Where it is not
+        provided or not finite, ``coreThreshold`` is used.
+
+    Returns
+    -------
+    protons : `numpy.ndarray` of `bool`
+        Pixels contaminated by slow protons.
+    """
+    connectivity = np.ones((3, 3), dtype=bool)
+    with np.errstate(invalid="ignore"):
+        sigma = np.sqrt(np.where(variance > 0, variance, np.inf))
+        significant = ((image > nSigma*sigma) & np.isfinite(image)) | crMask
+        bright = (image > linkThreshold) & significant
+        core = (image > coreThreshold) & significant
+    if saturated is not None:
+        significant |= saturated
+        bright |= saturated
+        core |= saturated
+
+    # Seeds: bright cores that are connected to an identified CR, or that
+    # stand out from the clean image
+    labels, num = ndimage.label(significant, structure=connectivity)
+    isSeed = np.zeros(num + 1, dtype=bool)
+    isSeed[np.unique(labels[crMask])] = True
+    if clean is not None:
+        candidates = np.unique(labels[core])
+        candidates = candidates[(candidates > 0) & ~isSeed[candidates]]
+        boxes = ndimage.find_objects(labels)
+        for ii in candidates:
+            yy, xx = boxes[ii - 1]
+            box = (slice(max(yy.start - 2, 0), yy.stop + 2), slice(max(xx.start - 2, 0), xx.stop + 2))
+            region = labels[box] == ii
+            near = ndimage.binary_dilation(region, structure=connectivity, iterations=2)
+            peak = np.nanmax(image[box][region])
+            isSaturated = region & saturated[box] if saturated is not None else None
+            if isSaturated is not None and np.any(isSaturated):
+                # A saturated pixel's true value is at least the saturation level, not what ISR interpolated
+                level = coreThreshold
+                if saturationLevel is not None:
+                    values = np.broadcast_to(saturationLevel, image.shape)[box][isSaturated]
+                    if np.any(np.isfinite(values)):
+                        level = max(level, np.nanmin(values))
+                peak = max(peak, level)
+            background = np.nanmax(np.abs(clean[box][near]))
+            isSeed[ii] = peak > minContrast*background
+    isSeed[0] = False
+    seeds = core & isSeed[labels]
+    if not np.any(seeds):
+        return seeds
+
+    # Link through bright pixels
+    labels, _ = ndimage.label(bright, structure=connectivity)
+    ids = np.unique(labels[seeds])
+    protons = np.isin(labels, ids[ids > 0]) | seeds
+
+    # Bounded link into the faint wings
+    for _ in range(maxLink):
+        linked = ndimage.binary_dilation(protons, structure=connectivity) & significant
+        if np.array_equal(linked, protons):
+            break
+        protons = linked
+
+    # Grow only the pixels the CR finder missed: growing the whole region would
+    # broaden the narrow, already-masked, parts of the tracks
+    if nGrow > 0:
+        missed = protons & ~crMask
+        protons |= ndimage.binary_dilation(missed, structure=connectivity, iterations=nGrow)
+    return protons
 
 
 class CosmicRayConnections(
@@ -270,6 +411,22 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
     doNormalizeChiRms = Field(dtype=bool, default=True,
                               doc=("Normalize chi to have RMS = 1.0 (workaround for imperfect noise model; "
                                    "disable once better characterized)."))
+    doSlowProtons = Field(dtype=bool, default=True,
+                          doc=("Mask slow protons: very bright, PSF-wide events whose narrow ends are "
+                               "identified as CRs? Only applied to CCDs, not H4RGs"))
+    slowProtonCoreThreshold = Field(dtype=float, default=20000.0,
+                                    doc="Minimum difference-image value (electrons) in a slow proton's core")
+    slowProtonLinkThreshold = Field(dtype=float, default=2000.0,
+                                    doc="Minimum difference-image value (electrons) to link to a slow proton")
+    slowProtonNSigma = Field(dtype=float, default=5.0,
+                             doc="Significance threshold for the wings of a slow proton")
+    slowProtonMaxLink = Field(dtype=int, default=3,
+                              doc="Maximum number of pixels to link into the wings of a slow proton")
+    slowProtonGrow = Field(dtype=int, default=1,
+                           doc="Number of pixels to grow the parts of slow protons not already masked as CRs")
+    slowProtonMinContrast = Field(dtype=float, default=10.0,
+                                  doc=("Minimum ratio of the peak of a slow proton not touching a CR to "
+                                       "the nearby absolute value of the clean image"))
 
     def setDefaults(self):
         super().setDefaults()
@@ -281,9 +438,12 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
 class CosmicRayTask(PipelineTask):
     """Perform cosmic-ray removal
 
-    We use the standard single-exposure cosmic-ray removal task, but in the
-    future we intend to upgrade this to use a more sophisticated algorithm using
-    multiple exposures.
+    Exposures are grouped (see ``config.grouping``). For a group of two or more
+    exposures, we construct a clean image from the flux-scaled exposures and
+    find CRs in the difference between each exposure and the clean image;
+    on CCDs, we also mask slow protons (`findSlowProtons`). A single exposure
+    is processed with the standard single-exposure cosmic-ray removal
+    (``config.repair``).
     """
     ConfigClass: ClassVar[Type[Config]] = CosmicRayConfig
     config: CosmicRayConfig
@@ -340,8 +500,22 @@ class CosmicRayTask(PipelineTask):
         psf = self.config.modelPsf.apply()
         # default rms to 1.0 if doNormalizeChiRms is disabled.
         rms = self.calculateChiRms(exposures, clean) if self.config.doNormalizeChiRms else 1.0
+        isCcd = not exposures[0].getDetector().getName().startswith("n")
+        doSlowProtons = self.config.doSlowProtons and isCcd
+        satBit = exposures[0].mask.getPlaneBitMask("SAT")
+        saturatedAll = np.logical_and.reduce([(exp.mask.array & satBit) != 0 for exp in exposures])
+        saturationLevel = self.getSaturationLevel(exposures[0]) if doSlowProtons else None
         for exp, scale in zip(exposures, clean.scales):
-            self.findCosmicRays(exp.getMaskedImage(), psf, clean.image, scale, rms)
+            self.findCosmicRays(
+                exp.getMaskedImage(),
+                psf,
+                clean.image,
+                scale,
+                rms,
+                doSlowProtons,
+                saturatedAll,
+                saturationLevel,
+            )
         self.findOverlaps([exp.mask for exp in exposures])
 
         return result
@@ -610,7 +784,54 @@ class CosmicRayTask(PipelineTask):
         return rms
 
     # see below (median case)
-    def findCosmicRays(self, image: "MaskedImage", psf: "Psf", clean: MaskedImageF, scale: float, rms: float):
+    def getSaturationLevel(self, exposure: "Exposure") -> np.ndarray:
+        """Return the saturation level of each pixel, in electrons
+
+        ISR (``PfsAssembleCcdTask``) converts the image to electrons and
+        resets the gains in the detector to unity, recording the original
+        gains in the header (``PFS AMP<name> GAIN ORIG``). The amplifier
+        saturation levels are in raw ADU, including the bias, so the result
+        slightly overestimates the true saturation level.
+
+        Parameters
+        ----------
+        exposure : `lsst.afw.image.Exposure`
+            Exposure after ISR.
+
+        Returns
+        -------
+        level : `numpy.ndarray`
+            Saturation level of each pixel, in electrons; NaN where unknown.
+        """
+        level = np.full(exposure.image.array.shape, np.nan, dtype=float)
+        detector = exposure.getDetector()
+        if detector is None:
+            return level
+        metadata = exposure.getMetadata()
+        x0, y0 = exposure.getXY0()
+        for amp in detector:
+            saturation = amp.getSaturation()
+            if not np.isfinite(saturation):
+                continue
+            key = f"PFS AMP{amp.getName()} GAIN ORIG"
+            gain = metadata.getScalar(key) if metadata.exists(key) else amp.getGain()
+            box = amp.getBBox()
+            level[box.getMinY() - y0:box.getMaxY() + 1 - y0, box.getMinX() - x0:box.getMaxX() + 1 - x0] = (
+                saturation*gain
+            )
+        return level
+
+    def findCosmicRays(
+        self,
+        image: "MaskedImage",
+        psf: "Psf",
+        clean: MaskedImageF,
+        scale: float,
+        rms: float,
+        doSlowProtons: bool = False,
+        saturatedAll: np.ndarray | None = None,
+        saturationLevel: np.ndarray | None = None,
+    ):
         """Find cosmic rays in an image.
 
         We subtract the clean image and then find cosmic rays in the residual.
@@ -629,8 +850,17 @@ class CosmicRayTask(PipelineTask):
         rms : `float`
             Scaling factor used to renormalise the variance so that the
             residuals are approximately chi-distributed with N(0, 1).
+        doSlowProtons : `bool`, optional
+            Also mask slow protons (see `findSlowProtons`)?
+        saturatedAll : `numpy.ndarray` of `bool`, optional
+            Pixels that are saturated in all the exposures. Pixels saturated
+            in this image but not in all the exposures are candidate slow
+            protons.
+        saturationLevel : `numpy.ndarray`, optional
+            Saturation level of each pixel, in electrons (see
+            `getSaturationLevel`).
         """
-        subtracted = MaskedImageF(image.image.clone(), image.mask, image.variance)
+        subtracted = MaskedImageF(image.image.clone(), image.mask, image.variance.clone())
         subtracted.image.array -= clean.image.array * scale
         subtracted.variance.array += clean.variance.array * scale ** 2
         subtracted.variance.array *= rms ** 2
@@ -647,6 +877,28 @@ class CosmicRayTask(PipelineTask):
             numPixels = np.sum((image.mask.array & crBit) != 0)
 
         self.log.info("Found %d cosmic rays (%d pixels)", num, numPixels)
+
+        if doSlowProtons:
+            isCR = (image.mask.array & crBit) != 0
+            saturated = (image.mask.array & image.mask.getPlaneBitMask("SAT")) != 0
+            if saturatedAll is not None:
+                saturated &= ~saturatedAll
+            protons = findSlowProtons(
+                subtracted.image.array,
+                subtracted.variance.array,
+                isCR,
+                self.config.slowProtonCoreThreshold,
+                self.config.slowProtonLinkThreshold,
+                self.config.slowProtonNSigma,
+                self.config.slowProtonMaxLink,
+                self.config.slowProtonGrow,
+                clean=clean.image.array*scale,
+                minContrast=self.config.slowProtonMinContrast,
+                saturated=saturated,
+                saturationLevel=saturationLevel,
+            )
+            image.mask.array[protons] |= crBit
+            self.log.info("Masked %d additional pixels from slow protons", np.sum(protons & ~isCR))
 
     def findOverlaps(self, masks: List["Mask"]):
         """Find overlapping cosmic rays in a set of masks
