@@ -40,16 +40,20 @@ def lists(args):
     for pair in args.pairs:
         old, new = pair.split("=")
         table = compareLineLists(old, new, minSN=args.minSN, tolerance=args.tolerance)
+        zeroed = table[table.zeroed]
+        table = table[~table.zeroed]   # reported separately below; their ratios are infinite
         bright = table[table.bright]
         changed = bright[bright.changed]
         worst = changed.iloc[np.argsort(-np.abs(np.log(changed.ratio.to_numpy())))][:6]
-        zeroed = table[table.zeroed]
-        print(f"{os.path.basename(old)}: {len(table)} measured ({len(bright)} at S/N > {args.minSN}); "
-              f"median old/new {table.ratio.median():.4f}; changed by > {args.tolerance:.0%} or to zero: "
-              f"{table.changed.sum()} ({len(changed)} at S/N > {args.minSN}); worst (wavelength: old/new): "
+        print(f"{os.path.basename(old)}: {len(table) + len(zeroed)} measured "
+              f"({len(bright) + int(zeroed.bright.sum())} at S/N > {args.minSN}); "
+              f"median old/new {table.ratio.median():.4f}; "
+              f"changed by > {args.tolerance:.0%} or to zero: "
+              f"{table.changed.sum() + len(zeroed)} ({len(changed) + int(zeroed.bright.sum())} at S/N > "
+              f"{args.minSN}); worst (wavelength: old/new): "
               + ", ".join(f"{wl:.3f}: {rr:.3f}" for wl, rr in zip(worst.wavelength, worst.ratio)))
         if len(zeroed):
-            print(f"    now zero or negative: {len(zeroed)} "
+            print(f"    now zero, negative or NaN: {len(zeroed)} "
                   f"({int(zeroed.bright.sum())} at S/N > {args.minSN}: "
                   + ", ".join(f"{wl:.3f} (was {oo:.4g})" for wl, oo in
                               zip(zeroed[zeroed.bright].wavelength, zeroed[zeroed.bright].old)) + ")")

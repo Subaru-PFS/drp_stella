@@ -120,6 +120,8 @@ class ArcReductionsTestCase(lsst.utils.tests.TestCase):
         np.testing.assert_array_equal(table.zeroed, [True, False, False])
         np.testing.assert_array_equal(table.changed, [True, True, True])
         self.assertTrue(np.isinf(table.loc[600.0, "ratio"]))
+        table = compareLineLists(old, makeLines([600.0, 610.0, 620.0, 630.0], [np.nan, 50.0, 10.0, 5.0]))
+        self.assertTrue(table.set_index("wavelength").loc[600.0, "zeroed"])   # NaN counts as gone
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

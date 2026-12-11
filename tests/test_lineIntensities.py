@@ -195,8 +195,21 @@ class LineIntensitiesTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(byLam[600.0].source, 2 | EMPIRICAL)
         self.assertEqual(byLam[600.0].intensityErr, 1.0)
         self.assertEqual(byLam[630.0].source, 2)             # never measured: unchanged
-        _, stale = unmarkUnmeasured(lines, measured=[600.0, 610.0], scaled=["NeI"])
-        self.assertEqual(len(stale), 0)                      # scaled species are left alone
+        # lines scaleUnmeasured rewrote have lost EMPIRICAL_INTENSITY, so they are left alone; a line of a
+        # scaled species that isn't in the previous list (so wasn't rewritten) is still stale
+        lam = [600.0, 610.0, 620.0, 630.0, 640.0]
+        data = makeLineList(lam, intensity=100.0).data
+        data["intensityErr"] = 0.1
+        data["source"] = 2 | EMPIRICAL
+        scaled, scales = scaleUnmeasured(ReferenceLineSet(data), makeLineList(lam[:4], intensity=50.0),
+                                         measured=lam[:3])
+        self.assertFloatsAlmostEqual(scales["NeI"], 2.0, rtol=1e-12)
+        newLines, stale = unmarkUnmeasured(scaled, measured=lam[:3])
+        self.assertEqual(list(stale.wavelength.round(3)), [640.0])   # 630 was rewritten
+        byLam = {round(ll.wavelength, 3): ll for ll in newLines.rows}
+        self.assertEqual(byLam[640.0].source, 2)
+        self.assertTrue(np.isnan(byLam[640.0].intensityErr))
+        self.assertEqual(byLam[630.0].intensity, 100.0)
 
     def testIntegratedFluxes(self):
         """Bright groups get the integrated flux (split by fitted ratio); faint lines keep the fit"""
@@ -262,6 +275,15 @@ class LineIntensitiesTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(scales["NeI"], 0.5, rtol=1e-12)
         self.assertFloatsAlmostEqual({round(ll.wavelength, 3): ll.intensity for ll in newLines.rows}[660.0],
                                      50.0, rtol=1e-12)
+
+        # a line whose previous intensity is zero doesn't set the scale (its ratio is infinite)
+        prevZero = previous.data.copy()
+        prevZero["intensity"] = [100.0, 100.0, 100.0, 0.0, 100.0]
+        data = lines.data.copy()
+        data["intensity"] = [50.0, 60.0, 70.0, 80.0, 1.0]
+        _, scales = scaleUnmeasured(ReferenceLineSet(data), ReferenceLineSet(prevZero),
+                                    measured=[600.0, 610.0, 620.0, 630.0])
+        self.assertFloatsAlmostEqual(scales["NeI"], 0.6, rtol=1e-12)
 
         # a species with fewer than three bright measured lines isn't scaled
         newLines, scales = scaleUnmeasured(lines, previous, measured=[600.0, 610.0])

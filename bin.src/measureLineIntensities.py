@@ -44,7 +44,8 @@ def main():
     print(f"visit {args.visit}: expTime {info['expTime']:.3f} s (mean over pfsArms); "
           f"{int(result.fitted.sum())} lines fitted -> {args.output}")
     print(f"median quartz norm {info['normBar']:.4g} (intensities scale with it)")
-    saturated = result[result.saturatedFrac > args.saturatedFrac]
+    saturated = info["saturated"]
+    saturated = saturated[saturated.saturatedFrac > args.saturatedFrac]
     if len(saturated):
         print(f"Lines saturated (or within the mask of a saturated line) in more than "
               f"{args.saturatedFrac:.0%} of fibres; fitted lines are measured from the others, so treat "

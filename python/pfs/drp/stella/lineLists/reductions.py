@@ -140,8 +140,8 @@ def compareLineLists(old, new, minSN=30, tolerance=0.02):
     -------
     comparison : `pandas.DataFrame`
         One row per line measured in ``old`` (a positive intensity and ``intensityErr``): ``description``,
-        ``wavelength``, ``old``, ``new``, ``ratio`` (old/new; infinite if ``new`` is zero or negative),
-        ``sn``, ``bright``, ``changed`` and ``zeroed`` (``new`` is zero or negative).
+        ``wavelength``, ``old``, ``new``, ``ratio`` (old/new; infinite if ``zeroed``),
+        ``sn``, ``bright``, ``changed`` and ``zeroed`` (``new`` is zero, negative or NaN).
     """
     if isinstance(old, str):
         old = ReferenceLineSet.fromLineList(old)
@@ -156,7 +156,7 @@ def compareLineLists(old, new, minSN=30, tolerance=0.02):
     if not np.allclose(table.wavelength, [ll.wavelength for ll in new]):
         raise ValueError("The line lists' wavelengths differ")
     table = table[np.isfinite(table.oldErr) & (table.oldErr > 0) & (table.old > 0)].copy()
-    table["zeroed"] = table.new <= 0
+    table["zeroed"] = ~(table.new > 0)
     table["ratio"] = np.where(table.zeroed, np.inf, table.old/table.new.where(~table.zeroed, 1.0))
     table["sn"] = table.old/table.oldErr
     table["bright"] = table.sn > minSN

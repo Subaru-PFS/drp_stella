@@ -719,7 +719,8 @@ def scaleUnmeasured(lines, previous, measured, *, minSN=30, minPreviousFrac=0.0)
     """Give lines that weren't measured their previous intensity, scaled to the measured ones
 
     For each species, the scale is the median measured/previous ratio of its lines with S/N > ``minSN``
-    that are at least ``minPreviousFrac`` of the species' brightest line in ``previous``.  The second
+    and a positive previous intensity that is at least ``minPreviousFrac`` of the brightest of the
+    species' lines (those in both ``lines`` and ``previous``).  The second
     condition can keep the median to the lines whose flux is the species' own: a line that is faint in
     ``previous`` may be bright here only because another species' line lies under it (e.g. the Ar lines of
     the HgCd lamp, scaled from ``Ar.txt``: those below 1% of the brightest are mostly Hg or Cd flux, with
@@ -764,7 +765,7 @@ def scaleUnmeasured(lines, previous, measured, *, minSN=30, minPreviousFrac=0.0)
             continue
         brightest = np.nanmax(np.where(species, prevI, np.nan))
         good = (species & isMeasured & (d.intensity > minSN*d.intensityErr).to_numpy()
-                & (prevI >= minPreviousFrac*brightest))
+                & (prevI > 0) & (prevI >= minPreviousFrac*brightest))
         if good.sum() < 3:
             continue
         scales[sp] = np.median(d.intensity.to_numpy()[good]/prevI[good])
@@ -805,8 +806,10 @@ def saturatedFraction(spec, wavelengths, *, saturationMargin=10):
     """Return the fraction of fibres whose pixel at each wavelength is within ``saturationMargin`` pixels
     of a saturated pixel
 
-    That is, the fraction of fibres that `combineFibres` masks at the line's centre (for the same
-    ``saturationMargin``), so a line inside the mask of a brighter, saturated neighbour counts too.  A
+    That is, the fraction of fibres that `combineFibres`' saturation mask (for the same
+    ``saturationMargin``) removes at the line's centre, so a line inside the mask of a brighter, saturated
+    neighbour counts too; `combineFibres` also masks other mask bits and the band edges, which this
+    ignores.  A
     line saturated in most fibres is measured from the few that aren't, which may be unrepresentative (e.g.
     the dimmest), so treat its intensity with suspicion.  NaN for wavelengths outside the spectrum.
     """
@@ -831,12 +834,13 @@ def usableFibers(spec, config):
     return np.intersect1d(spec.fiberId, config.fiberId[~np.isin(config.fiberStatus, BAD_FIBER_STATUS)])
 
 
-def unmarkUnmeasured(lines, measured, *, scaled=()):
+def unmarkUnmeasured(lines, measured):
     """Mark the previously-measured lines that weren't measured now as not measured
 
     A line that can't be fitted now (e.g. one inside the saturation mask of a brighter line) keeps its
     intensity from ``lines``, but loses its error and ``EMPIRICAL_INTENSITY``, as that measurement was
-    made from other data.
+    made from other data.  Lines scaled by `scaleUnmeasured` have already lost ``EMPIRICAL_INTENSITY``,
+    so they are left alone.
 
     Parameters
     ----------
@@ -844,8 +848,6 @@ def unmarkUnmeasured(lines, measured, *, scaled=()):
         Lines, some with measured intensities.
     measured : iterable of `float`
         Catalogue wavelengths of the lines that were measured now.
-    scaled : iterable of `str`
-        Species whose unmeasured lines were scaled (`scaleUnmeasured`), and are left alone.
 
     Returns
     -------
@@ -857,7 +859,6 @@ def unmarkUnmeasured(lines, measured, *, scaled=()):
     empirical = int(ReferenceLineSource.EMPIRICAL_INTENSITY)
     isMeasured = np.isin(d.wavelength.round(WLROUND).to_numpy(), np.round(list(measured), WLROUND))
     stale = ((d.source.to_numpy().astype(int) & empirical) != 0) & ~isMeasured
-    stale &= ~d.description.isin(list(scaled)).to_numpy()
     d.loc[stale, "intensityErr"] = np.nan
     d.loc[stale, "source"] = d.source[stale] & ~empirical
     return type(lines)(d), d.loc[stale, ["description", "wavelength", "intensity"]].reset_index(drop=True)
@@ -896,7 +897,9 @@ def measureLampIntensities(butler, visit, lines, *, engineering=False, integrate
     info : `dict`
         ``expTime``, ``normBar`` (the median quartz ``norm`` the fibres were normalised to: intensities
         from visits with different ``normBar`` aren't on the same scale), ``result`` (per-line fit,
-        counts/s, with ``saturatedFrac`` from `saturatedFraction`), ``scales``, ``unmeasured``
+        counts/s, with ``saturatedFrac`` from `saturatedFraction`), ``saturated`` (``saturatedFrac`` for
+        every line in the fit range, fitted or not; ``result`` may hold only the fitted lines),
+        ``scales``, ``unmeasured``
         (wavelengths of the lines that weren't measured and kept their intensity), ``stale`` (those of
         them that had been measured before; see `unmarkUnmeasured`), ``residuals`` and the
         combined spectrum (``wavelength``, ``flux``, ``variance``, ``model``, ``continuum``).  N.b. the
@@ -919,6 +922,7 @@ def measureLampIntensities(butler, visit, lines, *, engineering=False, integrate
                                                                    defaultFid=defaultFid)
     residuals = largestResiduals(wl, flux, var, model, result, lines)
     result["saturatedFrac"] = saturatedFraction(spec, result.wavelength.to_numpy())
+    saturated = result[["description", "wavelength", "fitted", "saturatedFrac"]].copy()
     if integratedSN is not None:
         result = integratedFluxes(result, wl, flux, var, cont, minSN=integratedSN)
     result = perSecond(result, expTime)
@@ -927,11 +931,16 @@ def measureLampIntensities(butler, visit, lines, *, engineering=False, integrate
     if previous is not None:
         newLines, scales = scaleUnmeasured(newLines, previous, result.wavelength[result.fitted],
                                            minPreviousFrac=minPreviousFrac)
-    newLines, stale = unmarkUnmeasured(newLines, result.wavelength[result.fitted], scaled=list(scales))
+    newLines, stale = unmarkUnmeasured(newLines, result.wavelength[result.fitted])
     measured = np.round(result.wavelength[result.fitted].to_numpy(), WLROUND)
     data = newLines.data
-    unmeasured = data.wavelength[~np.isin(data.wavelength.round(WLROUND), measured)
-                                 & ~data.description.isin(list(scales))].to_numpy()
+    scaled = np.zeros(len(data), dtype=bool)   # the lines scaleUnmeasured rewrote
+    if scales:
+        inPrevious = set(zip(previous.data.description, previous.data.wavelength.round(WLROUND)))
+        scaled = np.array([dd in scales and (dd, ww) in inPrevious for dd, ww in
+                           zip(data.description, data.wavelength.round(WLROUND))], dtype=bool)
+    unmeasured = data.wavelength[~np.isin(data.wavelength.round(WLROUND), measured) & ~scaled].to_numpy()
     return newLines, dict(expTime=expTime, normBar=float(np.nanmedian(spec.norm)), result=result,
-                          scales=scales, unmeasured=unmeasured, stale=stale, residuals=residuals,
+                          scales=scales, unmeasured=unmeasured, stale=stale, saturated=saturated,
+                          residuals=residuals,
                           wavelength=wl, flux=flux, variance=var, model=model, continuum=cont)
