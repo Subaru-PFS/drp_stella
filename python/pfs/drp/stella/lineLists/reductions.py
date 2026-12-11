@@ -44,11 +44,15 @@ def crMaskedFraction(crMask, detectorMap, line, fiberStep=20, halfHeight=2, half
     -------
     fraction : `float`
         Fraction of the fibres used whose box contains a flagged pixel (NaN if none could be used).
+        Fibres where the line is off the detector (`findPoint` returns NaN) aren't used.
     """
     height, width = crMask.array.shape
     flagged = used = 0
     for fiberId in detectorMap.fiberId[::fiberStep]:
-        x, y = (int(round(cc)) for cc in detectorMap.findPoint(int(fiberId), float(line)))
+        point = detectorMap.findPoint(int(fiberId), float(line))
+        if not np.all(np.isfinite(point)):
+            continue
+        x, y = (int(round(cc)) for cc in point)
         if halfWidth < x < width - halfWidth - 1 and halfHeight < y < height - halfHeight - 1:
             box = crMask.array[y - halfHeight:y + halfHeight + 1, x - halfWidth:x + halfWidth + 1]
             flagged += int((box != 0).any())
@@ -82,7 +86,8 @@ def compareReductions(oldButler, newButler, visit, lines, arms=ARMS, spectrograp
     comparison : `pandas.DataFrame`
         One row per (arm, spectrograph, line): ``visit``, ``arm``, ``spectrograph``, ``wavelength``,
         ``crFrac`` (`crMaskedFraction` in the old reduction), ``old`` and ``new`` (the mean flux over
-        fibres), ``ratio`` (old/new of the means) and ``ratioMedian`` (old/new of the medians).
+        the fibres measured in both), ``ratio`` (old/new of the means) and ``ratioMedian`` (old/new of the
+        medians).
     """
     wavelength = np.array([ll.wavelength for ll in lines])
     intensity = np.array([ll.intensity for ll in lines])
@@ -100,17 +105,18 @@ def compareReductions(oldButler, newButler, visit, lines, arms=ARMS, spectrograp
             except LookupError:
                 continue
             # No mask bits are rejected: the damage being measured is mostly unflagged (PIPE2D-2003)
-            perFiber = [[integratedLineFluxes(spectra.wavelength[ii], spectra.flux[ii], spectra.mask[ii], 0,
-                                              brightest) for ii in range(len(spectra))]
-                        for spectra in (old, new)]
+            perFiber = [{fiberId: integratedLineFluxes(spectra.wavelength[ii], spectra.flux[ii],
+                                                       spectra.mask[ii], 0, brightest)
+                         for ii, fiberId in enumerate(spectra.fiberId)} for spectra in (old, new)]
+            fiberIds = sorted(set(perFiber[0]) & set(perFiber[1]))
             for wl in brightest:
-                stats = []
-                for fibers in perFiber:
-                    fluxes = np.array([ff[wl] for ff in fibers])
-                    fluxes = fluxes[np.isfinite(fluxes)]
-                    enough = len(fluxes) > minFibers
-                    stats.append((np.mean(fluxes), np.median(fluxes)) if enough else (np.nan, np.nan))
-                (oldMean, oldMedian), (newMean, newMedian) = stats
+                fluxes = np.array([[fibers[ff][wl] for ff in fiberIds] for fibers in perFiber]).reshape(2, -1)
+                fluxes = fluxes[:, np.all(np.isfinite(fluxes), axis=0)]   # the same fibres in both
+                if fluxes.shape[1] > minFibers:
+                    (oldMean, newMean), (oldMedian, newMedian) = (np.mean(fluxes, axis=1),
+                                                                  np.median(fluxes, axis=1))
+                else:
+                    oldMean = newMean = oldMedian = newMedian = np.nan
                 rows.append(dict(visit=visit, arm=arm, spectrograph=spectrograph, wavelength=wl,
                                  crFrac=crMaskedFraction(crMask, detectorMap, wl), old=oldMean, new=newMean,
                                  ratio=oldMean/newMean, ratioMedian=oldMedian/newMedian))
@@ -133,9 +139,9 @@ def compareLineLists(old, new, minSN=30, tolerance=0.02):
     Returns
     -------
     comparison : `pandas.DataFrame`
-        One row per line measured in both (positive intensities and a positive ``intensityErr`` in
-        ``old``): ``description``, ``wavelength``, ``old``, ``new``, ``ratio`` (old/new), ``sn``,
-        ``bright`` and ``changed``.
+        One row per line measured in ``old`` (a positive intensity and ``intensityErr``): ``description``,
+        ``wavelength``, ``old``, ``new``, ``ratio`` (old/new; infinite if ``new`` is zero or negative),
+        ``sn``, ``bright``, ``changed`` and ``zeroed`` (``new`` is zero or negative).
     """
     if isinstance(old, str):
         old = ReferenceLineSet.fromLineList(old)
@@ -149,9 +155,10 @@ def compareLineLists(old, new, minSN=30, tolerance=0.02):
                               oldErr=[getattr(ll, "intensityErr", np.nan) for ll in old]))
     if not np.allclose(table.wavelength, [ll.wavelength for ll in new]):
         raise ValueError("The line lists' wavelengths differ")
-    table = table[np.isfinite(table.oldErr) & (table.oldErr > 0) & (table.old > 0) & (table.new > 0)].copy()
-    table["ratio"] = table.old/table.new
+    table = table[np.isfinite(table.oldErr) & (table.oldErr > 0) & (table.old > 0)].copy()
+    table["zeroed"] = table.new <= 0
+    table["ratio"] = np.where(table.zeroed, np.inf, table.old/table.new.where(~table.zeroed, 1.0))
     table["sn"] = table.old/table.oldErr
     table["bright"] = table.sn > minSN
-    table["changed"] = np.abs(table.ratio - 1) > tolerance
+    table["changed"] = table.zeroed | (np.abs(table.ratio - 1) > tolerance)
     return table.drop(columns="oldErr").reset_index(drop=True)

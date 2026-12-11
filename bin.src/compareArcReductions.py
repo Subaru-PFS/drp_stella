@@ -43,10 +43,16 @@ def lists(args):
         bright = table[table.bright]
         changed = bright[bright.changed]
         worst = changed.iloc[np.argsort(-np.abs(np.log(changed.ratio.to_numpy())))][:6]
+        zeroed = table[table.zeroed]
         print(f"{os.path.basename(old)}: {len(table)} measured ({len(bright)} at S/N > {args.minSN}); "
-              f"median old/new {table.ratio.median():.4f}; changed by > {args.tolerance:.0%}: "
+              f"median old/new {table.ratio.median():.4f}; changed by > {args.tolerance:.0%} or to zero: "
               f"{table.changed.sum()} ({len(changed)} at S/N > {args.minSN}); worst (wavelength: old/new): "
               + ", ".join(f"{wl:.3f}: {rr:.3f}" for wl, rr in zip(worst.wavelength, worst.ratio)))
+        if len(zeroed):
+            print(f"    now zero or negative: {len(zeroed)} "
+                  f"({int(zeroed.bright.sum())} at S/N > {args.minSN}: "
+                  + ", ".join(f"{wl:.3f} (was {oo:.4g})" for wl, oo in
+                              zip(zeroed[zeroed.bright].wavelength, zeroed[zeroed.bright].old)) + ")")
 
 
 def main():
@@ -57,8 +63,8 @@ def main():
     parse.add_argument("repo", help="Butler repository")
     parse.add_argument("--old", required=True, help="Collection of the first reduction (with crMask)")
     parse.add_argument("--new", required=True, help="Collection of the second reduction")
-    parse.add_argument("--extraCollections", nargs="*", default=["PFS/raw/sps"],
-                       help="Collections searched after each reduction")
+    parse.add_argument("--extraCollections", type=lambda ss: ss.split(","), default=["PFS/raw/sps"],
+                       help="Comma-separated collections searched after each reduction")
     parse.add_argument("--lineLists", required=True, help="Directory with the line lists")
     parse.add_argument("visits", nargs="+", help="visit=lineList pairs, e.g. 148314=Ar.txt")
     parse.add_argument("--numLines", type=int, default=30, help="Brightest lines per arm")

@@ -25,6 +25,8 @@ class FakeDetectorMap:
         self.fiberId = np.arange(1, numFibers + 1)
 
     def findPoint(self, fiberId, wavelength):
+        if wavelength > 800:   # off the detector
+            return np.nan, np.nan
         return 10.0*fiberId, 100.0*(wavelength - 600)
 
 
@@ -57,6 +59,7 @@ class FakeSpectra:
         self.wavelength = wavelength
         self.flux = flux
         self.mask = np.zeros(flux.shape, dtype=np.int32)
+        self.fiberId = np.arange(1, len(flux) + 1)
 
     def __len__(self):
         return len(self.flux)
@@ -72,6 +75,7 @@ class ArcReductionsTestCase(lsst.utils.tests.TestCase):
         mask[:, :10*20 + 5] = 0   # unflag fibres 1-20
         self.assertEqual(crMaskedFraction(butler.crMask, butler.detectorMap, 650.0, fiberStep=1), 0.5)
         self.assertTrue(np.isnan(crMaskedFraction(butler.crMask, butler.detectorMap, 750.0)))
+        self.assertTrue(np.isnan(crMaskedFraction(butler.crMask, butler.detectorMap, 900.0)))  # findPoint NaN
 
     def testCompareReductions(self):
         """Old/new flux ratios of the brightest lines; the mean is robust to scrambling between fibres"""
@@ -83,6 +87,17 @@ class ArcReductionsTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(table.ratio.to_numpy(), [1.0, 0.5], rtol=1e-3)
         self.assertFloatsAlmostEqual(table.loc[640.0, "ratioMedian"], 0.5, rtol=1e-3)
         self.assertFloatsAlmostEqual(table.crFrac.to_numpy(), [0.0, 1.0])
+
+    def testCompareReductionsSameFibers(self):
+        """The old and new means are taken over the fibres measured in both"""
+        lines = makeLines([640.0, 650.0], [1000.0, 100.0])
+        new = FakeButler({640.0: 1000.0, 650.0: 100.0})
+        old = FakeButler({640.0: 1000.0, 650.0: 100.0})
+        new.pfsArm.flux[:10] *= 2      # brighter fibres...
+        old.pfsArm.flux[:10] *= 2
+        old.pfsArm.flux[:10] = np.nan  # ...missing from the old reduction only
+        table = compareReductions(old, new, 1, lines, numLines=2, minFibers=10)
+        self.assertFloatsAlmostEqual(table.ratio.to_numpy(), 1.0, rtol=1e-6)   # not 1/1.5
 
     def testCompareLineLists(self):
         """Ratios, S/N and flags of lines measured in both lists"""
@@ -97,6 +112,14 @@ class ArcReductionsTestCase(lsst.utils.tests.TestCase):
         np.testing.assert_array_equal(table.changed, [False, True, True])
         with self.assertRaises(ValueError):
             compareLineLists(old, makeLines([600.0, 610.0, 620.0], [1.0, 1.0, 1.0]))
+
+        # a line that falls to zero is counted as changed, not dropped
+        table = compareLineLists(old, makeLines([600.0, 610.0, 620.0, 630.0], [0.0, 40.0, 10.5, 5.0]))
+        table = table.set_index("wavelength")
+        self.assertEqual(list(table.index), [600.0, 610.0, 620.0])
+        np.testing.assert_array_equal(table.zeroed, [True, False, False])
+        np.testing.assert_array_equal(table.changed, [True, True, True])
+        self.assertTrue(np.isinf(table.loc[600.0, "ratio"]))
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
