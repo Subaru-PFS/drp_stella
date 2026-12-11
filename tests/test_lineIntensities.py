@@ -11,7 +11,9 @@ from pfs.drp.stella.lsf import GaussianLsf
 from pfs.drp.stella.referenceLine import ReferenceLineSet, ReferenceLineSource
 from pfs.drp.stella.lineLists.intensities import (fitLineIntensities, updateLineIntensities, combineFibres,
                                                   integratedFluxes, scaleUnmeasured, mergedExpTime,
-                                                  perSecond, saturatedFraction)
+                                                  perSecond, saturatedFraction, usableFibers,
+                                                  unmarkUnmeasured)
+from pfs.datamodel import FiberStatus
 from pfs.drp.stella.tests.utils import runTests
 
 display = None
@@ -147,8 +149,54 @@ class LineIntensitiesTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(combined[50 + margin + 1:], 150.0, rtol=1e-5)
         _, combined, _ = combineFibres(spec, ignoreSaturatedFibers=True)
         self.assertFloatsAlmostEqual(combined, 100.0, rtol=1e-5)   # the old behaviour: fibres dropped
-        frac = saturatedFraction(spec, wavelength[0, [10, 50]], halfWidth=0.05)
-        self.assertFloatsAlmostEqual(frac, np.array([0.0, 0.5]), rtol=1e-12)
+        # the fraction of fibres masked at each line by combineFibres: saturated, or within the margin
+        frac = saturatedFraction(spec, wavelength[0, [10, 50, 50 + margin, 50 + margin + 1]],
+                                 saturationMargin=margin)
+        self.assertFloatsAlmostEqual(frac, np.array([0.0, 0.5, 0.5, 0.0]), rtol=1e-12)
+        self.assertTrue(np.isnan(saturatedFraction(spec, [700.0])[0]))   # off the spectrum
+
+    def testCombineFibresOneSurvivor(self):
+        """A pixel where only one fibre survives the mask keeps that fibre's flux"""
+        nFiber, length = 5, 20
+        wavelength = np.tile(np.linspace(600, 610, length), (nFiber, 1))
+        flux = 100.0 + self.rng.normal(size=(nFiber, length))
+        mask = np.zeros_like(flux, dtype=np.int32)
+        flags = MaskHelper(BAD=0, SAT=1)
+        mask[1:, 7] = flags["BAD"]
+        spec = PfsMerged(Identity(visit=1), np.arange(nFiber) + 1, wavelength, flux, mask,
+                         np.ones_like(flux), np.ones_like(flux),
+                         np.stack([np.ones_like(flux), np.zeros_like(flux), np.zeros_like(flux)], axis=1),
+                         flags, {})
+        _, combined, _ = combineFibres(spec, saturationMargin=0)
+        self.assertFloatsAlmostEqual(combined[7], flux[0, 7], rtol=1e-12)
+        self.assertTrue(np.all(np.isfinite(combined)))
+
+    def testUsableFibers(self):
+        """Fibres whose status says to ignore their flux, and BAD_PSF, are dropped"""
+        statuses = [FiberStatus.GOOD, FiberStatus.BROKENFIBER, FiberStatus.BLOCKED, FiberStatus.BLACKSPOT,
+                    FiberStatus.UNILLUMINATED, FiberStatus.BAD_PSF, FiberStatus.GOOD, FiberStatus.BROKENCOBRA]
+        config = SimpleNamespace(fiberId=np.arange(1, len(statuses) + 1), fiberStatus=np.array(statuses))
+        spec = SimpleNamespace(fiberId=np.array([1, 2, 6, 7, 8]))   # not every fibre has a spectrum
+        np.testing.assert_array_equal(usableFibers(spec, config), [1, 7, 8])
+
+    def testUnmarkUnmeasured(self):
+        """Previously-measured lines that weren't measured now lose their error and EMPIRICAL_INTENSITY"""
+        lines = makeLineList([600.0, 610.0, 620.0, 630.0], intensity=100.0)
+        data = lines.data.copy()
+        data["intensityErr"] = [1.0, 1.0, 1.0, np.nan]
+        data["source"] = [2 | EMPIRICAL, 2 | EMPIRICAL, 2 | EMPIRICAL, 2]
+        lines = ReferenceLineSet(data)
+        newLines, stale = unmarkUnmeasured(lines, measured=[600.0, 610.0])
+        self.assertEqual(list(stale.wavelength.round(3)), [620.0])
+        byLam = {round(ll.wavelength, 3): ll for ll in newLines.rows}
+        self.assertEqual(byLam[620.0].intensity, 100.0)      # the intensity is kept
+        self.assertTrue(np.isnan(byLam[620.0].intensityErr))
+        self.assertEqual(byLam[620.0].source, 2)
+        self.assertEqual(byLam[600.0].source, 2 | EMPIRICAL)
+        self.assertEqual(byLam[600.0].intensityErr, 1.0)
+        self.assertEqual(byLam[630.0].source, 2)             # never measured: unchanged
+        _, stale = unmarkUnmeasured(lines, measured=[600.0, 610.0], scaled=["NeI"])
+        self.assertEqual(len(stale), 0)                      # scaled species are left alone
 
     def testIntegratedFluxes(self):
         """Bright groups get the integrated flux (split by fitted ratio); faint lines keep the fit"""
@@ -196,6 +244,24 @@ class LineIntensitiesTestCase(lsst.utils.tests.TestCase):
         byLam = {round(ll.wavelength, 3): ll for ll in newLines.rows}
         self.assertEqual(byLam[650.0].intensity, 7.0)
         self.assertFloatsAlmostEqual(byLam[640.0].intensity, 50.0, rtol=1e-12)
+
+        # with minPreviousFrac, lines faint in the previous list don't set the scale (e.g. another species'
+        # line lies under them)
+        lam6 = [600.0, 610.0, 620.0, 630.0, 640.0, 650.0, 660.0]
+        prev6 = makeLineList(lam6, intensity=100.0).data
+        prev6["intensity"] = [100.0, 100.0, 100.0, 0.1, 0.1, 0.1, 100.0]
+        data = prev6.copy()
+        data["intensity"] = [50.0, 50.0, 50.0, 1e3, 1e3, 1e3, 1.0]   # ratios 0.5 and 10^4
+        data["intensityErr"] = 0.1
+        data["source"] = data.source | EMPIRICAL
+        measured = lam6[:-1]
+        _, scales = scaleUnmeasured(ReferenceLineSet(data), ReferenceLineSet(prev6), measured=measured)
+        self.assertFloatsAlmostEqual(scales["NeI"], 0.5*(0.5 + 1e4), rtol=1e-12)   # the default uses all
+        newLines, scales = scaleUnmeasured(ReferenceLineSet(data), ReferenceLineSet(prev6), measured=measured,
+                                           minPreviousFrac=1e-2)
+        self.assertFloatsAlmostEqual(scales["NeI"], 0.5, rtol=1e-12)
+        self.assertFloatsAlmostEqual({round(ll.wavelength, 3): ll.intensity for ll in newLines.rows}[660.0],
+                                     50.0, rtol=1e-12)
 
         # a species with fewer than three bright measured lines isn't scaled
         newLines, scales = scaleUnmeasured(lines, previous, measured=[600.0, 610.0])
