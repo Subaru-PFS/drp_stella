@@ -124,6 +124,11 @@ class FitKernelSkyModelConfig(Config):
     doVariance = Field(dtype=bool, default=True,
                        doc="Calculate the model's variance (the band of the coefficients' covariance)?")
     minSkyFibers = Field(dtype=int, default=1, doc="Minimum number of usable sky fibers")
+    commonBackgroundOrder = Field(dtype=int, default=-1,
+                                  doc="Order of a Legendre polynomial in t = (wavelength - 800 nm)/170 nm for an additive "
+                                      "background common to the fibers in counts (so b/norm in each fiber's normalised "
+                                      "data), fitted with the model:  light that every fiber's extraction carries "
+                                      "whatever its throughput; -1: none")
     backgroundOrder = Field(dtype=int, default=-1,
                             doc="Order of a polynomial in wavelength fitted to each sky fiber as an additive background "
                                 "while building the model (light the scattered-light model leaves), so that it doesn't "
@@ -266,6 +271,16 @@ class FitKernelSkyModelTask(Task):
             return sum(sp.diags(kernelTap(kk, nn, tt, segments, np.nan_to_num(wavelength[ii], nan=wlMin))) @ shifts[jj]
                        for nn, jj in enumerate(range(-halfWidth, halfWidth + 1))).tocsr()
 
+        nCommon = self.config.commonBackgroundOrder + 1
+
+        def commonBasis(ii):
+            """the common background's basis on fiber ii's pixels, in its normalised units (counts/norm)"""
+            tt = np.clip(np.nan_to_num((wavelength[ii] - 800.0)/170.0), -1.5, 1.5)
+            PP = np.polynomial.legendre.legvander(tt, nCommon - 1)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                inv = np.where(np.isfinite(spectra.norm[ii]) & (spectra.norm[ii] > 0), 1/spectra.norm[ii], 0.0)
+            return PP*inv[:, None]
+
         def solve(rows, scales, use):
             # The normal equations from all the fibers' rows stacked once (per set of rows):  A^T W A and A^T W d
             if getattr(solve, "rows", None) is not rows:
@@ -274,6 +289,8 @@ class FitKernelSkyModelTask(Task):
                 solve.stacked = sp.vstack([KB for ii, KB in rows], format="csr")
                 solve.stackedT = solve.stacked.T.tocsr()
                 solve.counts = np.diff(solve.stacked.indptr)
+                if nCommon > 0:                  # the common background's basis, stacked the same way
+                    solve.commonStacked = np.concatenate([commonBasis(ii) for ii in solve.index])
             idx = solve.index
             ss = np.asarray(scales, dtype=float)[:, None]
             ww = np.where(use[idx], weight[idx], 0.0)
@@ -281,14 +298,30 @@ class FitKernelSkyModelTask(Task):
             weighted = solve.stacked.copy()
             weighted.data *= np.repeat(rowWeight, solve.counts)
             AA = solve.stackedT @ weighted
-            bb = solve.stackedT @ (ww*ss*np.nan_to_num(data[idx] - background[idx])).ravel()
+            dd = np.nan_to_num(data[idx] - background[idx])
+            bb = solve.stackedT @ (ww*ss*dd).ravel()
             AA = AA + 1e-9*AA.diagonal().max()*sp.eye(numCoeffs)
             solve.normal = AA                    # the last fit's normal matrix:  its inverse is the coefficients' covariance
-            return spsolve(AA.tocsc(), bb)
+            if nCommon <= 0:
+                return spsolve(AA.tocsc(), bb)
+            # The sky and the common background together:  [[A^T W A, A^T W P], [P^T W A, P^T W P]]
+            PP = solve.commonStacked
+            PW = PP*ww.ravel()[:, None]
+            AB = np.asarray(solve.stackedT @ (PP*(ww*ss).ravel()[:, None]))
+            BB = PP.T @ PW
+            BB = BB + 1e-12*np.trace(BB)*np.eye(nCommon)
+            bc = PW.T @ dd.ravel()
+            full = sp.bmat([[AA, sp.csr_matrix(AB)], [sp.csr_matrix(AB.T), sp.csr_matrix(BB)]]).tocsc()
+            xx = spsolve(full, np.concatenate([bb, bc]))
+            solve.common = xx[numCoeffs:]
+            common[idx] = (PP @ solve.common).reshape(len(idx), -1)   # on each fiber, normalised units
+            return xx[:numCoeffs]
 
         skyIndex = np.where(isSky)[0]
         use = good & covered
         background = np.zeros_like(data)            # each sky fiber's additive background (backgroundOrder)
+        common = np.zeros_like(data)                # the background common to the fibers (commonBackgroundOrder)
+        solve.common = np.zeros(max(nCommon, 0))
         # A first model without kernels:  it defines each fiber's wavelength coordinate for the kernels' linear term
         # (the flux-weighted mean wavelength of the pixels where the model is significant, as the kernels were measured)
         bases = {ii: basis(ii) for ii in skyIndex}
@@ -329,10 +362,10 @@ class FitKernelSkyModelTask(Task):
                         # rejection, relative to it, can't then discard the fiber's good pixels;  the scales returned
                         # are least-squares ones over the pixels that survive
                         sig = use[ii] & np.isfinite(data[ii]) & (fit*np.sqrt(ww) > self.config.snModel)
-                        scales[nn] = np.median(data[ii][sig]/fit[sig]) if sig.sum() >= 10 else 1.0
+                        scales[nn] = np.median((data[ii] - common[ii])[sig]/fit[sig]) if sig.sum() >= 10 else 1.0
                     else:
                         den = np.sum(ww*fit*fit)
-                        scales[nn] = np.sum(ww*fit*np.nan_to_num(data[ii] - background[ii]))/den if den > 0 else 1.0
+                        scales[nn] = np.sum(ww*fit*np.nan_to_num(data[ii] - background[ii] - common[ii]))/den if den > 0 else 1.0
                 if self.config.backgroundOrder >= 0:     # the additive background:  a polynomial in wavelength
                     xx = np.linspace(-1, 1, len(fit))
                     AB = np.array([xx**kk for kk in range(self.config.backgroundOrder + 1)]).T
@@ -340,7 +373,7 @@ class FitKernelSkyModelTask(Task):
                     sw = np.sqrt(ww)
                     cc = np.linalg.lstsq(AB*sw[:, None], rr*sw, rcond=None)[0]
                     background[ii] = AB @ cc
-                resid = (data[ii] - scales[nn]*fit - background[ii])/np.sqrt(np.where(variance[ii] > 0, variance[ii], np.inf))
+                resid = (data[ii] - scales[nn]*fit - background[ii] - common[ii])/np.sqrt(np.where(variance[ii] > 0, variance[ii], np.inf))
                 if fiberOK[nn]:
                     inUse = use[ii] & np.isfinite(resid)
                     if inUse.sum() > 100:
@@ -376,7 +409,7 @@ class FitKernelSkyModelTask(Task):
                 fit = KB @ coeffs
                 ww = np.where(use[ii], weight[ii], 0.0)
                 den = np.sum(ww*fit*fit)
-                scales[nn] = np.sum(ww*fit*np.nan_to_num(data[ii] - background[ii]))/den if den > 0 else 1.0
+                scales[nn] = np.sum(ww*fit*np.nan_to_num(data[ii] - background[ii] - common[ii]))/den if den > 0 else 1.0
             scales /= robustMean(scales[fiberOK])
             coeffs = solve(rows, scales, use)
             scales[~fiberOK] = np.nan                # rejected fibers have no scale
@@ -409,10 +442,17 @@ class FitKernelSkyModelTask(Task):
         self.log.info("Fit kernel sky model to %d sky fibers (%d with a kernel) of %s",
                       len(skyIndex), np.sum([int(ff) in kernels for ff in spectra.fiberId[skyIndex]]),
                       spectra.identity)
+        commonBackground = None                     # the common background in counts on every fiber (commonBackgroundOrder)
+        if nCommon > 0:
+            tt = np.clip(np.nan_to_num((wavelength - 800.0)/170.0), -1.5, 1.5)
+            commonBackground = np.polynomial.legendre.legval(tt, solve.common)
+            self.log.info("Common background (counts) at t = -1, 0, 1:  %s",
+                          np.polynomial.legendre.legval([-1, 0, 1], solve.common))
         backgrounds = np.full_like(data, np.nan)    # each sky fiber's additive background (backgroundOrder), else NaN
         if self.config.backgroundOrder >= 0:
             backgrounds[skyIndex] = background[skyIndex]
         return Struct(sky1d=sky1d, model=model, scales=fiberScales, backgrounds=backgrounds, usedFraction=usedFraction,
+                      commonBackground=commonBackground, commonCoeffs=solve.common,
                       rejectedFibers=rejectedFibers, tMean=tMean, tHalf=tHalf)
 
 
