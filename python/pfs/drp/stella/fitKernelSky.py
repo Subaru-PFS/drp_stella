@@ -65,7 +65,8 @@ def readFiberKernels(filename: str) -> Dict[int, np.ndarray]:
     Returns
     -------
     kernels : `dict` [`int`: `numpy.ndarray`]
-        Each fiber's kernel, shape ``(2, 2H + 1)``, normalised to unit sum.
+        Each fiber's kernel, shape ``(2, 2H + 1)``, normalised to unit sum at
+        every wavelength.
     """
     data = np.load(filename)
     kernels = np.nanmedian(np.array([data[kk] for kk in data.files if kk.startswith("kernel_")]), axis=0)
@@ -95,6 +96,10 @@ def readFiberKernels(filename: str) -> Dict[int, np.ndarray]:
             for qq in range(1, kernel.shape[0]):     # the wavelength terms, if any are missing
                 if not np.all(np.isfinite(kernel[qq])):
                     kernel[qq] = 0.0
+                # each wavelength term sums to zero (its sum taken out along the constant part's
+                # shape), so the kernel sums to 1 at every wavelength:  it moves flux, but a colour
+                # term belongs to the fiber norms
+                kernel[qq] -= np.sum(kernel[qq])*kernel[0]
         result[int(fiberId)] = kernel
     if numRejected > 0:
         import lsst.log
