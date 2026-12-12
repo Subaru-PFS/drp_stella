@@ -33,6 +33,7 @@ from .interpolate import calculateDispersion, interpolateFlux, interpolateMask
 from .fitContinuum import FitContinuumTask
 from .modelWeights import ModelWeightsTask, resampleWeights
 from .subtractSky1d import subtractSky1d
+from .fitKernelSky import FitKernelSkyModelTask
 from .barycentricCorrection import applyBarycentricCorrection
 from .wavelengthSampling import WavelengthSamplingTask
 
@@ -91,6 +92,11 @@ class MergeArmsConfig(PipelineTaskConfig, pipelineConnections=MergeArmsConnectio
     selectSky = ConfigurableField(target=SelectFibersTask, doc="Select fibers for 1d sky subtraction")
     fitSkyModel = ConfigurableField(target=FitBlockedOversampledSplineTask,
                                     doc="Fit sky model over the focal plane")
+    doKernelSky = Field(dtype=bool, default=False,
+                        doc="Subtract the sky with one model per spectrograph and arm and each fiber's line-profile "
+                            "kernel (fitKernelSky), instead of the blocked spline (fitSkyModel)?")
+    fitKernelSky = ConfigurableField(target=FitKernelSkyModelTask,
+                                     doc="Fit sky model with each fiber's kernel")
     mask = ListField(dtype=str, default=["NO_DATA"], doc="Mask values to reject when combining")
     suspect = ListField(dtype=str, default=["SUSPECT"], doc="Mask values to allow if we're desperate")
     pfsConfigFile = Field(dtype=str, default="", doc="""Full pathname of pfsCalib file to use.
@@ -135,6 +141,7 @@ class MergeArmsTask(PipelineTask):
 
     selectSky: SelectFibersTask
     fitSkyModel: FitBlockedOversampledSplineTask
+    fitKernelSky: FitKernelSkyModelTask
     fitContinuum: FitContinuumTask
     modelWeights: ModelWeightsTask
 
@@ -143,6 +150,7 @@ class MergeArmsTask(PipelineTask):
         self.makeSubtask("wavelength")
         self.makeSubtask("selectSky")
         self.makeSubtask("fitSkyModel")
+        self.makeSubtask("fitKernelSky")
         self.makeSubtask("fitContinuum")
         self.makeSubtask("modelWeights")
         self.debugInfo = lsstDebug.Info(__name__)
@@ -545,7 +553,11 @@ class MergeArmsTask(PipelineTask):
         if len(skySpectra) == 0:
             raise RuntimeError("No sky spectra to use for sky subtraction")
 
-        sky1d = self.fitSkyModel.run(skySpectra, skyConfig)
+        if self.config.doKernelSky:
+            # A KernelOversampledSpline:  applyFluxCal and the coadds subtract the same model from the pfsArm
+            sky1d = self.fitKernelSky.run(spectra, pfsConfig, skyConfig.fiberId).sky1d
+        else:
+            sky1d = self.fitSkyModel.run(skySpectra, skyConfig)
         subtractSky1d(spectra, pfsConfig, sky1d)
         return sky1d
 

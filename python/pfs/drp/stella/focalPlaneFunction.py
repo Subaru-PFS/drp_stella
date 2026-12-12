@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type
 
+import astropy.io.fits
 import numpy as np
 from pfs.datamodel import (
     PfsBlockedOversampledSpline,
@@ -19,6 +20,7 @@ from pfs.drp.stella.datamodel import PfsFiberArraySet
 from pfs.drp.stella.interpolate import interpolate
 from pfs.utils.fiberids import FiberIds
 from scipy.interpolate import BSpline, InterpolatedUnivariateSpline, LSQUnivariateSpline, interp1d
+from scipy.ndimage import minimum_filter1d
 from scipy.stats import binned_statistic
 
 from .math import NormalizedPolynomial1D, NormalizedPolynomial2D, NormalizedPolynomialND
@@ -27,6 +29,56 @@ from .struct import Struct
 from .utils.math import robustRms
 
 from typing import Callable
+
+
+def segmentEdges(segments):
+    """The interior edges, in the wavelength coordinate, of a kernel's segments
+
+    ``segments`` is the number of equal segments of [-1, 1], or a sequence of
+    the interior edges themselves; ``None`` if the kernel's rows are powers of
+    the wavelength coordinate (``segments`` 0).
+    """
+    if isinstance(segments, dict) and "nodes" in segments:     # rows at wavelength nodes, interpolated linearly
+        return np.asarray(segments["nodes"], dtype=float)
+    if isinstance(segments, dict):               # rows by wavelength intervals (e.g. per line family)
+        return np.asarray(segments["edges"], dtype=float)
+    if np.ndim(segments) == 0:
+        num = int(segments)
+        return None if num <= 0 else -1 + 2*np.arange(1, num)/num
+    return np.asarray(segments, dtype=float)
+
+
+def kernelTap(kernel: np.ndarray, nn: int, tt, segments=0, wavelength=None):
+    """Tap ``nn`` of a kernel at the wavelength coordinate ``tt``
+
+    With ``segments`` 0 the kernel's rows are the coefficients of powers of
+    ``tt``:  ``kernel[0, nn] + tt*kernel[1, nn] + tt**2*kernel[2, nn] + ...``.
+    Otherwise row ``s`` is the kernel for the ``s``-th segment of ``tt``:
+    ``segments`` equal segments of [-1, 1], or the segments between the
+    interior edges ``segments`` (`segmentEdges`; ``tt`` beyond the ends uses
+    the end segments).  ``segments`` may also be a `dict` mapping wavelength
+    intervals (``edges``, nm) to rows (``rows``, one per interval), e.g. a
+    kernel per line family; then ``wavelength`` (nm) selects the row. With a
+    `dict` holding ``nodes`` (nm) instead, row ``s`` is the kernel at the
+    ``s``-th node, interpolated linearly in ``wavelength`` between nodes
+    (constant beyond the end nodes).
+    """
+    if isinstance(segments, dict) and "nodes" in segments:
+        nodes = np.asarray(segments["nodes"], dtype=float)
+        wl = np.clip(np.nan_to_num(np.asarray(wavelength, dtype=float), nan=nodes[0]), nodes[0], nodes[-1])
+        lower = np.clip(np.searchsorted(nodes, wl, side="right") - 1, 0, len(nodes) - 2)
+        frac = (wl - nodes[lower])/(nodes[lower + 1] - nodes[lower])
+        return (1 - frac)*kernel[lower, nn] + frac*kernel[lower + 1, nn]
+    if isinstance(segments, dict):
+        index = np.asarray(segments["rows"])[np.searchsorted(segments["edges"], np.nan_to_num(wavelength), side="right")]
+        return kernel[index, nn]
+    edges = segmentEdges(segments)
+    if edges is not None:
+        return kernel[np.searchsorted(edges, np.asarray(tt), side="right"), nn]
+    result = kernel[0, nn]
+    for qq in range(1, kernel.shape[0]):
+        result = result + tt**qq*kernel[qq, nn]
+    return result
 
 if TYPE_CHECKING:
     import matplotlib
@@ -42,6 +94,10 @@ __all__ = (
     "FocalPlanePolynomial",
     "ConstantPerFiber",
     "FiberPolynomials",
+    "PfsKernelOversampledSpline",
+    "bandedSelectedInverse",
+    "bandedVariance",
+    "KernelOversampledSpline",
 )
 
 
@@ -2017,3 +2073,325 @@ class FiberPolynomials(FocalPlaneFunction):
             radius=radius,
             rms=rms,
         )
+
+
+def bandedSelectedInverse(normal) -> np.ndarray:
+    """The band of the inverse of a banded symmetric positive-definite matrix
+
+    The inverse of a banded matrix is dense, but the variance of a linear
+    combination ``r . c`` of the coefficients ``c`` whose rows ``r`` have
+    non-zero elements within the band needs only the inverse's elements
+    within the band. These follow from the banded Cholesky factor by a
+    backward recursion (the "selected inverse"), in O(n w^2) for bandwidth w.
+
+    Parameters
+    ----------
+    normal : `scipy.sparse` matrix, shape ``(n, n)``
+        Banded symmetric positive-definite matrix (e.g. least-squares normal
+        equations, whose inverse is the coefficients' covariance).
+
+    Returns
+    -------
+    band : `numpy.ndarray` of `float`, shape ``(w + 1, n)``
+        ``band[d, i]`` is the inverse's element ``(i + d, i)``.
+    """
+    from scipy.linalg import cholesky_banded
+    coo = normal.tocoo()
+    n = normal.shape[0]
+    width = int(np.max(np.abs(coo.row - coo.col))) if coo.nnz else 0
+    ab = np.zeros((width + 1, n))
+    lower = coo.row >= coo.col
+    ab[(coo.row - coo.col)[lower], coo.col[lower]] = coo.data[lower]
+    chol = cholesky_banded(ab, lower=True)       # chol[d, i] = L[i + d, i]
+    band = np.zeros((width + 1, n))
+    for ii in range(n - 1, -1, -1):
+        num = min(width, n - 1 - ii)
+        diag = chol[0, ii]
+        if num == 0:
+            band[0, ii] = 1.0/diag**2
+            continue
+        ll = chol[1:num + 1, ii]                 # L[ii + k, ii], k = 1..num
+        # Z[ii + a, ii + b] for a, b = 1..num, from the band already computed
+        aa, bb = np.meshgrid(np.arange(1, num + 1), np.arange(1, num + 1), indexing="ij")
+        lo, hi = np.minimum(aa, bb), np.maximum(aa, bb)
+        sub = band[hi - lo, ii + lo]
+        column = -(sub @ ll)/diag                # Z[ii + k, ii]
+        band[1:num + 1, ii] = column
+        band[0, ii] = 1.0/diag**2 - (ll @ column)/diag
+    return band
+
+
+def bandedVariance(rows, band: np.ndarray) -> np.ndarray:
+    """The variance of each of ``rows @ coeffs``, given the band of the coefficients' covariance
+
+    Parameters
+    ----------
+    rows : `scipy.sparse` matrix, shape ``(M, n)``
+        Each row's linear combination of the coefficients; its non-zero
+        elements must lie within the band.
+    band : `numpy.ndarray` of `float`, shape ``(w + 1, n)``
+        ``band[d, i]`` is the covariance of coefficients ``i + d`` and ``i``
+        (`bandedSelectedInverse`).
+
+    Returns
+    -------
+    variance : `numpy.ndarray` of `float`, shape ``(M,)``
+    """
+    import scipy.sparse as sp
+    rows = sp.csr_matrix(rows)
+    n = rows.shape[1]
+    variance = np.asarray(rows.multiply(rows) @ band[0]).ravel()
+    for dd in range(1, band.shape[0]):
+        shifted = rows @ sp.eye(n, k=-dd, format="csr")      # column i holds rows' column i + dd
+        variance += 2*np.asarray(rows.multiply(shifted) @ band[dd]).ravel()
+    return variance
+
+
+class PfsKernelOversampledSpline(PfsFocalPlaneFunction):
+    """I/O for `KernelOversampledSpline` (prototype:  to move to the datamodel
+    package)
+
+    Parameters
+    ----------
+    knots : `numpy.ndarray` of `float`
+        Spline knots.
+    coeffs : `numpy.ndarray` of `float`
+        Spline coefficients.
+    splineOrder : `int`
+        Order of spline.
+    fiberId : `numpy.ndarray` of `int`, shape ``(N,)``
+        Fibers with a kernel.
+    kernels : `numpy.ndarray` of `float`, shape ``(N, 2, 2H + 1)``
+        Each fiber's kernel:  constant and wavelength-linear parts.
+    tMean, tHalf : `numpy.ndarray` of `float`, shape ``(N,)``
+        Each fiber's wavelength coordinate for the linear part,
+        ``t = (wavelength - tMean)/tHalf``.
+    defaultValue : `float`
+        Value outside the spline's range.
+    step : `float`
+        Spacing of the kernels' taps in wavelength (nm); 0 for pixels.
+    covariance : `numpy.ndarray` of `float`, shape ``(w + 1, len(coeffs))``, optional
+        The band of the coefficients' covariance (`bandedSelectedInverse`):
+        ``covariance[d, i]`` is that of coefficients ``i + d`` and ``i``.
+        Without it, the model's variances are zero.
+    segments : `int`, optional
+        If > 0, each kernel's rows are its values in that many equal segments
+        of the wavelength coordinate (`kernelTap`), not polynomial terms.
+    """
+
+    def __init__(self, knots, coeffs, splineOrder, fiberId, kernels, tMean, tHalf, defaultValue, step=0.0,
+                 covariance=None, segments=0):
+        self.knots = np.asarray(knots, dtype=float)
+        self.coeffs = np.asarray(coeffs, dtype=float)
+        self.splineOrder = int(splineOrder)
+        self.fiberId = np.asarray(fiberId, dtype=int)
+        self.kernels = np.asarray(kernels, dtype=float)
+        if self.kernels.ndim != 3:  # e.g. flattened on reading
+            self.kernels = self.kernels.reshape(len(self.fiberId), 2, -1)
+        self.tMean = np.asarray(tMean, dtype=float)
+        self.tHalf = np.asarray(tHalf, dtype=float)
+        self.defaultValue = float(defaultValue)
+        self.step = float(step)
+        self.covariance = None if covariance is None else np.asarray(covariance, dtype=float)
+        if isinstance(segments, dict):
+            self.segments = dict(segments)
+        else:
+            self.segments = int(segments) if np.ndim(segments) == 0 else tuple(float(ee) for ee in segments)
+
+    @classmethod
+    def fromFits(cls, fits: astropy.io.fits.HDUList) -> "PfsKernelOversampledSpline":
+        spline = fits["SPLINE"]
+        fibers = fits["FIBERS"]
+        return cls(spline.data["knots"][0], spline.data["coeffs"][0], spline.header["ORDER"],
+                   fibers.data["fiberId"], fits["KERNELS"].data, fibers.data["tMean"], fibers.data["tHalf"],
+                   float(spline.header["DEFAULT"]), float(spline.header.get("STEP", 0.0)),
+                   fits["COVARIANCE"].data if "COVARIANCE" in fits else None,
+                   (dict(edges=fits["SEGMENTMAP"].data["edges"][0], rows=fits["SEGMENTMAP"].data["rows"][0])
+                    if "SEGMENTMAP" in fits else
+                    [float(ee) for ee in spline.header["SEGEDGES"].split(",")] if "SEGEDGES" in spline.header
+                    else int(spline.header.get("SEGMENTS", 0))))
+
+    def toFits(self) -> astropy.io.fits.HDUList:
+        header = astropy.io.fits.Header()
+        header["ORDER"] = self.splineOrder
+        header["DEFAULT"] = self.defaultValue if np.isfinite(self.defaultValue) else str(self.defaultValue)
+        header["STEP"] = (self.step, "kernel tap spacing (nm); 0: pixels")
+        edges = segmentEdges(self.segments)
+        numRows = (len(self.segments["nodes"]) if isinstance(self.segments, dict) and "nodes" in self.segments
+                   else int(np.max(self.segments["rows"])) + 1 if isinstance(self.segments, dict)
+                   else 0 if edges is None else len(edges) + 1)
+        header["SEGMENTS"] = (numRows, "kernel rows: segments of t (0: powers of t)")
+        if not isinstance(self.segments, dict) and np.ndim(self.segments) > 0:
+            header["SEGEDGES"] = (",".join(f"{ee:g}" for ee in edges), "interior edges of the segments in t")
+        spline = astropy.io.fits.BinTableHDU.from_columns(
+            [astropy.io.fits.Column("knots", format=f"{len(self.knots)}D", array=[self.knots]),
+             astropy.io.fits.Column("coeffs", format=f"{len(self.coeffs)}D", array=[self.coeffs])],
+            header=header, name="SPLINE")
+        fibers = astropy.io.fits.BinTableHDU.from_columns(
+            [astropy.io.fits.Column("fiberId", format="J", array=self.fiberId),
+             astropy.io.fits.Column("tMean", format="D", array=self.tMean),
+             astropy.io.fits.Column("tHalf", format="D", array=self.tHalf)],
+            name="FIBERS")
+        kernels = astropy.io.fits.ImageHDU(self.kernels, name="KERNELS")
+        hdus = [spline, fibers, kernels]
+        if self.covariance is not None:
+            hdus.append(astropy.io.fits.ImageHDU(self.covariance, name="COVARIANCE"))
+        if isinstance(self.segments, dict) and "nodes" in self.segments:     # kernel rows at wavelength nodes
+            nd = np.asarray(self.segments["nodes"], float)
+            hdus.append(astropy.io.fits.BinTableHDU.from_columns(
+                [astropy.io.fits.Column("nodes", format=f"{len(nd)}D", array=[nd])], name="SEGMENTNODES"))
+        elif isinstance(self.segments, dict):          # kernel rows by wavelength intervals
+            ee, rr = np.asarray(self.segments["edges"], float), np.asarray(self.segments["rows"], int)
+            hdus.append(astropy.io.fits.BinTableHDU.from_columns(
+                [astropy.io.fits.Column("edges", format=f"{len(ee)}D", array=[ee]),
+                 astropy.io.fits.Column("rows", format=f"{len(rr)}J", array=[rr])], name="SEGMENTMAP"))
+        return astropy.io.fits.HDUList(hdus=hdus)
+
+
+class KernelOversampledSpline(FocalPlaneFunction):
+    """An oversampled spline in wavelength with each fiber's line-profile
+    kernel applied along its own pixels
+
+    The spline is the sky on the spectrograph's standard line profile; each
+    fiber's sky is ``K_f (x) m`` evaluated on the wavelength array provided,
+    which must be the fiber's pixel grid (as for a ``pfsArm``):  the kernel
+    acts on pixels, ``sum_j (k0_j + t k1_j) m(pixel - j)``, with ``t`` the
+    fiber's wavelength coordinate; or, if ``step`` > 0, on wavelength,
+    ``sum_j (k0_j + t k1_j) m(wavelength - j step)``. Fibers without a kernel get the spline
+    itself. Pixels whose kernel reaches beyond the array or the spline's range
+    get the spline itself, and are masked; pixels outside the range get
+    ``defaultValue``, and are masked.
+
+    Parameters
+    ----------
+    knots : `numpy.ndarray` of `float`
+        Spline knots.
+    coeffs : `numpy.ndarray` of `float`
+        Spline coefficients.
+    splineOrder : `int`
+        Order of spline.
+    fiberId : `numpy.ndarray` of `int`, shape ``(N,)``
+        Fibers with a kernel.
+    kernels : `numpy.ndarray` of `float`, shape ``(N, 2, 2H + 1)``
+        Each fiber's kernel:  constant and wavelength-linear parts.
+    tMean, tHalf : `numpy.ndarray` of `float`, shape ``(N,)``
+        Each fiber's wavelength coordinate for the linear part,
+        ``t = (wavelength - tMean)/tHalf``.
+    defaultValue : `float`
+        Value outside the spline's range.
+    step : `float`
+        Spacing of the kernels' taps in wavelength (nm); 0 for pixels.
+    """
+
+    DamdClass = PfsKernelOversampledSpline
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._values = BSpline(self.knots, self.coeffs, self.splineOrder, extrapolate=False)
+        self._index = {int(ff): ii for ii, ff in enumerate(self.fiberId)}
+
+    @classmethod
+    def fitArrays(cls, *args, **kwargs) -> "KernelOversampledSpline":
+        """Not available:  the fit needs each fiber's kernel and pixel grid
+        (`pfs.drp.stella.fitKernelSky.FitKernelSkyModelTask`)"""
+        raise NotImplementedError("Use FitKernelSkyModelTask to fit a KernelOversampledSpline")
+
+    @property
+    def halfWidth(self) -> int:
+        """Half-width of the kernels (pixels)"""
+        return self.kernels.shape[-1]//2
+
+    def evaluate(self, wavelengths: np.ndarray, fiberIds: np.ndarray, positions: np.ndarray) -> Struct:
+        """Evaluate the function for the provided fibers
+
+        Parameters
+        ----------
+        wavelengths : `numpy.ndarray` of shape ``(N, M)``
+            Wavelength arrays:  each fiber's pixel grid.
+        fiberIds : `numpy.ndarray` of `int` of shape ``(N,)``
+            Fiber identifiers.
+        positions : `numpy.ndarray` of shape ``(N, 2)``
+            Focal-plane positions (unused).
+
+        Returns
+        -------
+        values : `numpy.ndarray` of `float`, shape ``(N, M)``
+            Each fiber's sky.
+        masks : `numpy.ndarray` of `bool`, shape ``(N, M)``
+            Indicates whether the value at each position is invalid.
+        variances : `numpy.ndarray` of `float`, shape ``(N, M)``
+            Variances for each position:  the model's own, from the
+            coefficients' covariance (zero without it).
+        """
+        wavelengths = np.asarray(wavelengths, dtype=float)
+        halfWidth = self.halfWidth
+        lo, hi = self.knots[0], self.knots[-1]
+        with np.errstate(invalid="ignore"):
+            inRange = np.isfinite(wavelengths) & (wavelengths >= lo) & (wavelengths <= hi)
+        spline = np.where(inRange, self._values(np.where(inRange, wavelengths, lo)), 0.0)
+        # Pixels whose kernel stays within the array and the spline's range
+        covered = minimum_filter1d(inRange.astype(np.uint8), 2*halfWidth + 1, axis=1, mode="constant", cval=0) > 0
+        values = np.where(inRange, spline, self.defaultValue)
+        masks = ~inRange
+        for ii, ff in enumerate(fiberIds):
+            jj = self._index.get(int(ff))
+            if jj is None:
+                continue
+            kernel = self.kernels[jj]
+            tt = (wavelengths[ii] - self.tMean[jj])/self.tHalf[jj] if np.isfinite(self.tHalf[jj]) else 0.0
+            tt = np.nan_to_num(tt)
+            conv = np.zeros_like(spline[ii])
+            if self.step > 0:
+                cover = inRange[ii].copy()
+                for nn, shift in enumerate(range(-halfWidth, halfWidth + 1)):
+                    shifted = self._values(wavelengths[ii] - shift*self.step)  # m(wavelength - shift step)
+                    cover &= np.isfinite(shifted)
+                    conv += kernelTap(kernel, nn, tt, self.segments, wavelengths[ii])*np.nan_to_num(shifted)
+            else:
+                cover = covered[ii]
+                for nn, shift in enumerate(range(-halfWidth, halfWidth + 1)):
+                    conv += kernelTap(kernel, nn, tt, self.segments, wavelengths[ii])*np.roll(spline[ii], shift)  # m(pixel - shift)
+            values[ii] = np.where(cover, conv, values[ii])
+            masks[ii] = ~cover
+        variances = np.zeros_like(values)
+        if self.covariance is not None:
+            for ii, ff in enumerate(fiberIds):
+                rows = self.designRows(wavelengths[ii], int(ff))
+                variances[ii] = np.where(masks[ii], 0.0, bandedVariance(rows, self.covariance))
+        return Struct(values=values, masks=masks, variances=variances)
+
+    def designRows(self, wavelength: np.ndarray, fiberId: int):
+        """The model on one fiber's pixels as a linear combination of the spline's coefficients
+
+        Parameters
+        ----------
+        wavelength : `numpy.ndarray` of `float`, shape ``(M,)``
+            The fiber's pixel grid.
+        fiberId : `int`
+            The fiber.
+
+        Returns
+        -------
+        rows : `scipy.sparse.csr_matrix`, shape ``(M, len(coeffs))``
+            ``rows @ coeffs`` is the fiber's model (where it is covered).
+        """
+        import scipy.sparse as sp
+        lo, hi = self.knots[0], self.knots[-1]
+        wl = np.clip(np.nan_to_num(wavelength, nan=lo), lo, hi)
+        basis = BSpline.design_matrix(wl, self.knots, self.splineOrder).tocsr()
+        jj = self._index.get(int(fiberId))
+        if jj is None:
+            return basis
+        kernel = self.kernels[jj]
+        tt = np.nan_to_num((wavelength - self.tMean[jj])/self.tHalf[jj]) if np.isfinite(self.tHalf[jj]) else 0.0
+        numPixels = len(wavelength)
+        rows = None
+        for nn, shift in enumerate(range(-self.halfWidth, self.halfWidth + 1)):
+            tap = sp.diags(kernelTap(kernel, nn, tt, self.segments, wavelength)*np.ones(numPixels))
+            if self.step > 0:
+                term = tap @ BSpline.design_matrix(np.clip(wl - shift*self.step, lo, hi), self.knots,
+                                                   self.splineOrder).tocsr()
+            else:
+                term = tap @ sp.eye(numPixels, k=-shift, format="csr") @ basis      # m(pixel - shift)
+            rows = term if rows is None else rows + term
+        return rows.tocsr()
