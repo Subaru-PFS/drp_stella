@@ -10,7 +10,7 @@ from lsst.pex.config import Config, Field, ListField, DictField
 from lsst.pipe.base import Task, Struct
 
 from pfs.datamodel import PfsConfig, PfsFiberArraySet
-from .focalPlaneFunction import KernelOversampledSpline, bandedSelectedInverse, kernelTap, segmentEdges
+from .focalPlaneFunction import KernelOversampledSpline, bandedSelectedInverse, kernelDesign, kernelTap, segmentEdges
 from .subtractSky1d import subtractSky1d
 
 __all__ = ("FitKernelSkyModelConfig", "FitKernelSkyModelTask", "readFiberKernels", "subtractKernelSky")
@@ -250,7 +250,11 @@ class FitKernelSkyModelTask(Task):
         def kernelRows(ii, tt):
             """The kernel applied to the spline basis on the fiber's pixels:  on pixels, or on wavelength"""
             if kernelStep <= 0:
-                return kernelMatrix(ii, tt) @ bases[ii]
+                kk = fiberKernels[ii]
+                wl = np.nan_to_num(wavelength[ii], nan=wlMin)
+                taps = np.array([kernelTap(kk, nn, tt, segments, wl)*np.ones(numPixels)
+                                 for nn in range(2*halfWidth + 1)])
+                return kernelDesign(bases[ii], taps)
             kk = fiberKernels[ii]
             wl = np.nan_to_num(wavelength[ii], nan=wlMin)
             return sum(sp.diags(kernelTap(kk, nn, tt, segments, wl)) @
@@ -263,13 +267,21 @@ class FitKernelSkyModelTask(Task):
                        for nn, jj in enumerate(range(-halfWidth, halfWidth + 1))).tocsr()
 
         def solve(rows, scales, use):
-            AA = sp.csr_matrix((numCoeffs, numCoeffs))
-            bb = np.zeros(numCoeffs)
-            for (ii, KB), ss in zip(rows, scales):
-                ww = np.where(use[ii], weight[ii], 0.0)
-                KBw = KB.multiply((ww*ss*ss)[:, None]).tocsr()
-                AA = AA + KB.T @ KBw
-                bb += ss*(KB.multiply(ww[:, None]).tocsr().T @ np.nan_to_num(data[ii] - background[ii]))
+            # The normal equations from all the fibers' rows stacked once (per set of rows):  A^T W A and A^T W d
+            if getattr(solve, "rows", None) is not rows:
+                solve.rows = rows
+                solve.index = np.array([ii for ii, KB in rows], dtype=int)
+                solve.stacked = sp.vstack([KB for ii, KB in rows], format="csr")
+                solve.stackedT = solve.stacked.T.tocsr()
+                solve.counts = np.diff(solve.stacked.indptr)
+            idx = solve.index
+            ss = np.asarray(scales, dtype=float)[:, None]
+            ww = np.where(use[idx], weight[idx], 0.0)
+            rowWeight = (ww*ss*ss).ravel()
+            weighted = solve.stacked.copy()
+            weighted.data *= np.repeat(rowWeight, solve.counts)
+            AA = solve.stackedT @ weighted
+            bb = solve.stackedT @ (ww*ss*np.nan_to_num(data[idx] - background[idx])).ravel()
             AA = AA + 1e-9*AA.diagonal().max()*sp.eye(numCoeffs)
             solve.normal = AA                    # the last fit's normal matrix:  its inverse is the coefficients' covariance
             return spsolve(AA.tocsc(), bb)
@@ -390,7 +402,7 @@ class FitKernelSkyModelTask(Task):
         covariance = bandedSelectedInverse(solve.normal) if self.config.doVariance else None
         sky1d = KernelOversampledSpline(knots, coeffs, 3, spectra.fiberId[haveKernel], fiberKernels[haveKernel],
                                         tMean[haveKernel], tHalf[haveKernel], 0.0, kernelStep, covariance, segments)
-        evaluated = sky1d.evaluate(wavelength, spectra.fiberId, np.zeros((numFibers, 2)))
+        evaluated = sky1d.evaluate(wavelength, spectra.fiberId, np.zeros((numFibers, 2)), withVariance=False)
         model = np.where(evaluated.masks, np.nan, evaluated.values)
         fiberScales = np.full(numFibers, np.nan)
         fiberScales[skyIndex] = scales
