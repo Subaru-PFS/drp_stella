@@ -38,7 +38,8 @@ def segmentEdges(segments):
     the interior edges themselves; ``None`` if the kernel's rows are powers of
     the wavelength coordinate (``segments`` 0).
     """
-    if isinstance(segments, dict) and "nodes" in segments:     # rows at wavelength nodes, interpolated linearly
+    # rows at wavelength nodes, interpolated linearly
+    if isinstance(segments, dict) and "nodes" in segments:
         return np.asarray(segments["nodes"], dtype=float)
     if isinstance(segments, dict):               # rows by wavelength intervals (e.g. per line family)
         return np.asarray(segments["edges"], dtype=float)
@@ -70,7 +71,8 @@ def kernelTap(kernel: np.ndarray, nn: int, tt, segments=0, wavelength=None):
         frac = (wl - nodes[lower])/(nodes[lower + 1] - nodes[lower])
         return (1 - frac)*kernel[lower, nn] + frac*kernel[lower + 1, nn]
     if isinstance(segments, dict):
-        index = np.asarray(segments["rows"])[np.searchsorted(segments["edges"], np.nan_to_num(wavelength), side="right")]
+        index = np.asarray(segments["rows"])[np.searchsorted(segments["edges"], np.nan_to_num(wavelength),
+                                                             side="right")]
         return kernel[index, nn]
     edges = segmentEdges(segments)
     if edges is not None:
@@ -105,13 +107,15 @@ def kernelDesign(basis, taps: np.ndarray):
         rr.append(target[ok])
         cc.append(basis.indices[ok])
         vv.append(taps[nn][target[ok]]*basis.data[ok])
-    return sp.csr_matrix((np.concatenate(vv), (np.concatenate(rr), np.concatenate(cc))), shape=(numPixels, numCols))
+    return sp.csr_matrix((np.concatenate(vv), (np.concatenate(rr), np.concatenate(cc))),
+                         shape=(numPixels, numCols))
 
 
 def kernelTaps(kernel: np.ndarray, tt, segments=0, wavelength=None, numPixels=None) -> np.ndarray:
     """All of a kernel's taps at each pixel, shape ``(numTaps, numPixels)`` (`kernelTap` for every tap)"""
     numTaps = kernel.shape[-1]
-    if segmentEdges(segments) is None and not isinstance(segments, dict):     # powers of tt:  all taps at once
+    # powers of tt:  all taps at once
+    if segmentEdges(segments) is None and not isinstance(segments, dict):
         tt = np.asarray(tt, dtype=float)
         if numPixels is not None:
             tt = np.broadcast_to(tt, (numPixels,))
@@ -128,7 +132,8 @@ def kernelTaps(kernel: np.ndarray, tt, segments=0, wavelength=None, numPixels=No
 
 
 def windowVariance(basis, taps: np.ndarray, band: np.ndarray) -> np.ndarray:
-    """The variance of each pixel of ``kernelDesign(basis, taps) @ coeffs``, from the band of the coefficients' covariance
+    """The variance of each pixel of ``kernelDesign(basis, taps) @ coeffs``, from the band of the
+    coefficients' covariance
 
     Each pixel's row has its non-zero elements in a short run of columns, so
     it is held as a dense window (start column and values) and its variance
@@ -145,7 +150,6 @@ def windowVariance(basis, taps: np.ndarray, band: np.ndarray) -> np.ndarray:
     if nonEmpty.any():
         first[nonEmpty] = np.minimum.reduceat(basis.indices, basis.indptr[:-1][nonEmpty])
     rowOf = np.repeat(np.arange(numPixels), counts)
-    offset = np.arange(len(basis.indices)) - basis.indptr[:-1][rowOf]       # each element's place within its row
     # each output pixel's first column:  the smallest first column of the basis rows it draws on
     lowest = np.full(numPixels, np.iinfo(np.int64).max)
     for nn in range(numTaps):
@@ -163,7 +167,8 @@ def windowVariance(basis, taps: np.ndarray, band: np.ndarray) -> np.ndarray:
     for nn in range(numTaps):
         target = rowOf + (nn - halfWidth)
         ok = (target >= 0) & (target < numPixels)
-        window[target[ok], basis.indices[ok] - lowest[target[ok]]] += taps[nn][target[ok]]*basis.data[ok]   # distinct within a tap
+        # distinct within a tap
+        window[target[ok], basis.indices[ok] - lowest[target[ok]]] += taps[nn][target[ok]]*basis.data[ok]
     numCoeffs = band.shape[1]
     cols = lowest[:, None] + np.arange(window.shape[1])[None, :]
     valid = cols < numCoeffs
@@ -2431,7 +2436,8 @@ class KernelOversampledSpline(FocalPlaneFunction):
             inRange = np.isfinite(wavelengths) & (wavelengths >= lo) & (wavelengths <= hi)
         spline = np.where(inRange, self._values(np.where(inRange, wavelengths, lo)), 0.0)
         # Pixels whose kernel stays within the array and the spline's range
-        covered = minimum_filter1d(inRange.astype(np.uint8), 2*halfWidth + 1, axis=1, mode="constant", cval=0) > 0
+        covered = minimum_filter1d(inRange.astype(np.uint8), 2*halfWidth + 1, axis=1, mode="constant",
+                                   cval=0) > 0
         values = np.where(inRange, spline, self.defaultValue)
         masks = ~inRange
         for ii, ff in enumerate(fiberIds):
@@ -2465,7 +2471,8 @@ class KernelOversampledSpline(FocalPlaneFunction):
                     continue
                 wl = np.clip(np.nan_to_num(wavelengths[ii], nan=lo), lo, hi)
                 basis = BSpline.design_matrix(wl, self.knots, self.splineOrder).tocsr()
-                tt = np.nan_to_num((wavelengths[ii] - self.tMean[jj])/self.tHalf[jj]) if np.isfinite(self.tHalf[jj]) else 0.0
+                tt = (np.nan_to_num((wavelengths[ii] - self.tMean[jj])/self.tHalf[jj])
+                      if np.isfinite(self.tHalf[jj]) else 0.0)
                 taps = kernelTaps(self.kernels[jj], tt, self.segments, wavelengths[ii], len(wl))
                 variances[ii] = np.where(masks[ii], 0.0, windowVariance(basis, taps, self.covariance))
         return Struct(values=values, masks=masks, variances=variances)
@@ -2493,7 +2500,8 @@ class KernelOversampledSpline(FocalPlaneFunction):
         if jj is None:
             return basis
         kernel = self.kernels[jj]
-        tt = np.nan_to_num((wavelength - self.tMean[jj])/self.tHalf[jj]) if np.isfinite(self.tHalf[jj]) else 0.0
+        tt = (np.nan_to_num((wavelength - self.tMean[jj])/self.tHalf[jj])
+              if np.isfinite(self.tHalf[jj]) else 0.0)
         numPixels = len(wavelength)
         if self.step <= 0:                      # m(pixel - shift), all the taps at once
             taps = np.array([kernelTap(kernel, nn, tt, self.segments, wavelength)*np.ones(numPixels)

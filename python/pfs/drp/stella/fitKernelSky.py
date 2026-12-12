@@ -10,16 +10,16 @@ from lsst.pex.config import Config, Field, ListField, DictField
 from lsst.pipe.base import Task, Struct
 
 from pfs.datamodel import PfsConfig, PfsFiberArraySet
-from .focalPlaneFunction import KernelOversampledSpline, bandedSelectedInverse, kernelDesign, kernelTap, segmentEdges
+from .focalPlaneFunction import (KernelOversampledSpline, bandedSelectedInverse, kernelDesign, kernelTap,
+                                 segmentEdges)
 from .subtractSky1d import subtractSky1d
 
 __all__ = ("FitKernelSkyModelConfig", "FitKernelSkyModelTask", "readFiberKernels", "subtractKernelSky")
 
 
-
 def robustMean(values, nSigma=5.0, maxIter=5):
-    """The mean of the finite values after rejecting gross outliers (beyond nSigma robust sigma about the median,
-    iterated):  robust in the estimation, but a mean, as sums over fibers see means"""
+    """The mean of the finite values after rejecting gross outliers (beyond nSigma robust sigma about the
+    median, iterated):  robust in the estimation, but a mean, as sums over fibers see means"""
     values = np.asarray(values, dtype=float)
     values = values[np.isfinite(values)]
     keep = np.ones(len(values), dtype=bool)
@@ -31,6 +31,7 @@ def robustMean(values, nSigma=5.0, maxIter=5):
             break
         keep = new
     return np.mean(values[keep])
+
 
 class FiberKernels(dict):
     """Each fiber's kernel, indexed by fiberId, with the kernels' form:
@@ -53,7 +54,8 @@ def readFiberKernels(filename: str) -> Dict[int, np.ndarray]:
     This is a prototype format (the analysis' ``kernels_*.npz``): ``fiberId``
     and one or more ``kernel_*`` arrays of shape ``(numFibers, 1 + order, 2H + 1)``,
     the kernel's constant part and its coefficients of the wavelength
-    coordinate's powers (order 1:  linear), which are combined by their median. It is to become a calibration product.
+    coordinate's powers (order 1:  linear), which are combined by their median. It is to become a calibration
+    product.
 
     Parameters
     ----------
@@ -72,10 +74,12 @@ def readFiberKernels(filename: str) -> Dict[int, np.ndarray]:
         segments = tuple(float(ee) for ee in data["segmentEdges"])
     if "segmentMapEdges" in data.files:         # rows by wavelength intervals (e.g. per line family)
         segments = dict(edges=data["segmentMapEdges"], rows=data["segmentMapRows"])
-    if "segmentNodes" in data.files:            # rows at wavelength nodes (nm), interpolated linearly between them
+    # rows at wavelength nodes (nm), interpolated linearly between them
+    if "segmentNodes" in data.files:
         segments = dict(nodes=data["segmentNodes"])
     result = FiberKernels(segments=segments,
-                          wavelengthCoord=data["wavelengthCoord"] if "wavelengthCoord" in data.files else None)
+                          wavelengthCoord=(data["wavelengthCoord"]
+                                           if "wavelengthCoord" in data.files else None))
     numRejected = 0
     for fiberId, kernel in zip(data["fiberId"], kernels):
         norm = np.sum(kernel[0])
@@ -95,7 +99,8 @@ def readFiberKernels(filename: str) -> Dict[int, np.ndarray]:
     if numRejected > 0:
         import lsst.log
         lsst.log.Log.getLogger("pfs.drp.stella.fitKernelSky").warning(
-            "%d fibers in %s have no usable kernel (non-finite, or sum outside 0.5-1.5)", numRejected, filename)
+            "%d fibers in %s have no usable kernel (non-finite, or sum outside 0.5-1.5)",
+            numRejected, filename)
     return result
 
 
@@ -104,37 +109,42 @@ class FitKernelSkyModelConfig(Config):
     kernelFiles = DictField(keytype=str, itemtype=str, default={},
                             doc="Per-fiber kernel file for each arm (prototype: to become a calibration)")
     oversample = Field(dtype=float, default=1.25, doc="Spline knots per pixel")
-    mask = ListField(dtype=str, default=["NO_DATA", "BAD_FLAT", "BAD_FIBERNORMS", "SUSPECT", "BAD", "SAT", "CR"],
+    mask = ListField(dtype=str,
+                     default=["NO_DATA", "BAD_FLAT", "BAD_FIBERNORMS", "SUSPECT", "BAD", "SAT", "CR"],
                      doc="Mask planes to exclude from the fit")
     rejIterations = Field(dtype=int, default=2, doc="Rejection iterations")
     rejThreshold = Field(dtype=float, default=4.0, doc="Rejection threshold (sigma)")
     fiberRejThreshold = Field(dtype=float, default=5.0,
-                              doc="Reject sky fibers whose mean residual (chi) in the faint half of their pixels, or whose "
-                                  "rms chi, is more than this many robust sigma from the other sky fibers' (light that "
-                                  "is not sky-shaped:  objects, bright neighbours);  0:  never")
+                              doc="Reject sky fibers whose mean residual (chi) in the faint half of their "
+                                  "pixels, or whose rms chi, is more than this many robust sigma from the "
+                                  "other sky fibers' (light that is not sky-shaped:  objects, bright "
+                                  "neighbours);  0:  never")
     minUsedFraction = Field(dtype=float, default=0.9,
-                            doc="Report sky fibers keeping fewer than this fraction of their good pixels after rejection")
+                            doc="Report sky fibers keeping fewer than this fraction of their good pixels "
+                                "after rejection")
     fitScales = Field(dtype=bool, default=True,
-                      doc="Fit each sky fiber's scale (median 1) while building the model, so that the model is the "
-                          "typical fiber's sky, robust against fibers with low or high throughput? (Every fiber is "
-                          "subtracted with scale 1, i.e. its norm.)")
+                      doc="Fit each sky fiber's scale (median 1) while building the model, so that the model "
+                          "is the typical fiber's sky, robust against fibers with low or high throughput? "
+                          "(Every fiber is subtracted with scale 1, i.e. its norm.)")
     kernelStep = DictField(keytype=str, itemtype=float, default={},
-                           doc="Spacing of the kernels' taps in wavelength (nm) for each arm; absent or 0: pixels")
+                           doc="Spacing of the kernels' taps in wavelength (nm) for each arm; absent or 0: "
+                               "pixels")
     knotPhase = Field(dtype=float, default=0.0, doc="Phase of the knot grid, in units of the knot spacing")
     doVariance = Field(dtype=bool, default=True,
                        doc="Calculate the model's variance (the band of the coefficients' covariance)?")
     minSkyFibers = Field(dtype=int, default=1, doc="Minimum number of usable sky fibers")
     commonBackgroundOrder = Field(dtype=int, default=-1,
-                                  doc="Order of a Legendre polynomial in t = (wavelength - 800 nm)/170 nm for an additive "
-                                      "background common to the fibers in counts (so b/norm in each fiber's normalised "
-                                      "data), fitted with the model:  light that every fiber's extraction carries "
-                                      "whatever its throughput; -1: none")
+                                  doc="Order of a Legendre polynomial in t = (wavelength - 800 nm)/170 nm "
+                                      "for an additive background common to the fibers in counts (so b/norm "
+                                      "in each fiber's normalised data), fitted with the model:  light that "
+                                      "every fiber's extraction carries whatever its throughput; -1: none")
     backgroundOrder = Field(dtype=int, default=-1,
-                            doc="Order of a polynomial in wavelength fitted to each sky fiber as an additive background "
-                                "while building the model (light the scattered-light model leaves), so that it doesn't "
-                                "pull the model; -1: none")
+                            doc="Order of a polynomial in wavelength fitted to each sky fiber as an additive "
+                                "background while building the model (light the scattered-light model "
+                                "leaves), so that it doesn't pull the model; -1: none")
     snModel = Field(dtype=float, default=5.0,
-                    doc="Signal-to-noise of the model defining the pixels for the kernels' wavelength coordinate")
+                    doc="Signal-to-noise of the model defining the pixels for the kernels' wavelength "
+                        "coordinate")
 
 
 class FitKernelSkyModelTask(Task):
@@ -165,7 +175,8 @@ class FitKernelSkyModelTask(Task):
             filename = self.config.kernelFiles.get(arm)
             if filename:
                 self._kernels[arm] = readFiberKernels(filename)
-                self.log.info("Read %d fiber kernels for arm %s from %s", len(self._kernels[arm]), arm, filename)
+                self.log.info("Read %d fiber kernels for arm %s from %s",
+                              len(self._kernels[arm]), arm, filename)
             else:
                 self._kernels[arm] = {}
                 self.log.warning("No kernel file for arm %s: fitting without kernels", arm)
@@ -212,7 +223,8 @@ class FitKernelSkyModelTask(Task):
         bad = ((spectra.mask & spectra.flags.get(*self.config.mask)) != 0) | ~np.isfinite(data)
         bad |= ~np.isfinite(variance) | (variance <= 0) | ~np.isfinite(spectra.wavelength)
         with np.errstate(invalid="ignore"):
-            columnVariance = np.nanmedian(np.where(bad, np.nan, variance), axis=0)  # weights, not each pixel's
+            # weights, not each pixel's
+            columnVariance = np.nanmedian(np.where(bad, np.nan, variance), axis=0)
         weight = np.where(bad | ~(columnVariance > 0), 0.0, 1/np.where(columnVariance > 0, columnVariance, 1))
         isSky = np.isin(spectra.fiberId, skyFiberId) & ((weight > 0).sum(axis=1) > 100)
         if isSky.sum() < max(1, self.config.minSkyFibers):
@@ -223,7 +235,8 @@ class FitKernelSkyModelTask(Task):
         wlMin = np.min([np.min(wavelength[ii][good[ii]]) for ii in np.where(isSky)[0]])
         wlMax = np.max([np.max(wavelength[ii][good[ii]]) for ii in np.where(isSky)[0]])
         dispersion = np.nanmedian(np.diff(np.nanmedian(wavelength[isSky], axis=0)))
-        # Knots on a grid fixed in wavelength (not starting at wlMin), so that they don't move with the data's range
+        # Knots on a grid fixed in wavelength (not starting at wlMin), so that they don't move with the data's
+        # range
         spacing = np.round(dispersion/self.config.oversample, 5)  # the same for any subset of the fibers
         start = (np.floor(wlMin/spacing - self.config.knotPhase) + self.config.knotPhase)*spacing
         inner = np.arange(start, wlMax + 2*spacing, spacing)
@@ -242,11 +255,14 @@ class FitKernelSkyModelTask(Task):
         delta[0 if segmentEdges(segments) is None else slice(None), halfWidth] = 1.0
         fiberKernels = np.array([kernels.get(int(ff), delta) for ff in spectra.fiberId])
         shifts = {jj: sp.eye(numPixels, k=-jj, format="csr") for jj in range(-halfWidth, halfWidth + 1)}
-        # Pixels whose kernel stays within the array and the model's range (as KernelOversampledSpline.evaluate)
-        covered = minimum_filter1d(inRange.astype(np.uint8), 2*halfWidth + 1, axis=1, mode="constant", cval=0) > 0
+        # Pixels whose kernel stays within the array and the model's range
+        # (as KernelOversampledSpline.evaluate)
+        covered = minimum_filter1d(inRange.astype(np.uint8), 2*halfWidth + 1, axis=1, mode="constant",
+                                   cval=0) > 0
         if kernelStep > 0:
             with np.errstate(invalid="ignore"):
-                covered = ((wavelength - halfWidth*kernelStep >= wlMin) & (wavelength + halfWidth*kernelStep <= wlMax))
+                covered = ((wavelength - halfWidth*kernelStep >= wlMin)
+                           & (wavelength + halfWidth*kernelStep <= wlMax))
 
         def basis(ii):
             return BSpline.design_matrix(np.clip(np.nan_to_num(wavelength[ii], nan=wlMin), wlMin, wlMax),
@@ -268,7 +284,8 @@ class FitKernelSkyModelTask(Task):
 
         def kernelMatrix(ii, tt):
             kk = fiberKernels[ii]
-            return sum(sp.diags(kernelTap(kk, nn, tt, segments, np.nan_to_num(wavelength[ii], nan=wlMin))) @ shifts[jj]
+            return sum(sp.diags(kernelTap(kk, nn, tt, segments,
+                                          np.nan_to_num(wavelength[ii], nan=wlMin))) @ shifts[jj]
                        for nn, jj in enumerate(range(-halfWidth, halfWidth + 1))).tocsr()
 
         nCommon = self.config.commonBackgroundOrder + 1
@@ -278,11 +295,13 @@ class FitKernelSkyModelTask(Task):
             tt = np.clip(np.nan_to_num((wavelength[ii] - 800.0)/170.0), -1.5, 1.5)
             PP = np.polynomial.legendre.legvander(tt, nCommon - 1)
             with np.errstate(invalid="ignore", divide="ignore"):
-                inv = np.where(np.isfinite(spectra.norm[ii]) & (spectra.norm[ii] > 0), 1/spectra.norm[ii], 0.0)
+                inv = np.where(np.isfinite(spectra.norm[ii]) & (spectra.norm[ii] > 0),
+                               1/spectra.norm[ii], 0.0)
             return PP*inv[:, None]
 
         def solve(rows, scales, use):
-            # The normal equations from all the fibers' rows stacked once (per set of rows):  A^T W A and A^T W d
+            # The normal equations from all the fibers' rows stacked once (per set of rows):
+            # A^T W A and A^T W d
             if getattr(solve, "rows", None) is not rows:
                 solve.rows = rows
                 solve.index = np.array([ii for ii, KB in rows], dtype=int)
@@ -301,7 +320,8 @@ class FitKernelSkyModelTask(Task):
             dd = np.nan_to_num(data[idx] - background[idx])
             bb = solve.stackedT @ (ww*ss*dd).ravel()
             AA = AA + 1e-9*AA.diagonal().max()*sp.eye(numCoeffs)
-            solve.normal = AA                    # the last fit's normal matrix:  its inverse is the coefficients' covariance
+            # the last fit's normal matrix:  its inverse is the coefficients' covariance
+            solve.normal = AA
             if nCommon <= 0:
                 return spsolve(AA.tocsc(), bb)
             # The sky and the common background together:  [[A^T W A, A^T W P], [P^T W A, P^T W P]]
@@ -320,10 +340,12 @@ class FitKernelSkyModelTask(Task):
         skyIndex = np.where(isSky)[0]
         use = good & covered
         background = np.zeros_like(data)            # each sky fiber's additive background (backgroundOrder)
-        common = np.zeros_like(data)                # the background common to the fibers (commonBackgroundOrder)
+        # the background common to the fibers (commonBackgroundOrder)
+        common = np.zeros_like(data)
         solve.common = np.zeros(max(nCommon, 0))
-        # A first model without kernels:  it defines each fiber's wavelength coordinate for the kernels' linear term
-        # (the flux-weighted mean wavelength of the pixels where the model is significant, as the kernels were measured)
+        # A first model without kernels:  it defines each fiber's wavelength coordinate for the kernels'
+        # linear term (the flux-weighted mean wavelength of the pixels where the model is significant, as the
+        # kernels were measured)
         bases = {ii: basis(ii) for ii in skyIndex}
         rows = list(bases.items())
         coeffs = solve(rows, np.ones(len(rows)), use)
@@ -340,7 +362,8 @@ class FitKernelSkyModelTask(Task):
             tMean[ii] = np.sum(ww*wavelength[ii])/np.sum(ww)
             tHalf[ii] = 0.5*(np.max(wavelength[ii][near]) - np.min(wavelength[ii][near]))
         wavelengthCoord = getattr(kernels, "wavelengthCoord", None)
-        if wavelengthCoord is not None:             # the kernels' own fixed coordinate, the same for every fiber
+        # the kernels' own fixed coordinate, the same for every fiber
+        if wavelengthCoord is not None:
             tMean[:], tHalf[:] = wavelengthCoord
         with np.errstate(invalid="ignore"):
             tCoord = np.nan_to_num((wavelength - tMean[:, None])/tHalf[:, None])
@@ -357,23 +380,27 @@ class FitKernelSkyModelTask(Task):
                 ww = np.where(use[ii], weight[ii], 0.0)
                 if self.config.fitScales:
                     if iteration == 0:
-                        # A robust first scale, the median ratio where the model is significant, so that a few wild
-                        # unmasked pixels (e.g. 3e5 counts in four pixels of one SKY fiber) can't set it and the
-                        # rejection, relative to it, can't then discard the fiber's good pixels;  the scales returned
-                        # are least-squares ones over the pixels that survive
+                        # A robust first scale, the median ratio where the model is significant, so that a few
+                        # wild unmasked pixels (e.g. 3e5 counts in four pixels of one SKY fiber) can't set
+                        # it and the rejection, relative to it, can't then discard the fiber's good pixels;
+                        # the scales returned are least-squares ones over the pixels that survive
                         sig = use[ii] & np.isfinite(data[ii]) & (fit*np.sqrt(ww) > self.config.snModel)
-                        scales[nn] = np.median((data[ii] - common[ii])[sig]/fit[sig]) if sig.sum() >= 10 else 1.0
+                        scales[nn] = (np.median((data[ii] - common[ii])[sig]/fit[sig])
+                                      if sig.sum() >= 10 else 1.0)
                     else:
                         den = np.sum(ww*fit*fit)
-                        scales[nn] = np.sum(ww*fit*np.nan_to_num(data[ii] - background[ii] - common[ii]))/den if den > 0 else 1.0
-                if self.config.backgroundOrder >= 0:     # the additive background:  a polynomial in wavelength
+                        scales[nn] = (np.sum(ww*fit*np.nan_to_num(data[ii] - background[ii] - common[ii]))/den
+                                      if den > 0 else 1.0)
+                # the additive background:  a polynomial in wavelength
+                if self.config.backgroundOrder >= 0:
                     xx = np.linspace(-1, 1, len(fit))
                     AB = np.array([xx**kk for kk in range(self.config.backgroundOrder + 1)]).T
                     rr = np.nan_to_num(data[ii] - scales[nn]*fit)
                     sw = np.sqrt(ww)
                     cc = np.linalg.lstsq(AB*sw[:, None], rr*sw, rcond=None)[0]
                     background[ii] = AB @ cc
-                resid = (data[ii] - scales[nn]*fit - background[ii] - common[ii])/np.sqrt(np.where(variance[ii] > 0, variance[ii], np.inf))
+                resid = (data[ii] - scales[nn]*fit - background[ii] - common[ii])/np.sqrt(
+                    np.where(variance[ii] > 0, variance[ii], np.inf))
                 if fiberOK[nn]:
                     inUse = use[ii] & np.isfinite(resid)
                     if inUse.sum() > 100:
@@ -384,8 +411,9 @@ class FitKernelSkyModelTask(Task):
                 if iteration < self.config.rejIterations:
                     use[ii] &= ~(np.abs(resid) > self.config.rejThreshold)
             if iteration < self.config.rejIterations and self.config.fiberRejThreshold > 0:
-                # Sky fibers carrying light that isn't sky-shaped (an object, a bright neighbour) can't be described by
-                # a scaled sky:  reject them as a whole, robustly against the other sky fibers, and fit again
+                # Sky fibers carrying light that isn't sky-shaped (an object, a bright neighbour) can't be
+                # described by a scaled sky:  reject them as a whole, robustly against the other sky fibers,
+                # and fit again
                 bad = np.zeros(len(rows), dtype=bool)
                 for stat, twoSided in ((faintMean, True), (rmsChi, False)):
                     ok_ = fiberOK & np.isfinite(stat)
@@ -403,38 +431,41 @@ class FitKernelSkyModelTask(Task):
                 scales[~fiberOK] = 1.0               # placeholders:  these fibers no longer enter the fit
                 scales /= robustMean(scales[fiberOK])
         if self.config.fitScales:
-            # The final scales:  weighted least squares (a mean) over each fiber's surviving pixels, then the model
-            # for them (the scales were updated after the last solve)
+            # The final scales:  weighted least squares (a mean) over each fiber's surviving pixels,
+            # then the model for them (the scales were updated after the last solve)
             for nn, (ii, KB) in enumerate(rows):
                 fit = KB @ coeffs
                 ww = np.where(use[ii], weight[ii], 0.0)
                 den = np.sum(ww*fit*fit)
-                scales[nn] = np.sum(ww*fit*np.nan_to_num(data[ii] - background[ii] - common[ii]))/den if den > 0 else 1.0
+                scales[nn] = (np.sum(ww*fit*np.nan_to_num(data[ii] - background[ii] - common[ii]))/den
+                              if den > 0 else 1.0)
             scales /= robustMean(scales[fiberOK])
             coeffs = solve(rows, scales, use)
             scales[~fiberOK] = np.nan                # rejected fibers have no scale
-        # Each sky fiber's fraction of its good pixels that survived the rejection:  a fiber that loses many is not
-        # described by a scaled sky (or has bad pixels the masks missed), and is reported
+        # Each sky fiber's fraction of its good pixels that survived the rejection:  a fiber that loses many
+        # is not described by a scaled sky (or has bad pixels the masks missed), and is reported
         usedFraction = np.full(numFibers, np.nan)
         for ii in skyIndex:
             nGood = np.sum(good[ii] & covered[ii])
             usedFraction[ii] = np.sum(use[ii])/nGood if nGood > 0 else np.nan
         rejectedFibers = spectra.fiberId[[ii for nn, (ii, KB) in enumerate(rows) if not fiberOK[nn]]]
         if len(rejectedFibers) > 0:
-            self.log.info("Rejected %d sky fibers of %s as not sky-like: %s", len(rejectedFibers), spectra.identity,
-                          rejectedFibers.tolist())
+            self.log.info("Rejected %d sky fibers of %s as not sky-like: %s",
+                          len(rejectedFibers), spectra.identity, rejectedFibers.tolist())
         lost = skyIndex[(usedFraction[skyIndex] < self.config.minUsedFraction)
                         & ~np.isin(spectra.fiberId[skyIndex], rejectedFibers)]
         if len(lost) > 0:
-            self.log.warning("%d sky fibers of %s kept fewer than %.0f%% of their pixels: %s", len(lost),
-                             spectra.identity, 100*self.config.minUsedFraction, spectra.fiberId[lost].tolist())
+            self.log.warning("%d sky fibers of %s kept fewer than %.0f%% of their pixels: %s",
+                             len(lost), spectra.identity, 100*self.config.minUsedFraction,
+                             spectra.fiberId[lost].tolist())
         haveKernel = np.array([int(ff) in kernels for ff in spectra.fiberId], dtype=bool)
-        # The coefficients' covariance:  the inverse of the normal equations, whose weights are the inverse of each
-        # pixel column's median variance, so it is the model's own noise in the units of data/norm.  Only its band
-        # is needed for the model's variance on any fiber
+        # The coefficients' covariance:  the inverse of the normal equations, whose weights are the inverse of
+        # each pixel column's median variance, so it is the model's own noise in the units of data/norm.  Only
+        # its band is needed for the model's variance on any fiber
         covariance = bandedSelectedInverse(solve.normal) if self.config.doVariance else None
-        sky1d = KernelOversampledSpline(knots, coeffs, 3, spectra.fiberId[haveKernel], fiberKernels[haveKernel],
-                                        tMean[haveKernel], tHalf[haveKernel], 0.0, kernelStep, covariance, segments)
+        sky1d = KernelOversampledSpline(knots, coeffs, 3, spectra.fiberId[haveKernel],
+                                        fiberKernels[haveKernel], tMean[haveKernel], tHalf[haveKernel], 0.0,
+                                        kernelStep, covariance, segments)
         evaluated = sky1d.evaluate(wavelength, spectra.fiberId, np.zeros((numFibers, 2)), withVariance=False)
         model = np.where(evaluated.masks, np.nan, evaluated.values)
         fiberScales = np.full(numFibers, np.nan)
@@ -442,21 +473,25 @@ class FitKernelSkyModelTask(Task):
         self.log.info("Fit kernel sky model to %d sky fibers (%d with a kernel) of %s",
                       len(skyIndex), np.sum([int(ff) in kernels for ff in spectra.fiberId[skyIndex]]),
                       spectra.identity)
-        commonBackground = None                     # the common background in counts on every fiber (commonBackgroundOrder)
+        # the common background in counts on every fiber (commonBackgroundOrder)
+        commonBackground = None
         if nCommon > 0:
             tt = np.clip(np.nan_to_num((wavelength - 800.0)/170.0), -1.5, 1.5)
             commonBackground = np.polynomial.legendre.legval(tt, solve.common)
             self.log.info("Common background (counts) at t = -1, 0, 1:  %s",
                           np.polynomial.legendre.legval([-1, 0, 1], solve.common))
-        backgrounds = np.full_like(data, np.nan)    # each sky fiber's additive background (backgroundOrder), else NaN
+        # each sky fiber's additive background (backgroundOrder), else NaN
+        backgrounds = np.full_like(data, np.nan)
         if self.config.backgroundOrder >= 0:
             backgrounds[skyIndex] = background[skyIndex]
-        return Struct(sky1d=sky1d, model=model, scales=fiberScales, backgrounds=backgrounds, usedFraction=usedFraction,
+        return Struct(sky1d=sky1d, model=model, scales=fiberScales, backgrounds=backgrounds,
+                      usedFraction=usedFraction,
                       commonBackground=commonBackground, commonCoeffs=solve.common,
                       rejectedFibers=rejectedFibers, tMean=tMean, tHalf=tHalf)
 
 
-def subtractKernelSky(spectra: PfsFiberArraySet, pfsConfig: PfsConfig, sky1d: KernelOversampledSpline) -> None:
+def subtractKernelSky(spectra: PfsFiberArraySet, pfsConfig: PfsConfig,
+                      sky1d: KernelOversampledSpline) -> None:
     """Subtract the kernel sky model
 
     This is `subtractSky1d`, as the downstream tasks apply ``sky1d``.

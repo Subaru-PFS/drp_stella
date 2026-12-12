@@ -93,8 +93,9 @@ class MergeArmsConfig(PipelineTaskConfig, pipelineConnections=MergeArmsConnectio
     fitSkyModel = ConfigurableField(target=FitBlockedOversampledSplineTask,
                                     doc="Fit sky model over the focal plane")
     doKernelSky = Field(dtype=bool, default=False,
-                        doc="Subtract the sky with one model per spectrograph and arm and each fiber's line-profile "
-                            "kernel (fitKernelSky), instead of the blocked spline (fitSkyModel)?")
+                        doc="Subtract the sky with one model per spectrograph and arm and each fiber's "
+                            "line-profile kernel (fitKernelSky), instead of the blocked spline "
+                            "(fitSkyModel)?")
     fitKernelSky = ConfigurableField(target=FitKernelSkyModelTask,
                                      doc="Fit sky model with each fiber's kernel")
     mask = ListField(dtype=str, default=["NO_DATA"], doc="Mask values to reject when combining")
