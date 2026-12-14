@@ -1,4 +1,5 @@
 import warnings
+from unittest import mock
 
 import numpy as np
 from scipy import stats
@@ -6,6 +7,7 @@ from scipy import stats
 import lsst.afw.image as afwImage
 import lsst.utils.tests
 from lsst.afw.cameraGeom.testUtils import DetectorWrapper
+from lsst.pex.exceptions import LengthError
 
 from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, findSlowProtons
 from pfs.drp.stella.cosmicray import gaussianMinimumStatistics, leaveOneOutMedian, minimumTailFactor
@@ -521,13 +523,21 @@ class InconsistentExposureTestCase(lsst.utils.tests.TestCase):
         good = [ii for ii in range(len(levels)) if ii not in odd]
         target = good[0] if good else 0
         cr = self.addCosmicRay(exposures[target])
-        self.task.run(exposures)
+        # A CR found by ISR (as on the H4RGs) in each exposure, which must survive
         crBit = exposures[0].mask.getPlaneBitMask("CR")
+        for exp in exposures:
+            exp.mask.array[10, 10] |= crBit
+        result = self.task.run(exposures)
         for ii, exp in enumerate(exposures):
             isCr = (exp.mask.array & crBit) != 0
             self.assertLess(isCr.mean(), 0.01, f"exposure {ii}")
+            self.assertTrue(isCr[10, 10], f"exposure {ii}")
             if ii == target:
                 self.assertTrue(np.all(isCr[cr]))
+        if good:
+            # The scales line up with the exposures
+            self.assertEqual(len(result.scales), len(levels))
+            np.testing.assert_array_equal(np.isnan(result.scales), expected)
 
     def testConsistentGroups(self):
         """Exposures with different levels (e.g., exposure times) are consistent"""
@@ -536,6 +546,53 @@ class InconsistentExposureTestCase(lsst.utils.tests.TestCase):
             exposures = makeTraceExposures(levels)
             clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
             self.assertFalse(np.any(self.task.findInconsistentExposures(clean)), levels)
+
+    def testManyCosmicRays(self):
+        """Lots of CRs (as in long exposures) don't make exposures inconsistent
+
+        The CRs of each exposure also appear (negatively) in the comparison
+        of the others with it, for small groups.
+        """
+        rng = np.random.default_rng(1234)
+        for levels in ([1000.0, 1000.0], [1000.0, 1000.0, 1000.0], [1000.0]*6):
+            exposures = makeTraceExposures(levels)
+            size = exposures[0].getHeight()
+            for exp in exposures:
+                # Short thin tracks, in all directions, covering about 4% of the pixels
+                for _ in range(300):
+                    y0, x0 = rng.integers(0, size, 2)
+                    angle = rng.uniform(0, np.pi)
+                    tt = np.arange(6)
+                    yy = np.clip(np.round(y0 + tt*np.sin(angle)).astype(int), 0, size - 1)
+                    xx = np.clip(np.round(x0 + tt*np.cos(angle)).astype(int), 0, size - 1)
+                    exp.image.array[yy, xx] += 5000.0
+            clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+            self.assertFalse(np.any(self.task.findInconsistentExposures(clean)), levels)
+
+    def testSaturatedInAll(self):
+        """Pixels saturated in all the exposures don't make exposures with different levels inconsistent"""
+        exposures = makeTraceExposures([1000.0, 4800.0])
+        satBit = exposures[0].mask.getPlaneBitMask("SAT")
+        for exp in exposures:
+            exp.image.array[50:80, 50:80] = 10000.0  # About 2% of the pixels
+            exp.mask.array[50:80, 50:80] |= satBit
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        self.assertFalse(np.any(self.task.findInconsistentExposures(clean)))
+        reference = self.task.calculateReference(clean, 0)
+        psf = self.task.config.modelPsf.apply()
+        self.assertTrue(self.task.findCosmicRays(
+            exposures[0].getMaskedImage(), psf, reference.image, clean.scales[0], 1.0, clip=reference.clip
+        ))
+
+    def testSingleSearchFailure(self):
+        """A failure of the single-exposure CR search doesn't fail the group"""
+        exposures = makeTraceExposures([1000.0, -100.0])
+        crBit = exposures[0].mask.getPlaneBitMask("CR")
+        exposures[1].mask.array[10, 10] |= crBit  # Found by ISR
+        with mock.patch.object(self.task.repair, "run", side_effect=LengthError("Too many CR pixels")):
+            self.task.run(exposures)
+        self.assertEqual(((exposures[0].mask.array & crBit) != 0).sum(), 0)
+        self.assertEqual(((exposures[1].mask.array & crBit) != 0).sum(), 1)
 
     def testOddInMedianGroup(self):
         """An odd exposure in a group large enough for the median"""
