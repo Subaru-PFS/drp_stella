@@ -353,19 +353,37 @@ def findSlowProtons(
     ids = np.unique(labels[seeds])
     protons = np.isin(labels, ids[ids > 0]) | seeds
 
-    # Bounded link into the faint wings
-    for _ in range(maxLink):
-        linked = ndimage.binary_dilation(protons, structure=connectivity) & significant
-        if np.array_equal(linked, protons):
-            break
-        protons = linked
+    # Link into the faint wings, and grow, in a window around each group of
+    # pixels found so far rather than over the whole image: there are usually
+    # few of them, and full-image dilations would dominate the time. Each
+    # step of the link and of the grow moves at most one pixel, so nothing
+    # can get further than maxLink + nGrow pixels from the group, and what a
+    # pixel reaches doesn't depend on the other groups: doing each window
+    # separately and combining the results gives the same answer as doing
+    # the whole image at once.
+    pad = maxLink + max(nGrow, 0) + 1
+    groups, _ = ndimage.label(protons, structure=connectivity)
+    result = protons.copy()
+    for yy, xx in ndimage.find_objects(groups):
+        window = (
+            slice(max(yy.start - pad, 0), yy.stop + pad),
+            slice(max(xx.start - pad, 0), xx.stop + pad),
+        )
+        local = protons[window]
+        # Bounded link into the faint wings
+        for _ in range(maxLink):
+            linked = ndimage.binary_dilation(local, structure=connectivity) & significant[window]
+            if np.array_equal(linked, local):
+                break
+            local = linked
 
-    # Grow only the pixels the CR finder missed: growing the whole region would
-    # broaden the narrow, already-masked, parts of the tracks
-    if nGrow > 0:
-        missed = protons & ~crMask
-        protons |= ndimage.binary_dilation(missed, structure=connectivity, iterations=nGrow)
-    return protons
+        # Grow only the pixels the CR finder missed: growing the whole region would
+        # broaden the narrow, already-masked, parts of the tracks
+        if nGrow > 0:
+            missed = local & ~crMask[window]
+            local = local | ndimage.binary_dilation(missed, structure=connectivity, iterations=nGrow)
+        result[window] |= local
+    return result
 
 
 class CosmicRayConnections(
