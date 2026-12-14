@@ -16,6 +16,7 @@ from lsst.ip.isr.isrFunctions import growMasks
 from lsst.meas.algorithms import findCosmicRays, FindCosmicRaysConfig, GaussianPsfFactory
 from lsst.pex.config import Config, ChoiceField, ConfigField, ConfigurableField, DictField, Field, ListField
 from lsst.pex.config import makePropertySet
+from lsst.pex.exceptions import LengthError
 from lsst.pipe.base import PipelineTask, PipelineTaskConfig, PipelineTaskConnections, Struct
 from lsst.pipe.base import QuantumContext
 from lsst.pipe.base.connectionTypes import Input as InputConnection
@@ -31,7 +32,13 @@ if TYPE_CHECKING:
     from lsst.afw.image import Exposure, MaskedImage, Mask
     from lsst.afw.detection import Psf
 
-__all__ = ("CosmicRayTask", "findSlowProtons", "gaussianMinimumStatistics", "minimumTailFactor")
+__all__ = (
+    "CosmicRayTask",
+    "findSlowProtons",
+    "gaussianMinimumStatistics",
+    "leaveOneOutMedian",
+    "minimumTailFactor",
+)
 
 
 @functools.lru_cache
@@ -130,6 +137,58 @@ def minimumTailFactor(variance: float, others: tuple[float, ...], nSigma: float 
     if excess(1.0) <= 0:
         return 1.0
     return optimize.brentq(excess, 1.0, 3.0, xtol=1.0e-4)
+
+
+def leaveOneOutMedian(values: np.ndarray) -> np.ndarray:
+    """Return, for each image of a stack, the median of the *other* images
+
+    This is equivalent to calling ``np.nanmedian(values[others], axis=0)``
+    for each image, but much faster: that would take one median per image,
+    and numpy's ``nanmedian`` of a short axis containing NaNs goes through
+    masked arrays, which is slow.
+
+    Instead we sort the stack once along the image axis, and use each image's
+    rank in that order. If an image is the ``r``-th smallest at a pixel,
+    then the ``j``-th smallest of the *others* is the ``j``-th smallest of all
+    the images if ``j < r``, and the ``(j + 1)``-th otherwise. The median of
+    the ``m`` other usable values is the mean of the ``(m - 1)//2``-th and
+    ``m//2``-th smallest of them (the same element if ``m`` is odd).
+
+    A full sort is needed rather than a partition: the number of usable (not
+    NaN) values varies from pixel to pixel, so the positions of the middle
+    elements do too, whereas ``np.partition`` takes the same positions for
+    every pixel. With only a handful of images the sort costs little more
+    than a partition would.
+
+    Parameters
+    ----------
+    values : `numpy.ndarray`
+        Image cube with shape (nImages, ...); NaN values are ignored.
+
+    Returns
+    -------
+    median : `numpy.ndarray`
+        For each image, the median of the other images, with the same shape
+        as ``values``; NaN where no other image has a usable value.
+    """
+    num = values.shape[0]
+    isUsable = ~np.isnan(values)
+    numOthers = isUsable.sum(axis=0) - isUsable  # Number of usable values among the others
+    order = np.argsort(values, axis=0)  # NaNs are sorted last
+    ordered = np.take_along_axis(values, order, axis=0)
+    rank = np.empty_like(order)  # rank[i] = position of image i in the sorted order
+    np.put_along_axis(rank, order, np.broadcast_to(np.arange(num).reshape((-1,) + (1,)*(values.ndim - 1)),
+                                                   order.shape), axis=0)
+
+    def otherValue(index: np.ndarray) -> np.ndarray:
+        """Return the index-th smallest value of the others, for each image"""
+        index = np.clip(index, 0, None)
+        index = np.where(index >= rank, index + 1, index)  # Skip over the image itself
+        return np.take_along_axis(ordered, np.clip(index, 0, num - 1), axis=0)
+
+    median = 0.5*(otherValue((numOthers - 1)//2) + otherValue(numOthers//2))
+    median[numOthers == 0] = np.nan
+    return median
 
 
 def findSlowProtons(
@@ -514,6 +573,16 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
                                           "in all images for flux scaling to be trusted."))
     scaleFluxMinNPixels = Field(dtype=int, default=500,
                                 doc="Minimum number of pixels passing the S/N cuts")
+    outlierNSigma = Field(dtype=float, default=6.0,
+                          doc="Threshold (sigma) for pixels that are inconsistent with the rest of the group")
+    maxOutlierFraction = Field(
+        dtype=float,
+        default=0.01,
+        doc="Maximum fraction of an exposure's pixels that may be inconsistent with the rest of the group, "
+            "or above threshold in its difference image, before the exposure is treated on its own",
+    )
+    outlierRowStep = Field(dtype=int, default=8,
+                           doc="Use every outlierRowStep-th row to find exposures inconsistent with a group")
     doNormalizeChiRms = Field(dtype=bool, default=True,
                               doc=("Normalize chi to have RMS = 1.0 (workaround for imperfect noise model; "
                                    "disable once better characterized)."))
@@ -538,7 +607,10 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
         super().setDefaults()
         self.repair.interp.modelPsf.defaultFwhm = 1.5  # FWHM of the PSF in pixels, for single exposure
         self.modelPsf.defaultFwhm = 4.0  # Not the real PSF FWHM, but this sets the CR finding sensitivity
-        self.cosmicray.nCrPixelMax = 100000000
+        # A backstop: a runaway search is stopped (with a fallback to the single-exposure removal) rather
+        # than running for hours; about 12% of a 4k x 4k detector, and many times the CR pixels of any
+        # real exposure
+        self.cosmicray.nCrPixelMax = 2000000
 
 
 class CosmicRayTask(PipelineTask):
@@ -550,7 +622,10 @@ class CosmicRayTask(PipelineTask):
     are at least ``config.minVisitsMedian``, otherwise the debiased minimum
     of the other exposures (`calculateReference`). On CCDs, we also mask
     slow protons (`findSlowProtons`). A single exposure is processed with
-    the standard single-exposure cosmic-ray removal (``config.repair``).
+    the standard single-exposure cosmic-ray removal (``config.repair``), as
+    is an exposure that doesn't belong in its group (e.g., a flat taken with
+    a different lamp from the others; `findInconsistentExposures`), or
+    whose difference image has far too many pixels above threshold.
     """
     ConfigClass: ClassVar[Type[Config]] = CosmicRayConfig
     config: CosmicRayConfig
@@ -607,6 +682,25 @@ class CosmicRayTask(PipelineTask):
 
         # Multiple exposure cosmic-ray removal
         clean = self.calculateCleanImage([exposure.getMaskedImage() for exposure in exposures])
+        inconsistent = self.findInconsistentExposures(clean)
+        if np.any(inconsistent):
+            visits = [self.getVisit(exp) for exp in exposures]
+            self.log.warning(
+                "Exposures %s are inconsistent with the rest of the group (%s); "
+                "using sub-optimal single-exposure CR removal for them",
+                [vv for vv, bad in zip(visits, inconsistent) if bad],
+                [vv for vv, bad in zip(visits, inconsistent) if not bad],
+            )
+            if inconsistent.sum() > len(exposures) - 2:
+                inconsistent[:] = True  # Not enough left to compare
+            for exp, bad in zip(exposures, inconsistent):
+                if bad:
+                    self.runSingle(exp)
+            if np.all(inconsistent):
+                return result
+            exposures = [exp for exp, bad in zip(exposures, inconsistent) if not bad]
+            isrCrs = [isrCr for isrCr, bad in zip(isrCrs, inconsistent) if not bad]
+            clean = self.calculateCleanImage([exposure.getMaskedImage() for exposure in exposures])
         result.mergeItems(clean, "image", "scales")
         psf = self.config.modelPsf.apply()
         # default rms to 1.0 if doNormalizeChiRms is disabled.
@@ -616,9 +710,10 @@ class CosmicRayTask(PipelineTask):
         satBit = exposures[0].mask.getPlaneBitMask("SAT")
         saturatedAll = np.logical_and.reduce([(exp.mask.array & satBit) != 0 for exp in exposures])
         saturationLevel = self.getSaturationLevel(exposures[0]) if doSlowProtons else None
+        searched = []
         for ii, (exp, scale) in enumerate(zip(exposures, clean.scales)):
             reference = self.calculateReference(clean, ii)
-            self.findCosmicRays(
+            ok = self.findCosmicRays(
                 exp.getMaskedImage(),
                 psf,
                 reference.image,
@@ -631,12 +726,114 @@ class CosmicRayTask(PipelineTask):
                 reference.tailFactor,
                 reference.clip,
             )
-        self.findOverlaps([exp.mask for exp in exposures])
+            if not ok:
+                self.log.warning(
+                    "Using sub-optimal single-exposure CR removal for exposure %s", self.getVisit(exp)
+                )
+                self.runSingle(exp)
+            searched.append(ok)
+        if sum(searched) >= 2:
+            self.findOverlaps([exp.mask for exp, ok in zip(exposures, searched) if ok])
         # Restore after finding the overlaps: the CRs found by ISR are found in each exposure separately
         for exp, isrCr in zip(exposures, isrCrs):
             exp.mask.array[isrCr] |= crBit
 
         return result
+
+    @staticmethod
+    def getVisit(exposure: "Exposure") -> int | None:
+        """Return the visit of an exposure, for log messages"""
+        info = exposure.getInfo()
+        return info.getVisitInfo().getId() if info.hasVisitInfo() else None
+
+    def findInconsistentExposures(self, clean: Struct) -> np.ndarray:
+        """Find exposures that don't belong in the group
+
+        CRs are found by comparing each exposure with the others, after
+        scaling, so that only works if the exposures differ only by a scale
+        factor (apart from noise and CRs). An exposure that doesn't (e.g., a
+        flat taken with a different lamp, which illuminates the detector
+        differently) would have much of its
+        pixels flagged as CRs, and spoils the references for the others. The
+        flux scale itself is no test: exposures whose exposure times differ by
+        large factors are fine, whereas an exposure with the wrong
+        illumination can have the right overall level.
+
+        We compare each exposure with the median of the others, and count
+        the pixels that differ by more than ``config.outlierNSigma`` (either
+        way). If the worst exposure has more than a fraction
+        ``config.maxOutlierFraction`` of its pixels inconsistent, it is
+        rejected, and we repeat with the rest. With only two exposures left,
+        we can't tell which is at fault, so both are rejected.
+
+        Parameters
+        ----------
+        clean : `lsst.pipe.base.Struct`
+            Result of `calculateCleanImage`.
+
+        Returns
+        -------
+        inconsistent : `numpy.ndarray` of `bool`
+            Is each exposure inconsistent with the rest of the group?
+        """
+        num = len(clean.scales)
+        inconsistent = np.zeros(num, dtype=bool)
+        while (~inconsistent).sum() >= 2:
+            candidates = np.flatnonzero(~inconsistent)
+            fractions = self.calculateOutlierFractions(clean, candidates)
+            worst = np.argmax(fractions)
+            if not fractions[worst] > self.config.maxOutlierFraction:
+                break
+            self.log.info("Fractions of pixels inconsistent with the rest of the group: %s",
+                          dict(zip(candidates.tolist(), np.round(fractions, 4).tolist())))
+            if len(candidates) == 2:
+                inconsistent[candidates] = True
+                break
+            inconsistent[candidates[worst]] = True
+        return inconsistent
+
+    def calculateOutlierFractions(self, clean: Struct, candidates: np.ndarray) -> np.ndarray:
+        """Calculate the fraction of each exposure's pixels that are inconsistent with the others
+
+        Each exposure is compared with the median of the other ``candidates``
+        (`leaveOneOutMedian`, which sorts the stack once for all the
+        exposures), whose variance is that of `calculateCleanImageVariance`
+        for the others. To save time, we only use every
+        ``config.outlierRowStep``-th row: we only need to tell a fraction of
+        about 1% from about 0.02%.
+
+        Parameters
+        ----------
+        clean : `lsst.pipe.base.Struct`
+            Result of `calculateCleanImage`.
+        candidates : `numpy.ndarray` of `int`
+            Indices of the exposures in the group.
+
+        Returns
+        -------
+        fractions : `numpy.ndarray` of `float`
+            For each of the ``candidates``, the fraction of its usable pixels
+            that differ from the median of the others by more than
+            ``config.outlierNSigma``.
+        """
+        step = self.config.outlierRowStep
+        stack = clean.stack[:, ::step][candidates]  # Slice first, so that only these rows are copied
+        varStack = clean.varStack[:, ::step][candidates]
+        isUsable = np.isfinite(stack) & np.isfinite(varStack) & (varStack > 0)
+        stack = np.where(isUsable, stack, np.nan)
+        median = leaveOneOutMedian(stack)
+        # Variance of the median of the others, as in calculateCleanImageVariance: pi/2 times the variance
+        # of their inverse-variance weighted mean. The sum of the others' inverse variances is the sum over
+        # all the exposures less the exposure's own.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            invVar = np.where(isUsable, 1.0/varStack, 0.0)
+            othersInvVar = invVar.sum(axis=0) - invVar
+            variance = (np.pi/2)/othersInvVar
+            chi = (stack - median)/np.sqrt(varStack + variance)
+        good = np.isfinite(chi)
+        numGood = good.sum(axis=(1, 2))
+        numOutliers = (good & (np.abs(np.where(good, chi, 0.0)) > self.config.outlierNSigma)).sum(axis=(1, 2))
+        return np.where(numGood > 0, numOutliers/np.maximum(numGood, 1), 0.0)
 
     def runSingle(self, exposure: "Exposure") -> None:
         """Perform cosmic-ray removal on a single exposure"""
@@ -1127,6 +1324,16 @@ class CosmicRayTask(PipelineTask):
             Clip the difference image at zero for the CR search (see
             `calculateReference`)? The mean of the clipped noise is then
             subtracted. Slow protons are found in the unclipped image.
+
+        Returns
+        -------
+        ok : `bool`
+            Was the search made? If more than ``config.maxOutlierFraction``
+            of the pixels of the difference image are above threshold, or
+            the CR finder finds more than ``config.cosmicray.nCrPixelMax``
+            CR pixels, the difference image can't be right (the search would
+            take hours, and flag most of the image), so no CRs are found and
+            the ``CR`` plane is left clear.
         """
         subtracted = MaskedImageF(image.image.clone(), image.mask, image.variance.clone())
         subtracted.image.array -= clean.image.array * scale
@@ -1145,7 +1352,22 @@ class CosmicRayTask(PipelineTask):
 
         crBit = image.mask.getPlaneBitMask("CR")
         image.mask &= ~crBit
-        cosmicrays = findCosmicRays(search, psf, 0.0, makePropertySet(self.config.cosmicray), True)
+
+        with np.errstate(invalid="ignore"):
+            sigma = np.sqrt(search.variance.array)
+            usable = np.isfinite(search.image.array) & np.isfinite(sigma)
+            above = search.image.array[usable] > self.config.cosmicray.minSigma*sigma[usable]
+        fraction = np.mean(above) if above.size > 0 else 0.0
+        if fraction > self.config.maxOutlierFraction:
+            self.log.warning("%.1f%% of the difference image is above threshold; not searching it for CRs",
+                             100*fraction)
+            return False
+        try:
+            cosmicrays = findCosmicRays(search, psf, 0.0, makePropertySet(self.config.cosmicray), True)
+        except LengthError as exc:
+            self.log.warning("CR search of the difference image failed: %s", exc)
+            image.mask &= ~crBit
+            return False
 
         num = 0
         numPixels = 0
@@ -1177,6 +1399,8 @@ class CosmicRayTask(PipelineTask):
             )
             image.mask.array[protons] |= crBit
             self.log.info("Masked %d additional pixels from slow protons", np.sum(protons & ~isCR))
+
+        return True
 
     def findOverlaps(self, masks: List["Mask"]):
         """Find overlapping cosmic rays in a set of masks
