@@ -459,8 +459,11 @@ class CleanImageTestCase(lsst.utils.tests.TestCase):
     def testChiRmsMixedExposureTimes(self):
         """The noise normalisation is unity for correct variances, whatever the exposure times"""
         exposures = makeFlatExposures(4, scales=[1.0, 1.0, 4.8, 4.8])
-        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
-        self.assertFloatsAlmostEqual(self.task.calculateChiRms(exposures, clean), 1.0, atol=0.02)
+        config = CosmicRayConfig()
+        config.statisticsRowStep = 1  # These images are small: use all the pixels
+        task = CosmicRayTask(config=config, name="cosmicray")
+        clean = task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        self.assertFloatsAlmostEqual(task.calculateChiRms(exposures, clean), 1.0, atol=0.02)
 
 
 def makeTraceExposures(levels, detectorName="b1", seed=54321, size=200, readNoise=3.0):

@@ -636,8 +636,12 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
         doc="Maximum fraction of an exposure's pixels that may be inconsistent with the rest of the group, "
             "or above threshold in its difference image, before the exposure is treated on its own",
     )
-    outlierRowStep = Field(dtype=int, default=8,
-                           doc="Use every outlierRowStep-th row to find exposures inconsistent with a group")
+    statisticsRowStep = Field(
+        dtype=int,
+        default=8,
+        doc="Use every statisticsRowStep-th row for the statistics of the group: the noise normalisation "
+            "(calculateChiRms) and the search for inconsistent exposures (findInconsistentExposures)",
+    )
     doNormalizeChiRms = Field(dtype=bool, default=True,
                               doc=("Normalize chi to have RMS = 1.0 (workaround for imperfect noise model; "
                                    "disable once better characterized)."))
@@ -854,7 +858,7 @@ class CosmicRayTask(PipelineTask):
         (`leaveOneOutMedian`, which sorts the stack once for all the
         exposures), whose variance is that of `calculateCleanImageVariance`
         for the others. To save time, we only use every
-        ``config.outlierRowStep``-th row: we only need to tell a fraction of
+        ``config.statisticsRowStep``-th row: we only need to tell a fraction of
         about 1% from about 0.02%.
 
         Parameters
@@ -871,7 +875,7 @@ class CosmicRayTask(PipelineTask):
             that differ from the median of the others by more than
             ``config.outlierNSigma``.
         """
-        step = self.config.outlierRowStep
+        step = self.config.statisticsRowStep
         stack = clean.stack[:, ::step][candidates]  # Slice first, so that only these rows are copied
         varStack = clean.varStack[:, ::step][candidates]
         isUsable = np.isfinite(stack) & np.isfinite(varStack) & (varStack > 0)
@@ -1262,6 +1266,11 @@ class CosmicRayTask(PipelineTask):
         robust RMS of all these chi values; if the variances were correct,
         it would be unity.
 
+        To save time, we only use every ``config.statisticsRowStep``-th row,
+        and work in single precision (as the images are): with the default
+        of 8, that is still about 2 million pixels per pair, which determine
+        the RMS to better than 0.1%.
+
         Parameters
         ----------
         images : `list` of `lsst.afw.image.Exposure`
@@ -1277,17 +1286,19 @@ class CosmicRayTask(PipelineTask):
             model would give chi ~ N(0, 1).
         """
         maskBits = images[0].mask.getPlaneBitMask(self.config.cleanMask)
+        rows = slice(None, None, self.config.statisticsRowStep)
+        scales = np.asarray(clean.scales, dtype=np.float32)  # A float64 scale would promote the images
         chiList = []
         for ii in range(len(images) - 1):
             exp1 = images[ii].getMaskedImage()
             exp2 = images[ii + 1].getMaskedImage()
-            scale1 = clean.scales[ii]
-            scale2 = clean.scales[ii + 1]
-            varSum = exp1.variance.array/scale1**2 + exp2.variance.array/scale2**2
+            scale1 = scales[ii]
+            scale2 = scales[ii + 1]
+            varSum = exp1.variance.array[rows]/scale1**2 + exp2.variance.array[rows]/scale2**2
             good = np.isfinite(varSum) & (varSum > 0)
-            good &= ((exp1.mask.array | exp2.mask.array) & maskBits) == 0
+            good &= ((exp1.mask.array[rows] | exp2.mask.array[rows]) & maskBits) == 0
             with np.errstate(invalid="ignore", divide="ignore"):
-                chi = (exp1.image.array/scale1 - exp2.image.array/scale2)/np.sqrt(varSum)
+                chi = (exp1.image.array[rows]/scale1 - exp2.image.array[rows]/scale2)/np.sqrt(varSum)
             chiList.append(chi[good])
         return robustRms(np.concatenate(chiList), nanSafe=True)
 
