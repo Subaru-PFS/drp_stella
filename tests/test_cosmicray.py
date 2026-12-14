@@ -9,6 +9,7 @@ from lsst.afw.cameraGeom.testUtils import DetectorWrapper
 
 from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, findSlowProtons
 from pfs.drp.stella.cosmicray import gaussianMinimumStatistics, leaveOneOutMedian, minimumTailFactor
+from pfs.drp.stella.cosmicray import nanMedian
 from pfs.drp.stella.tests import runTests
 
 
@@ -569,6 +570,19 @@ class InconsistentExposureTestCase(lsst.utils.tests.TestCase):
                     warnings.simplefilter("ignore", RuntimeWarning)  # All-NaN slices
                     expected = np.nanmedian(values[others], axis=0)
                 np.testing.assert_allclose(median[ii], expected, rtol=0, atol=1.0e-12, err_msg=f"{num} {ii}")
+
+    def testNanMedian(self):
+        """The median matches numpy's nanmedian, with NaNs and ties"""
+        rng = np.random.default_rng(2067)
+        for num in (1, 2, 3, 4, 5, 7):
+            values = rng.normal(0.0, 1.0, (num, 30, 40)).astype(np.float32)
+            values[:, 0, :] = np.round(values[:, 0, :])  # Ties
+            values[rng.random(values.shape) < 0.3] = np.nan
+            values[:, 1, 0] = np.nan  # No usable values at all
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)  # All-NaN slices
+                expected = np.nanmedian(values, axis=0)
+            np.testing.assert_array_equal(nanMedian(values), expected, err_msg=f"{num}")
 
     def testRunawaySearchIsStopped(self):
         """A difference image with far too many pixels above threshold isn't searched"""

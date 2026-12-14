@@ -38,6 +38,7 @@ __all__ = (
     "gaussianMinimumStatistics",
     "leaveOneOutMedian",
     "minimumTailFactor",
+    "nanMedian",
 )
 
 
@@ -137,6 +138,42 @@ def minimumTailFactor(variance: float, others: tuple[float, ...], nSigma: float 
     if excess(1.0) <= 0:
         return 1.0
     return optimize.brentq(excess, 1.0, 3.0, xtol=1.0e-4)
+
+
+def nanMedian(values: np.ndarray) -> np.ndarray:
+    """Return the median of a stack of images, ignoring NaNs
+
+    This gives the same result as ``np.nanmedian(values, axis=0)``, but more
+    than twice as fast for a stack of a few full-detector images: for a short
+    axis containing NaNs, numpy's ``nanmedian`` goes through masked arrays.
+
+    We sort the stack along the image axis (which puts NaNs last), and take
+    the mean of the ``(m - 1)//2``-th and ``m//2``-th values, where ``m`` is
+    the number of usable (not NaN) values at the pixel (the same element if
+    ``m`` is odd). A full sort is needed rather than a partition, because
+    ``m``, and so the positions of the middle elements, varies from pixel to
+    pixel, whereas ``np.partition`` takes the same positions for every pixel;
+    with only a handful of images the sort costs little more anyway.
+
+    Parameters
+    ----------
+    values : `numpy.ndarray`
+        Image cube with shape (nImages, ...); NaN values are ignored.
+
+    Returns
+    -------
+    median : `numpy.ndarray`
+        Median of the images, with shape ``values.shape[1:]``; NaN where no
+        image has a usable value.
+    """
+    num = values.shape[0]
+    numUsable = (~np.isnan(values)).sum(axis=0)
+    ordered = np.sort(values, axis=0)  # NaNs are sorted last
+    lower = np.take_along_axis(ordered, np.clip((numUsable - 1)//2, 0, None)[np.newaxis], axis=0)[0]
+    upper = np.take_along_axis(ordered, np.clip(numUsable//2, 0, num - 1)[np.newaxis], axis=0)[0]
+    median = 0.5*(lower + upper)
+    median[numUsable == 0] = np.nan
+    return median
 
 
 def leaveOneOutMedian(values: np.ndarray) -> np.ndarray:
@@ -862,13 +899,13 @@ class CosmicRayTask(PipelineTask):
 
         Parameters
         ----------
-        stack : `numpy.ndarray` or `numpy.ma.MaskedArray`
+        stack : `numpy.ndarray`
             Image cube with shape (nImages, ny, nx) containing the input
-            images.
-        snrStack : `numpy.ndarray` or `numpy.ma.MaskedArray`
+            images; masked pixels are NaN.
+        snrStack : `numpy.ndarray`
             Image cube with shape (nImages, ny, nx) containing the per-image
-            S/N maps (image / sqrt(variance)), with masking consistent
-            with `stack`.
+            S/N maps (image / sqrt(variance)); NaN where ``stack`` is, or
+            where the variance isn't usable.
         minSnr : `float`
             Minimum S/N threshold in a single image. A pixel must exceed
             this threshold in all images to be used for flux scaling.
@@ -906,10 +943,12 @@ class CosmicRayTask(PipelineTask):
 
         num, nRows, nCols = stack.shape
         # Build a reference image; the median of ratios is used for the scale.
-        refImage = np.nanmean(stack, axis=0)
-        # Computing a mask where pixels are consistently above minSNR.
-        maskSNR = np.isfinite(refImage) & np.isfinite(snrStack) & (snrStack > minSnr)
-        maskSNR = maskSNR.sum(axis=0) == num
+        with np.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # All-NaN pixels
+            refImage = np.nanmean(stack, axis=0)
+        # Computing a mask where pixels are consistently above minSNR (NaN, i.e. masked, never is).
+        with np.errstate(invalid="ignore"):
+            maskSNR = np.isfinite(refImage) & np.all(snrStack > minSnr, axis=0)
         # Calculating absolute number and fraction to be compared with a gaussian distribution.
         nPixels = maskSNR.sum()
         fracPixels = nPixels / (nRows * nCols)
@@ -960,24 +999,23 @@ class CosmicRayTask(PipelineTask):
 
         stack = np.empty((num, dims.getY(), dims.getX()), dtype=np.float32)
         varStack = np.empty((num, dims.getY(), dims.getX()), dtype=np.float32)
-        maskStack = np.empty((num, dims.getY(), dims.getX()), dtype=np.int32)
+        maskStack = np.empty((num, dims.getY(), dims.getX()), dtype=bool)
 
         for ii, image in enumerate(images):
             stack[ii] = image.image.array.copy()
             varStack[ii] = image.variance.array.copy()
             maskStack[ii] = image.mask.array != 0
 
-        # build S/N cube safely: do not take sqrt of non-positive or non-finite variance
-        varSafe = np.where(np.isfinite(varStack) & (varStack > 0), varStack, np.nan)
+        # The flux scales use unmasked pixels with a usable variance. Masked pixels are marked with NaN rather
+        # than by using numpy masked arrays, which are much slower.
+        isUsable = ~maskStack & np.isfinite(varStack) & (varStack > 0)
         with np.errstate(divide="ignore", invalid="ignore"):
-            snrStack = stack / np.sqrt(varSafe)
-
-        snrMask = maskStack | ~np.isfinite(varSafe)
+            snrStack = np.where(isUsable, stack/np.sqrt(varStack), np.nan)
 
         try:
             fluxes = self.computeFluxScale(
-                np.ma.array(stack, mask=maskStack),
-                np.ma.array(snrStack, mask=snrMask),
+                np.where(maskStack, np.nan, stack),
+                snrStack,
                 self.config.scaleFluxMinSnr,
                 self.config.scaleFluxMinExcessFactor,
                 self.config.scaleFluxMinNPixels
@@ -1004,7 +1042,7 @@ class CosmicRayTask(PipelineTask):
         useMedian = num >= self.config.minVisitsMedian
         clean = MaskedImageF(dims)
         if useMedian:
-            clean.image.array[:] = np.nanmedian(stack, axis=0)
+            clean.image.array[:] = nanMedian(stack)
             clean.variance.array[:] = self.calculateCleanImageVariance(stack, varStack)
         else:
             clean.image.array[:], clean.variance.array[:], _ = self.calculateDebiasedMinimum(
