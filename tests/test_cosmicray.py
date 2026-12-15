@@ -1,8 +1,10 @@
+import numpy as np
+
 import lsst.afw.image as afwImage
 import lsst.utils.tests
 from lsst.afw.cameraGeom.testUtils import DetectorWrapper
 
-from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask
+from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, findSlowProtons
 from pfs.drp.stella.tests import runTests
 
 
@@ -64,6 +66,237 @@ class CosmicRayNirTestCase(lsst.utils.tests.TestCase):
         task = self.makeTask()
         task.run([self.exposure])
         self.assertEqual(self.called, [])
+
+
+class SlowProtonTestCase(lsst.utils.tests.TestCase):
+    """Linking PSF-wide slow protons to the CRs found at their narrow ends"""
+
+    def setUp(self):
+        self.rng = np.random.default_rng(12345)
+        self.shape = (100, 100)
+        self.noise = 5.0
+        self.image = self.rng.normal(0.0, self.noise, self.shape)
+        self.variance = np.full(self.shape, self.noise**2)
+        self.crMask = np.zeros(self.shape, dtype=bool)
+        self.yy, self.xx = np.indices(self.shape)
+
+    def addBlob(self, x0, y0, peak, width):
+        blob = peak*np.exp(-0.5*((self.xx - x0)**2 + (self.yy - y0)**2)/width**2)
+        self.image += blob
+        return blob
+
+    def find(self, **kwargs):
+        config = CosmicRayConfig()
+        kwargs.setdefault("coreThreshold", config.slowProtonCoreThreshold)
+        kwargs.setdefault("linkThreshold", config.slowProtonLinkThreshold)
+        kwargs.setdefault("nSigma", config.slowProtonNSigma)
+        kwargs.setdefault("maxLink", config.slowProtonMaxLink)
+        kwargs.setdefault("nGrow", config.slowProtonGrow)
+        return findSlowProtons(self.image, self.variance, self.crMask, **kwargs)
+
+    def testProtonIsMasked(self):
+        """A bright blob whose narrow tail is a CR is masked entirely"""
+        blob = self.addBlob(30, 30, 80000.0, 1.5)
+        # A narrow tail, identified as a CR
+        self.image[30, 33:40] += 5000.0
+        self.crMask[30, 34:40] = True
+        protons = self.find()
+        self.assertTrue(np.all(protons[blob > 5*self.noise]))
+        self.assertTrue(np.all(protons[self.crMask]))
+        self.assertLess(protons.sum(), 200)
+
+    def testNarrowTailIsNotBroadened(self):
+        """The grow is not applied to the parts of the track already masked"""
+        self.addBlob(30, 30, 80000.0, 1.5)
+        self.image[30, 33:60] += 5000.0
+        self.crMask[30, 34:60] = True
+        protons = self.find()
+        self.assertTrue(np.all(protons[30, 34:60]))
+        self.assertFalse(np.any(protons[29, 40:60]))
+        self.assertFalse(np.any(protons[31, 40:60]))
+
+    def testUnconnectedBlobIsIgnored(self):
+        """A bright blob not touching a CR is left alone"""
+        self.addBlob(30, 30, 80000.0, 1.5)
+        self.crMask[80, 80] = True
+        self.assertEqual(self.find().sum(), 0)
+
+    def testUnflaggedProtonIsMasked(self):
+        """A bright blob touching no CR, on an empty clean image, is masked
+
+        The CR finder misses very wide or saturated events entirely.
+        """
+        blob = self.addBlob(30, 30, 80000.0, 2.5)
+        clean = np.zeros(self.shape)
+        protons = self.find(clean=clean)
+        self.assertTrue(np.all(protons[blob > 5*self.noise]))
+        self.assertEqual(self.find().sum(), 0)  # Not without the clean image
+
+    def testResidualIsIgnored(self):
+        """A bright residual of a feature in the clean image is left alone"""
+        blob = self.addBlob(30, 30, 30000.0, 2.5)
+        clean = 10*blob  # residual is 10% of the clean image
+        self.assertEqual(self.find(clean=clean).sum(), 0)
+
+    def testFaintEventIsIgnored(self):
+        """An ordinary CR, fainter than the core threshold, is left alone"""
+        self.image[50, 40:50] += 8000.0
+        self.crMask[49:52, 39:51] = True
+        self.assertEqual(self.find().sum(), 0)
+
+    def testNoLeakAlongTrace(self):
+        """Linking into the faint wings is bounded
+
+        An imperfectly-subtracted trace touching a proton must not be masked
+        along its length.
+        """
+        self.addBlob(30, 30, 80000.0, 1.5)
+        self.image[30, 33:40] += 5000.0
+        self.crMask[30, 34:40] = True
+        self.image[:, 28:33] += 200.0  # trace residual: significant, but not bright
+        protons = self.find()
+        self.assertTrue(np.all(protons[25:36, 30]))
+        self.assertFalse(np.any(protons[:15, :]))
+        self.assertFalse(np.any(protons[45:, :]))
+
+    def addSaturated(self, x0, y0):
+        """Add a narrow event whose core is saturated, and interpolated by ISR to zero
+
+        Like the event at (3967, 52) in b1 of visit 156279, the unsaturated
+        pixels are fainter than the core threshold.
+
+        Returns the event and the saturated pixels.
+        """
+        blob = self.addBlob(x0, y0, 15000.0, 1.0)
+        saturated = np.zeros(self.shape, dtype=bool)
+        saturated[y0 - 1:y0 + 2, x0] = True
+        saturated[y0, x0 - 1:x0 + 2] = True
+        self.image[saturated] = 0.0
+        return blob, saturated
+
+    def testSaturatedBlobIsMasked(self):
+        """A saturated event touching no CR is masked, whatever ISR interpolated into it"""
+        blob, saturated = self.addSaturated(30, 30)
+        clean = np.zeros(self.shape)
+        self.assertEqual(self.find(clean=clean).sum(), 0)  # Too faint without the saturated pixels
+        protons = self.find(clean=clean, saturated=saturated)
+        self.assertTrue(np.all(protons[blob > 5*self.noise]))
+        self.assertTrue(np.all(protons[saturated]))
+
+    def testSaturatedEndOfTrack(self):
+        """A track ending in a saturated blob is masked"""
+        blob, saturated = self.addSaturated(30, 30)
+        self.image[30, 33:45] += 5000.0
+        self.crMask[30, 34:45] = True
+        protons = self.find(saturated=saturated)
+        self.assertTrue(np.all(protons[blob > 5*self.noise]))
+        self.assertTrue(np.all(protons[self.crMask]))
+
+    def testSaturatedEventOnTrace(self):
+        """A saturated event on a moderately bright trace is masked, given the saturation level
+
+        Its true peak is at least the saturation level, so it stands out from
+        the trace, even though ISR interpolated it to less than the core
+        threshold.
+        """
+        blob, saturated = self.addSaturated(30, 30)
+        clean = np.zeros(self.shape)
+        clean[:, 28:33] = 5000.0  # A trace
+        self.assertEqual(self.find(clean=clean, saturated=saturated).sum(), 0)  # Floor is coreThreshold
+        protons = self.find(clean=clean, saturated=saturated, saturationLevel=75000.0)
+        self.assertTrue(np.all(protons[blob > 5*self.noise]))
+        level = np.full(self.shape, np.nan)  # Unknown saturation level: falls back to coreThreshold
+        self.assertEqual(self.find(clean=clean, saturated=saturated, saturationLevel=level).sum(), 0)
+
+    def testLineSaturatedInOneExposure(self):
+        """A bright line saturated in only one exposure is left alone
+
+        The clean image is bright there, so the saturated pixels fail the
+        contrast test, even though the line is brighter in this exposure.
+        """
+        clean = np.zeros(self.shape)
+        clean[48:53, 10:90] = 60000.0
+        saturated = np.zeros(self.shape, dtype=bool)
+        saturated[50, 10:90] = True
+        self.image[48:53, 10:90] += 3000.0
+        self.assertEqual(self.find(clean=clean, saturated=saturated, saturationLevel=75000.0).sum(), 0)
+
+
+class VarianceTestCase(lsst.utils.tests.TestCase):
+    """Finding CRs in multiple exposures"""
+
+    def testVarianceUnchanged(self):
+        """Finding CRs doesn't modify the variance of the exposures"""
+        rng = np.random.default_rng(12345)
+        exposures = []
+        for _ in range(2):
+            exposure = afwImage.ExposureF(100, 100)
+            exposure.setDetector(DetectorWrapper(name="b1", id=1).detector)
+            exposure.image.array[:] = 1000.0 + rng.normal(0.0, np.sqrt(1000.0), (100, 100))
+            exposure.variance.array[:] = 1000.0
+            exposures.append(exposure)
+        exposures[1].image.array[50:53, 40] += 5000.0
+        variances = [exp.variance.array.copy() for exp in exposures]
+        CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").run(exposures)
+        self.assertTrue(np.all(exposures[1].mask.array[50:53, 40] & exposures[1].mask.getPlaneBitMask("CR")))
+        for exp, variance in zip(exposures, variances):
+            np.testing.assert_array_equal(exp.variance.array, variance)
+
+    def testSaturatedEvent(self):
+        """Pixels saturated in only one exposure can seed a slow proton"""
+        rng = np.random.default_rng(12345)
+        exposures = []
+        for _ in range(2):
+            exposure = afwImage.ExposureF(100, 100)
+            exposure.setDetector(DetectorWrapper(name="b1", id=1).detector)
+            exposure.image.array[:] = 1000.0 + rng.normal(0.0, np.sqrt(1000.0), (100, 100))
+            exposure.variance.array[:] = 1000.0
+            exposures.append(exposure)
+        # Like the event at (3967, 52) in b1 of visit 156279: a narrow event, whose saturated core
+        # ISR has interpolated to the background, leaving unsaturated pixels below the core threshold
+        yy, xx = np.indices((100, 100))
+        blob = 15000.0*np.exp(-0.5*((xx - 40)**2 + (yy - 50)**2))
+        saturated = np.zeros((100, 100), dtype=bool)
+        saturated[49:52, 40] = True
+        saturated[50, 39:42] = True
+        exposures[1].image.array[:] += blob
+        exposures[1].image.array[saturated] = 1000.0  # Interpolated by ISR
+        satBit = exposures[1].mask.getPlaneBitMask("SAT")
+        exposures[1].mask.array[saturated] |= satBit
+        for exp in exposures:
+            exp.mask.array[0:5, 0:5] |= satBit  # Saturated in all exposures: not a CR
+        CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").run(exposures)
+        crBit = exposures[1].mask.getPlaneBitMask("CR")
+        self.assertTrue(np.all(exposures[1].mask.array[blob > 1000.0] & crBit))
+        for exp in exposures:
+            self.assertFalse(np.any(exp.mask.array[0:5, 0:5] & crBit))
+
+
+class SaturationLevelTestCase(lsst.utils.tests.TestCase):
+    """The saturation level of each pixel, in electrons"""
+
+    def testOriginalGain(self):
+        """The level uses the gains recorded by ISR, not the reset gains in the detector"""
+        exposure = afwImage.ExposureF(8, 8)
+        exposure.setDetector(DetectorWrapper(name="b1", id=1).detector)
+        metadata = exposure.getMetadata()
+        expected = np.empty((8, 8))
+        for ii, amp in enumerate(exposure.getDetector()):
+            gain = 1.1 + 0.01*ii
+            metadata[f"PFS AMP{amp.getName()} GAIN ORIG"] = gain
+            box = amp.getBBox()
+            yy = slice(box.getMinY(), box.getMaxY() + 1)
+            xx = slice(box.getMinX(), box.getMaxX() + 1)
+            expected[yy, xx] = amp.getSaturation()*gain
+        level = CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").getSaturationLevel(exposure)
+        np.testing.assert_allclose(level, expected)
+
+    def testNoDetector(self):
+        """Without a detector, the level is unknown"""
+        level = CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").getSaturationLevel(
+            afwImage.ExposureF(8, 8)
+        )
+        self.assertTrue(np.all(np.isnan(level)))
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
