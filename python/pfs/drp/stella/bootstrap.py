@@ -159,11 +159,13 @@ class BootstrapTask(PipelineTask):
                 raise RuntimeError(f"Expected exactly 1 {kind} in {datasetName}, found {len(newRefList)}")
             return newRefList[0]
 
+        # An IIS quartz is labelled "Quartz_eng" (obs_pfs PIPE2D-1953)
+        quartzLamps = {"Quartz", "Quartz_eng"}
         arcExposure = chooseOne(
-            "exposure", lambda ref: ref.dataId.records["visit"].lamps != "Quartz", "arc"
+            "exposure", lambda ref: ref.dataId.records["visit"].lamps not in quartzLamps, "arc"
         )
         quartzExposure = chooseOne(
-            "exposure", lambda ref: ref.dataId.records["visit"].lamps == "Quartz", "quartz"
+            "exposure", lambda ref: ref.dataId.records["visit"].lamps in quartzLamps, "quartz"
         )
         arcId = arcExposure.dataId["visit"]
         quartzId = quartzExposure.dataId["visit"]
