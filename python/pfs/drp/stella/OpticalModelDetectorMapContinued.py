@@ -73,6 +73,53 @@ def getPhysicalSlitOffsets(detectorMap: DetectorMap) -> tuple[np.ndarray, np.nda
     return spatial, spectral
 
 
+def bakeSlitOffsets(detectorMap: SplinedDetectorMap) -> SplinedDetectorMap:
+    """Fold the slit offsets of a SplinedDetectorMap into its splines
+
+    A `SplinedDetectorMap` applies the slit offsets as shifts: the trace
+    center is ``xCenterSpline(row - spectral) + spatial``, and the row of a
+    wavelength is ``rowSpline(wavelength) + spectral``. Shifting the spline
+    knots and values accordingly gives an identical mapping with zero slit
+    offsets.
+
+    Parameters
+    ----------
+    detectorMap : `SplinedDetectorMap`
+        DetectorMap with slit offsets.
+
+    Returns
+    -------
+    baked : `SplinedDetectorMap`
+        Equivalent detectorMap with zero slit offsets.
+    """
+    xKnots = []
+    xCenter = []
+    wlKnots = []
+    wavelength = []
+    for fiberId in detectorMap.fiberId:
+        spatial = detectorMap.getSpatialOffset(fiberId)
+        spectral = detectorMap.getSpectralOffset(fiberId)
+        xSpline = detectorMap.getXCenterSpline(fiberId)
+        wlSpline = detectorMap.getWavelengthSpline(fiberId)
+        xKnots.append(np.array(xSpline.getX(), dtype=float) + spectral)
+        xCenter.append(np.array(xSpline.getY(), dtype=float) + spatial)
+        wlKnots.append(np.array(wlSpline.getX(), dtype=float) + spectral)
+        wavelength.append(np.array(wlSpline.getY(), dtype=float))
+    numFibers = len(detectorMap)
+    return SplinedDetectorMap(
+        detectorMap.getBBox(),
+        detectorMap.fiberId,
+        xKnots,
+        xCenter,
+        wlKnots,
+        wavelength,
+        np.zeros(numFibers, dtype=float),
+        np.zeros(numFibers, dtype=float),
+        detectorMap.getVisitInfo(),
+        detectorMap.getMetadata(),
+    )
+
+
 @continueClass  # noqa: F811 (redefinition)
 class OpticalModelDetectorMap:  # noqa: F811 (redefinition)
     @classmethod
@@ -104,7 +151,9 @@ class OpticalModelDetectorMap:  # noqa: F811 (redefinition)
             spatialOffsets = detectorMap.getSpatialOffsets()
             spectralOffsets = detectorMap.getSpectralOffsets()
             if not np.all(spatialOffsets == 0.0) or not np.all(spectralOffsets == 0.0):
-                raise RuntimeError("Cannot convert a SplinedDetectorMap with non-zero slit offsets")
+                # The SlitModel takes the splines without the offsets, so fold the offsets into the
+                # splines. This happens for the bootstrap detectorMap, which has a spectral offset.
+                detectorMap = bakeSlitOffsets(detectorMap)
             slit = SlitModel(detectorMap)
             optics = OpticsModel(detectorMap)
             detector = DetectorModel(bbox)

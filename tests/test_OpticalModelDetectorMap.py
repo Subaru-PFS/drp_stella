@@ -268,6 +268,37 @@ class OpticalModelDetectorMapTestCase(lsst.utils.tests.TestCase):
                 atol=1.0e-3,
             )
 
+    def testFromSplinedWithSlitOffsets(self):
+        """Test conversion of a SplinedDetectorMap with slit offsets
+
+        The offsets are folded into the splines (as for the bootstrap
+        detectorMap, which has a spectral offset).
+        """
+        splined = self.base.clone()
+        numFibers = len(splined)
+        rng = np.random.RandomState(12345)
+        spatial = rng.uniform(-0.5, 0.5, size=numFibers)
+        spectral = rng.uniform(-10.0, 10.0, size=numFibers)
+        splined.setSlitOffsets(spatial, spectral)
+        converted = OpticalModelDetectorMap.fromDetectorMap(splined)
+        unshifted = OpticalModelDetectorMap.fromDetectorMap(self.base)
+
+        wavelength = np.linspace(self.minWl + 50, self.maxWl - 50, 7)
+        row = np.linspace(50, splined.bbox.getHeight() - 50, 7)
+        for fiberId in splined.fiberId:
+            self.assertFloatsAlmostEqual(
+                converted.findPoint(fiberId, wavelength), splined.findPoint(fiberId, wavelength), atol=1.0e-3
+            )
+            self.assertFloatsAlmostEqual(
+                converted.getXCenter(fiberId, row), splined.getXCenter(fiberId, row), atol=1.0e-3
+            )
+            # Make sure the offsets made a difference
+            self.assertFalse(
+                np.allclose(
+                    converted.findPoint(fiberId, wavelength), unshifted.findPoint(fiberId, wavelength)
+                )
+            )
+
     def testSlitOffsetsAfterClone(self):
         """Test the slit offsets after cloning
 
