@@ -659,6 +659,57 @@ class FitDetectorMapTask(Task):
             detectorMap.metadata,
         )
 
+    def removeDetectorDistortions(
+        self, base: DetectorMap, xx: np.ndarray, yy: np.ndarray
+    ) -> tuple[DetectorMap, np.ndarray, np.ndarray]:
+        """Remove the base's detector distortions from measured positions
+
+        The detector distortions (e.g., the detector correction) are in the
+        pixel frame: they move light from where the rest of the model puts it
+        to where it lands on the detector, so they must be evaluated at the
+        measured positions. Until the distortion has been fit, the base model
+        positions can be tens of pixels from the measured positions, so
+        evaluating the detector distortions there (as the base model would)
+        puts them in the wrong place. Instead, we remove the detector
+        distortions from the measured positions, as the final detectorMap
+        will, and return a base without them.
+
+        Parameters
+        ----------
+        base : `pfs.drp.stella.DetectorMap`
+            Base detectorMap.
+        xx, yy : `numpy.ndarray` of `float`
+            Measured positions (pixels).
+
+        Returns
+        -------
+        base : `pfs.drp.stella.DetectorMap`
+            Base detectorMap without detector distortions.
+        xx, yy : `numpy.ndarray` of `float`
+            Measured positions with the detector distortions removed (pixels).
+        """
+        if not isinstance(base, OpticalModelDetectorMap):
+            return base, xx, yy
+        distortions = base.detectorModel.getDistortions()
+        if not distortions:
+            return base, xx, yy
+
+        def calculateDistortion(xPos: np.ndarray, yPos: np.ndarray) -> np.ndarray:
+            """Sum of the detector distortions at the given positions"""
+            total = np.zeros((xPos.size, 2), dtype=float)
+            finite = np.isfinite(xPos) & np.isfinite(yPos)
+            for dd in distortions:
+                total[finite] += dd(xPos[finite], yPos[finite])
+            return total
+
+        # Solve undistorted + distortion(undistorted) = measured by fixed-point iteration; the distortions
+        # are small and smooth, so this converges very quickly.
+        measured = np.stack([xx, yy], axis=1)
+        undistorted = measured
+        for _ in range(3):
+            undistorted = measured - calculateDistortion(undistorted[:, 0], undistorted[:, 1])
+        return self.setDetectorDistortions(base, []), undistorted[:, 0], undistorted[:, 1]
+
     def getDistortionClass(self, arm: str) -> Type:
         """Return the class to use for the distortion
 
@@ -1221,6 +1272,10 @@ class FitDetectorMapTask(Task):
         residuals : `ArcLineResidualsSet`
             Arc line position residuals.
         """
+        xx = lines.x.astype(float)
+        yy = lines.y.astype(float)
+        base, xx, yy = self.removeDetectorDistortions(base, xx, yy)
+
         isTrace = lines.description == "Trace"
         isLine = ~isTrace
         points = np.full((len(lines), 2), np.nan, dtype=float)
@@ -1238,11 +1293,9 @@ class FitDetectorMapTask(Task):
             )
         if withoutWavelength.size > 0:
             points[withoutWavelength, 0] = base.getXCenter(
-                lines.fiberId[withoutWavelength], lines.y[withoutWavelength]
+                lines.fiberId[withoutWavelength], yy[withoutWavelength]
             )
-            points[withoutWavelength, 1] = lines.y[withoutWavelength]
-        xx = lines.x
-        yy = lines.y
+            points[withoutWavelength, 1] = yy[withoutWavelength]
 
         # Measurement minus model: our fitted distortions get added to the model
         dx = xx - points[:, 0]
@@ -1308,8 +1361,8 @@ class FitDetectorMapTask(Task):
             wavelength=lines.wavelength,
             x=dx,
             y=dy,
-            xOrig=xx,
-            yOrig=yy,
+            xOrig=lines.x,
+            yOrig=lines.y,
             xBase=points[:, 0],
             yBase=points[:, 1],
             xErr=lines.xErr,
