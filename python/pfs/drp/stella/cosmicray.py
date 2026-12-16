@@ -649,11 +649,12 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
     )
     maxSearchFraction = Field(
         dtype=float,
-        default=0.02,
+        default=0.05,
         doc="Maximum fraction of the (unmasked) pixels of an exposure's difference image that may be above "
             "the CR threshold; if there are more, the difference image is wrong and the exposure is treated "
-            "on its own. CRs themselves give about 0.4% in a 900 s r-arm exposure. The search time grows "
-            "steeply with the fraction: 0.6 s at 0.4%, 11 s at 2%, 60 s at 4.5% (and hours at 30%)",
+            "on its own. CRs themselves give about 0.4% in a 900 s r-arm exposure, so this allows for "
+            "exposures of up to about 10000 s. The search time grows steeply with the fraction: 0.6 s at "
+            "0.4%, 11 s at 2%, 60 s at 4.5%, and hours at 30% (a wrongly illuminated exposure)",
     )
     statisticsRowStep = Field(
         dtype=int,
@@ -739,9 +740,29 @@ class CosmicRayTask(PipelineTask):
         Returns
         -------
         result : `lsst.pipe.base.Struct`
-            Results of cosmic-ray removal.
+            Results of cosmic-ray removal:
+
+            ``exposures``
+                The input exposures, with their ``CR`` planes set (`list` of
+                `lsst.afw.image.Exposure`).
+            ``masks``
+                The masks of the exposures (`list` of `lsst.afw.image.Mask`).
+            ``scales``
+                Flux scale of each exposure relative to the clean image; NaN
+                for the exposures whose CRs weren't found by comparison with
+                the others (a single exposure, an exposure inconsistent with
+                the group, or one whose search failed), and for all of them if
+                no CR removal was done (`numpy.ndarray` of `float`).
+            ``image``
+                The clean image the exposures were compared with, or `None`
+                if none were (`lsst.afw.image.ImageF`).
         """
-        result = Struct(exposures=exposures, masks=[exp.mask for exp in exposures])
+        result = Struct(
+            exposures=exposures,
+            masks=[exp.mask for exp in exposures],
+            scales=np.full(len(exposures), np.nan),
+            image=None,
+        )
         if len(exposures) == 0:
             return result
         if not self.config.doCosmicRay:
@@ -753,8 +774,6 @@ class CosmicRayTask(PipelineTask):
         # CRs identified by ISR (on the H4RGs) are cleared by the CR search, so we restore them at the end
         crBit = exposures[0].mask.getPlaneBitMask("CR")
         isrCrs = [(exp.mask.array & crBit) != 0 for exp in exposures]
-        result.scales = np.full(len(exposures), np.nan)  # NaN for the exposures treated on their own
-        result.image = None
 
         if len(exposures) == 1:
             # Single exposure cosmic-ray removal: use the repair task
@@ -780,9 +799,9 @@ class CosmicRayTask(PipelineTask):
             if bad:
                 self.runSingle(exp)
         if kept:
-            self.findCosmicRaysInGroup(kept, clean)
+            searched = self.findCosmicRaysInGroup(kept, clean)
             result.image = clean.image
-            result.scales[~inconsistent] = clean.scales
+            result.scales[~inconsistent] = np.where(searched, clean.scales, np.nan)
 
         # Restore the CRs found by ISR in all the exposures, including those treated on their own (the
         # single-exposure search also clears the CR plane). This is done after finding the overlaps, as
@@ -792,7 +811,7 @@ class CosmicRayTask(PipelineTask):
 
         return result
 
-    def findCosmicRaysInGroup(self, exposures: List["Exposure"], clean: Struct) -> None:
+    def findCosmicRaysInGroup(self, exposures: List["Exposure"], clean: Struct) -> np.ndarray:
         """Find CRs in each of a group of exposures by comparing with the others
 
         Parameters
@@ -801,6 +820,13 @@ class CosmicRayTask(PipelineTask):
             Exposures to search; at least two. Their ``CR`` planes are set.
         clean : `lsst.pipe.base.Struct`
             Result of `calculateCleanImage` for these exposures.
+
+        Returns
+        -------
+        searched : `numpy.ndarray` of `bool`
+            Were the CRs of each exposure found by comparison with the
+            others? If not (see `findCosmicRays`), the single-exposure CR
+            removal was used.
         """
         psf = self.config.modelPsf.apply()
         # default rms to 1.0 if doNormalizeChiRms is disabled.
@@ -834,6 +860,7 @@ class CosmicRayTask(PipelineTask):
             searched.append(ok)
         if sum(searched) >= 2:
             self.findOverlaps([exp.mask for exp, ok in zip(exposures, searched) if ok])
+        return np.array(searched, dtype=bool)
 
     @staticmethod
     def getVisit(exposure: "Exposure") -> int | None:
@@ -1497,9 +1524,10 @@ class CosmicRayTask(PipelineTask):
             of the (unmasked) pixels of the difference image are above
             threshold, or
             the CR finder finds more than ``config.cosmicray.nCrPixelMax``
-            CR pixels, the difference image can't be right (the search would
-            take hours, and flag most of the image), so no CRs are found and
-            the ``CR`` plane is left clear.
+            CR pixels, the difference image can't be right (the search time
+            grows steeply with the fraction, reaching hours when most of the
+            image is flagged), so no CRs are found and the ``CR`` plane is
+            left clear.
         """
         subtracted = MaskedImageF(image.image.clone(), image.mask, image.variance.clone())
         subtracted.image.array -= clean.image.array * scale

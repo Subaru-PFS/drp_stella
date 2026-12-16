@@ -597,6 +597,33 @@ class InconsistentExposureTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(np.all(np.isnan(result.scales)))
         self.assertIsNone(result.image)
 
+    def testNoCosmicRayResult(self):
+        """The result has scales and image even when no CR removal is done"""
+        config = CosmicRayConfig()
+        config.doCosmicRay = False
+        result = CosmicRayTask(config=config, name="cosmicray").run(makeTraceExposures([1000.0, 1000.0]))
+        self.assertEqual(len(result.scales), 2)
+        self.assertTrue(np.all(np.isnan(result.scales)))
+        self.assertIsNone(result.image)
+
+    def testGroupSearchFailure(self):
+        """An exposure whose group search fails gets the single-exposure search and a NaN scale"""
+        exposures = makeTraceExposures([1000.0, 1000.0, 1000.0])
+        original = self.task.findCosmicRays
+        calls = []
+
+        def findCosmicRays(image, *args, **kwargs):
+            calls.append(image)
+            return False if len(calls) == 2 else original(image, *args, **kwargs)
+
+        with mock.patch.object(self.task, "findCosmicRays", side_effect=findCosmicRays), \
+                mock.patch.object(self.task, "runSingle") as runSingle:
+            result = self.task.run(exposures)
+        self.assertEqual(runSingle.call_count, 1)
+        self.assertIs(runSingle.call_args.args[0], exposures[1])
+        np.testing.assert_array_equal(np.isnan(result.scales), [False, True, False])
+        self.assertIsNotNone(result.image)
+
     def testSingleSearchFailure(self):
         """A failure of the single-exposure CR search doesn't fail the group"""
         exposures = makeTraceExposures([1000.0, -100.0])
