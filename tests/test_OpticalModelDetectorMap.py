@@ -17,6 +17,7 @@ from pfs.drp.stella import FiberProfile, FiberProfileSet
 from pfs.drp.stella import SpectrumSet
 from pfs.drp.stella.arcLine import ArcLine, ArcLineSet
 from pfs.drp.stella.fitDetectorMap import FitDetectorMapTask
+from pfs.drp.stella.fitDetectorCorrection import FitDetectorCorrectionTask
 from pfs.drp.stella.tests.utils import runTests, methodParameters
 from pfs.drp.stella.referenceLine import ReferenceLineSource
 from pfs.drp.stella.OpticalModel import SlitModel, OpticsModel, DetectorModel
@@ -451,6 +452,80 @@ class OpticalModelDetectorMapTestCase(lsst.utils.tests.TestCase):
                 else:
                     self.assertEqual(len(distortions), 0)
                     self.assertGreater(np.nanmax(np.abs(residual)), 0.5*amplitude)
+
+    def testBaseResidualsWithDetectorCorrection(self):
+        """Test that calculateBaseResiduals applies the detector correction
+        at the measured positions
+
+        The detector correction is in the pixel frame, so it must be evaluated
+        where the light lands, not where the base puts it. We generate
+        measurements from a detectorMap that is far (40 pixels in y) from the
+        base, but has the same detector correction. The residuals should be
+        the difference between the two detectorMaps without the correction.
+        """
+        synthConfig = SyntheticConfig()
+        synthConfig.separation = 8.0
+        base = OpticalModelDetectorMap.fromDetectorMap(
+            makeSyntheticDetectorMap(synthConfig, self.minWl, self.maxWl)
+        )
+        bbox = base.bbox
+        task = FitDetectorMapTask()
+
+        # A correction with a bump, fit to the traces of the base
+        center = Point2D(0.75*bbox.getWidth(), 0.5*bbox.getHeight())
+        rows = np.arange(bbox.getMinY(), bbox.getMaxY(), 4, dtype=float)
+        fiberId = np.repeat(base.fiberId, rows.size).astype(np.int32)
+        yy = np.tile(rows, len(base))
+        xx = base.getXCenter(fiberId, yy)
+        dx = 0.15*np.exp(-0.5*((xx - center.getX())**2 + (yy - center.getY())**2)/60.0**2)
+        correction = FitDetectorCorrectionTask().run(bbox, False, fiberId, xx, yy, dx)
+        self.assertGreater(np.max(np.abs(correction(xx, yy)[:, 0])), 0.1)
+
+        baseWithCorrection = task.setDetectorDistortions(base, [correction])
+        spatialOffsets = np.full(len(base), 0.5)
+        spectralOffsets = np.full(len(base), 40.0)
+        truthNoCorrection = OpticalModelDetectorMap.fromDetectorMap(base)
+        truthNoCorrection.setSlitOffsets(spatialOffsets, spectralOffsets)
+        truth = task.setDetectorDistortions(truthNoCorrection, [correction])
+
+        # Measurements from the truth: traces and lines at the same fiberId,wavelength
+        wavelength = base.findWavelength(fiberId, yy)
+        points = truth.findPoint(fiberId, wavelength)
+        select = np.all(np.isfinite(points), axis=1)
+        self.assertGreater(np.median(points[select, 1] - yy[select]), 35.0)  # Far from the base
+        num = select.sum()
+        description = np.where(np.arange(num) % 10 == 0, "Fake", "Trace")
+        lines = ArcLineSet.fromColumns(
+            fiberId=fiberId[select],
+            wavelength=wavelength[select],
+            x=points[select, 0],
+            y=points[select, 1],
+            xErr=np.full(num, 0.01),
+            yErr=np.full(num, 0.01),
+            xx=np.full(num, np.nan),
+            yy=np.full(num, np.nan),
+            xy=np.full(num, np.nan),
+            flux=np.full(num, 1000.0),
+            fluxErr=np.full(num, 1.0),
+            fluxNorm=np.full(num, np.nan),
+            flag=np.zeros(num, dtype=bool),
+            status=np.full(num, int(ReferenceLineStatus.GOOD)),
+            description=description,
+            transition=np.full(num, "UNKNOWN"),
+            source=np.full(num, int(ReferenceLineSource.NONE)),
+        )
+
+        residuals = task.calculateBaseResiduals(baseWithCorrection, lines)
+        expected = (
+            truthNoCorrection.findPoint(lines.fiberId, lines.wavelength)
+            - base.findPoint(lines.fiberId, lines.wavelength)
+        )
+        # Measured positions are stored as float32; the correction is up to 0.15 pixels
+        self.assertFloatsAlmostEqual(residuals.x, expected[:, 0], atol=1.0e-4)
+        self.assertFloatsAlmostEqual(residuals.y, expected[:, 1], atol=1.0e-4)
+        # The measured positions are recorded unchanged
+        self.assertFloatsAlmostEqual(residuals.xOrig, lines.x, atol=0.0)
+        self.assertFloatsAlmostEqual(residuals.yOrig, lines.y, atol=0.0)
 
     @methodParameters(arm=("r", "m"))
     def testFit(self, arm):
