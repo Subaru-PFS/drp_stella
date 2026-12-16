@@ -649,11 +649,11 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
     )
     maxSearchFraction = Field(
         dtype=float,
-        default=0.05,
-        doc="Maximum fraction of the pixels of an exposure's difference image that may be above the CR "
-            "threshold; if there are more, the difference image is wrong (the search would take hours and "
-            "flag much of the image) and the exposure is treated on its own. CRs themselves give about 0.4% "
-            "in a 900 s r-arm exposure",
+        default=0.02,
+        doc="Maximum fraction of the (unmasked) pixels of an exposure's difference image that may be above "
+            "the CR threshold; if there are more, the difference image is wrong and the exposure is treated "
+            "on its own. CRs themselves give about 0.4% in a 900 s r-arm exposure. The search time grows "
+            "steeply with the fraction: 0.6 s at 0.4%, 11 s at 2%, 60 s at 4.5% (and hours at 30%)",
     )
     statisticsRowStep = Field(
         dtype=int,
@@ -661,7 +661,8 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
         check=lambda x: x >= 1,
         doc="Use about 1/statisticsRowStep of the rows for the statistics of the group: the noise "
             "normalisation (calculateChiRms) and the search for inconsistent exposures "
-            "(findInconsistentExposures)",
+            "(findInconsistentExposures; the median filter uses bands of outlierFilterSize rows, but only "
+            "their central rows are counted, i.e. 1/(statisticsRowStep*outlierFilterSize) of the rows)",
     )
     doNormalizeChiRms = Field(dtype=bool, default=True,
                               doc=("Normalize chi to have RMS = 1.0 (workaround for imperfect noise model; "
@@ -749,22 +750,23 @@ class CosmicRayTask(PipelineTask):
             self.log.info("Morphological CR rejection is disabled for H4RGs")
             return result
 
-        # Single exposure cosmic-ray removal: use the repair task
-        if len(exposures) == 1:
-            self.log.warning("No subtraction possible with single exposure; using sub-optimal CR removal")
-            for exp in exposures:
-                self.runSingle(exp)
-            return result
-
         # CRs identified by ISR (on the H4RGs) are cleared by the CR search, so we restore them at the end
         crBit = exposures[0].mask.getPlaneBitMask("CR")
         isrCrs = [(exp.mask.array & crBit) != 0 for exp in exposures]
+        result.scales = np.full(len(exposures), np.nan)  # NaN for the exposures treated on their own
+        result.image = None
 
-        # Multiple exposure cosmic-ray removal
-        clean = self.calculateCleanImage([exposure.getMaskedImage() for exposure in exposures])
-        inconsistent = self.findInconsistentExposures(clean)  # Leaves either none or at least two
-        kept = [exp for exp, bad in zip(exposures, inconsistent) if not bad]
-        if np.any(inconsistent):
+        if len(exposures) == 1:
+            # Single exposure cosmic-ray removal: use the repair task
+            self.log.warning("No subtraction possible with single exposure; using sub-optimal CR removal")
+            inconsistent = np.ones(1, dtype=bool)
+            kept = []
+        else:
+            # Multiple exposure cosmic-ray removal
+            clean = self.calculateCleanImage([exposure.getMaskedImage() for exposure in exposures])
+            inconsistent = self.findInconsistentExposures(clean)  # Leaves either none or at least two
+            kept = [exp for exp, bad in zip(exposures, inconsistent) if not bad]
+        if len(exposures) > 1 and np.any(inconsistent):
             visits = [self.getVisit(exp) for exp in exposures]
             self.log.warning(
                 "Exposures %s are inconsistent with the rest of the group (%s); "
@@ -772,20 +774,17 @@ class CosmicRayTask(PipelineTask):
                 [vv for vv, bad in zip(visits, inconsistent) if bad],
                 [vv for vv, bad in zip(visits, inconsistent) if not bad],
             )
-            for exp, bad in zip(exposures, inconsistent):
-                if bad:
-                    self.runSingle(exp)
             if kept:
                 clean = self.calculateCleanImage([exposure.getMaskedImage() for exposure in kept])
+        for exp, bad in zip(exposures, inconsistent):
+            if bad:
+                self.runSingle(exp)
         if kept:
             self.findCosmicRaysInGroup(kept, clean)
             result.image = clean.image
-            # Scales of all the exposures, so that they line up with result.exposures; NaN for those that
-            # were treated on their own
-            result.scales = np.full(len(exposures), np.nan)
             result.scales[~inconsistent] = clean.scales
 
-        # Restore the CRs found by ISR in all the exposures, including those treated on their own (whose
+        # Restore the CRs found by ISR in all the exposures, including those treated on their own (the
         # single-exposure search also clears the CR plane). This is done after finding the overlaps, as
         # ISR finds CRs in each exposure separately.
         for exp, isrCr in zip(exposures, isrCrs):
@@ -932,7 +931,7 @@ class CosmicRayTask(PipelineTask):
         """
         size = self.config.outlierFilterSize
         half = size//2
-        num, numRows, numCols = clean.stack.shape
+        _, numRows, numCols = clean.stack.shape
         if numRows < size or numCols < size:
             return np.zeros(len(candidates))
         starts = np.arange(0, numRows - size + 1, size*self.config.statisticsRowStep)
@@ -972,7 +971,7 @@ class CosmicRayTask(PipelineTask):
         numOutliers = (good & isOutlier).sum(axis=(1, 2))
         return np.where(numGood > 0, numOutliers/np.maximum(numGood, 1), 0.0)
 
-    def runSingle(self, exposure: "Exposure") -> None:
+    def runSingle(self, exposure: "Exposure") -> "Exposure":
         """Perform cosmic-ray removal on a single exposure
 
         This is also the fallback for exposures that don't belong in their

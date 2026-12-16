@@ -534,10 +534,10 @@ class InconsistentExposureTestCase(lsst.utils.tests.TestCase):
             self.assertTrue(isCr[10, 10], f"exposure {ii}")
             if ii == target:
                 self.assertTrue(np.all(isCr[cr]))
-        if good:
-            # The scales line up with the exposures
-            self.assertEqual(len(result.scales), len(levels))
-            np.testing.assert_array_equal(np.isnan(result.scales), expected)
+        # The scales line up with the exposures
+        self.assertEqual(len(result.scales), len(levels))
+        np.testing.assert_array_equal(np.isnan(result.scales), expected)
+        self.assertEqual(result.image is None, not good)
 
     def testConsistentGroups(self):
         """Exposures with different levels (e.g., exposure times) are consistent"""
@@ -583,6 +583,19 @@ class InconsistentExposureTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(self.task.findCosmicRays(
             exposures[0].getMaskedImage(), psf, reference.image, clean.scales[0], 1.0, clip=reference.clip
         ))
+
+    def testSingleExposure(self):
+        """A single exposure gets the single-exposure search, and keeps the CRs found by ISR"""
+        exposure = makeTraceExposures([1000.0])[0]
+        cr = self.addCosmicRay(exposure)
+        crBit = exposure.mask.getPlaneBitMask("CR")
+        exposure.mask.array[10, 10] |= crBit  # Found by ISR
+        result = self.task.run([exposure])
+        isCr = (exposure.mask.array & crBit) != 0
+        self.assertTrue(np.all(isCr[cr]))
+        self.assertTrue(isCr[10, 10])
+        self.assertTrue(np.all(np.isnan(result.scales)))
+        self.assertIsNone(result.image)
 
     def testSingleSearchFailure(self):
         """A failure of the single-exposure CR search doesn't fail the group"""
