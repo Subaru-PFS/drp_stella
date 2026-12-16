@@ -1,0 +1,19 @@
+description: |
+  Measure CTI trap models from arc exposure-time ladders (PIPE2D-2069)
+
+  Run on arcs of the same lamps and fibers at several exposure times (the
+  exposures are grouped into ladders by their lamps). The ISR must not apply
+  the CTI correction; to check the correction, set isr:doCti=True, when the
+  fit should find no traps. The fitted models (ctiParams) can be used for the
+  ISR correction (lsst.obs.pfs.ctiCorrection) by copying them into obs_pfs
+  (pfs/cti/) or pointing isr:cti.filename at them.
+
+tasks:
+  isr:
+    class: lsst.obs.pfs.isrTask.PfsIsrTask
+    config:
+      doCti: False
+  measureCtiLadder:
+    class: pfs.drp.stella.ctiLadder.MeasureCtiLadderTask
+  fitCti:
+    class: pfs.drp.stella.fitCti.FitCtiTask
