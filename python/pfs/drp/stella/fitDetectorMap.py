@@ -506,7 +506,12 @@ class FitDetectorMapTask(Task):
 
             if correctionIteration == numCorrectionIterations:
                 break
-            increment = self.fitDetectorCorrection(lines, detectorMap, results.selection)
+            # The correction is fit to all good traces that weren't reserved, not just those that survived
+            # the outlier rejection: the rejection was against a model without the correction, so it
+            # preferentially removes the traces that the correction is meant to fix.
+            # FitDetectorCorrectionTask has its own protection against outliers (maxResidual).
+            correctionSelection = self.getGoodLines(lines, dispersion) & ~reserved
+            increment = self.fitDetectorCorrection(lines, detectorMap, correctionSelection)
             if increment is None:
                 break
             correction = addBSplineDistortions(correction, increment)
@@ -593,8 +598,8 @@ class FitDetectorMapTask(Task):
     ) -> Optional[Distortion]:
         """Fit an (incremental) empirical correction for detector effects
 
-        The correction is fit to the residuals in x of the trace measurements
-        used in the fit.
+        The correction is fit to the residuals in x of the selected trace
+        measurements.
 
         Parameters
         ----------
@@ -603,7 +608,7 @@ class FitDetectorMapTask(Task):
         detectorMap : `pfs.drp.stella.OpticalModelDetectorMap`
             Current detectorMap.
         selection : `numpy.ndarray` of `bool`
-            Which measurements were used in the fit.
+            Which measurements to use.
 
         Returns
         -------
