@@ -662,6 +662,9 @@ class PsfMatchCalibsTestCase(lsst.utils.tests.TestCase):
         self.assertFalse(connections.detectorMaps.deferGraphConstraint)
         self.assertTrue(connections.fiberProfiles.deferGraphConstraint)
         self.assertTrue(connections.psfs.deferGraphConstraint)
+        # A missing reference calib must be an error in runQuantum, rather than silently skipping the quantum
+        self.assertEqual(connections.fiberProfiles.minimum, 0)
+        self.assertEqual(connections.psfs.minimum, 0)
         self.assertNotIn("visitDetectorMaps", connections.prerequisiteInputs)
         self.assertEqual(connections.outputDetectorMap.name, "detectorMap_candidate")
         self.assertEqual(connections.outputFiberProfiles.name, "fiberProfiles_candidate")
