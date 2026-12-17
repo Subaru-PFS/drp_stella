@@ -218,7 +218,7 @@ class SlitModel {
     //@}
 
     //@{
-    /// Convert from spectrograph coordinates (fiberId,wavelength) to pre-slit coordinates
+    /// Convert from spectrograph coordinates (fiberId,wavelength) to pre-slit coordinates (xi,eta)
     ///
     /// This applies the slit offsets and distortion, but doesn't convert back to fiber-wavelength units.
     /// This is used for getting coordinates in pixel units, which is needed for measuring and applying
@@ -237,7 +237,7 @@ class SlitModel {
     //@}
 
     //@{
-    /// Convert from pre-slit coordinates to slit coordinates (spatial, spectral)
+    /// Convert from pre-slit coordinates (xi, eta) to slit coordinates (spatial, spectral)
     lsst::geom::Point2D preSlitToSlit(double spatial, double spectral) const {
         return _preSlitToSlit(spatial, spectral);
     }
@@ -255,7 +255,7 @@ class SlitModel {
     //@}}
 
     //@{
-    /// Convert from slit coordinates (spatial, spectral) to pre-slit coordinates
+    /// Convert from slit coordinates (spatial, spectral) to pre-slit coordinates (xi, eta)
     ///
     /// This scales the coordinates to the same units, but doesn't apply the slit offsets or distortion.
     /// This is used for getting coordinates in pixel units, which is needed for measuring and applying
@@ -541,6 +541,15 @@ class DetectorModel {
     ) const;
 
   private:
+
+    /// Apply the affine transformation for the right CCD (if divided)
+    lsst::geom::Point2D applyRightCcd(lsst::geom::Point2D const& detector) const;
+
+    /// Invert the affine transformation for the right CCD (if divided)
+    lsst::geom::Point2D invertRightCcd(lsst::geom::Point2D const& pixels) const;
+
+    /// Calculate the sum of the distortions at a position in the pixels frame
+    lsst::geom::Extent2D calculateDistortion(lsst::geom::Point2D const& pixels) const;
 
     /// Base constructor for the two public ctors
     DetectorModel(

@@ -3,10 +3,11 @@ from types import SimpleNamespace
 from typing import Union
 import numpy as np
 from numpy.typing import ArrayLike
+import scipy.optimize
 from scipy.ndimage import convolve1d
 from scipy.signal import savgol_coeffs
 
-__all__ = ("robustRms", "fitStraightLine", "ChisqList", "savgol_filter")
+__all__ = ("robustRms", "calculateSoftening", "fitStraightLine", "ChisqList", "savgol_filter")
 
 
 def robustRms(array: ArrayLike, nanSafe=False) -> float:
@@ -33,6 +34,66 @@ def robustRms(array: ArrayLike, nanSafe=False) -> float:
         return np.nan
     lq, uq = np.percentile(array, (25.0, 75.0))
     return 0.741 * (uq - lq)
+
+
+def calculateSoftening(
+    residuals: ArrayLike,
+    errors: ArrayLike,
+    dof: float | None = None,
+    maxSoften: float | None = None,
+) -> float:
+    """Calculate the systematic error that softens chi^2/dof to unity
+
+    We solve for the systematic error, ``soften``, that, when added in
+    quadrature to the measurement errors, yields chi^2/dof = 1:
+
+        sum(residuals^2/(errors^2 + soften^2)) = dof
+
+    This provides a measure of the systematic error in a set of
+    measurements, unlike the weighted RMS, which can be dominated by the
+    measurement errors of the most precise points.
+
+    Parameters
+    ----------
+    residuals : array_like
+        Residual values.
+    errors : array_like
+        Measurement errors, in the same units as ``residuals``.
+    dof : `float`, optional
+        Number of degrees of freedom. Defaults to the number of residuals.
+    maxSoften : `float`, optional
+        Maximum softening value to consider; if the required softening is
+        larger, NaN is returned. Defaults to the value that guarantees a
+        solution, ``sqrt(sum(residuals^2)/dof)``.
+
+    Returns
+    -------
+    soften : `float`
+        Systematic error to add in quadrature to the measurement errors, in
+        the same units as ``residuals``. Zero if chi^2/dof <= 1 without
+        softening; NaN if there are no residuals, no degrees of freedom, or
+        the required softening exceeds ``maxSoften``.
+    """
+    residuals2 = np.asarray(residuals, dtype=float) ** 2
+    errors2 = np.asarray(errors, dtype=float) ** 2
+    if dof is None:
+        dof = residuals2.size
+    if residuals2.size == 0 or dof <= 0:
+        return np.nan
+    if maxSoften is None:
+        # Using soften^2 = sum(residuals^2)/dof gives chi^2/dof <= 1
+        maxSoften = np.sqrt(np.sum(residuals2) / dof)
+
+    def softenChi2(soften: float) -> float:
+        """Return chi^2/dof - 1 for a softening, for bisection"""
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.sum(residuals2 / (soften**2 + errors2)) / dof - 1
+
+    if softenChi2(0.0) <= 0:
+        return 0.0
+    if softenChi2(maxSoften) > 0:
+        return np.nan
+    return scipy.optimize.bisect(softenChi2, 0.0, maxSoften)
 
 
 def fitStraightLine(xx: np.ndarray, yy: np.ndarray) -> SimpleNamespace:

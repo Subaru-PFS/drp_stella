@@ -10,13 +10,13 @@ from lsst.meas.base import SdssCentroidAlgorithm, SdssCentroidControl
 from lsst.meas.base import SdssShapeAlgorithm, SdssShapeControl
 from lsst.meas.base import PsfFluxAlgorithm, PsfFluxControl
 
-from pfs.datamodel import FiberStatus
 from .arcLine import ArcLineSet
 from .centroidImage import findPeak
 from .images import convolveImage
 from .fitContinuum import FitContinuumTask
-from .utils.psf import checkPsf
+from .utils.psf import CENTROID_FWHM, makeGaussianPsf
 from .makeFootprint import makeFootprint
+from .selectFibers import SelectFibersTask
 from .traces import medianFilterColumns
 from .referenceLine import ReferenceLineStatus
 
@@ -51,9 +51,15 @@ class CentroidLinesConfig(Config):
     footprintHeight = Field(dtype=int, default=11, doc="Height of footprint (pixels)")
     footprintWidth = Field(dtype=float, default=3, doc="Width of footprint (pixels)")
     photometer = ConfigField(dtype=PhotometryConfig, doc="Photometer")
-    fwhm = Field(dtype=float, default=1.5, doc="FWHM of PSF (pixels)")
+    fwhm = Field(
+        dtype=float,
+        default=CENTROID_FWHM,
+        doc="FWHM (pixels) of Gaussian PSF used as the centroiding kernel; should match "
+        "CentroidTracesConfig.fwhmCol for consistency between line and trace centroids",
+    )
     kernelSize = Field(dtype=float, default=4.0, doc="Size of convolution kernel (sigma)")
     threshold = Field(dtype=float, default=5.0, doc="Signal-to-noise threshold for lines")
+    selectFibers = ConfigurableField(target=SelectFibersTask, doc="Select fibers to centroid")
 
     def setDefaults(self):
         super().setDefaults()
@@ -87,6 +93,7 @@ class CentroidLinesTask(Task):
                                            self.schema)
         self.debugInfo = lsstDebug.Info(__name__)
         self.makeSubtask("continuum")
+        self.makeSubtask("selectFibers")
 
     def run(self, exposure, referenceLines, detectorMap, pfsConfig=None, fiberTraces=None, seed=0):
         """Centroid lines on an arc
@@ -152,9 +159,46 @@ class CentroidLinesTask(Task):
         lines : `pfs.drp.stella.ArcLineSet`
             Centroided lines.
         """
-        checkPsf(exposure, fwhm=self.config.fwhm)
         if len(referenceLines) == 0:
             return ArcLineSet.empty()
+        catalog = self.measureCatalog(exposure, referenceLines, detectorMap, pfsConfig, seed)
+        lines = self.translate(catalog)
+        self.log.info("Measured %d line centroids", len(lines))
+        return lines
+
+    def measureCatalog(self, exposure, referenceLines, detectorMap, pfsConfig=None, seed=0):
+        """Centroid lines on an arc, returning the measured catalog directly
+
+        As `centroidLines`, but returns the measured catalog instead of
+        converting it to a `pfs.drp.stella.ArcLineSet`. Useful for callers
+        (e.g., PSF fitting) that want the catalog in a form consumable by
+        other LSST stack measurement/fitting code.
+
+        Parameters
+        ----------
+        exposure : `lsst.afw.image.Exposure`
+            Arc exposure on which to centroid lines.
+        referenceLines : `pfs.drp.stella.ReferenceLineSet`
+            List of reference lines.
+        detectorMap : `pfs.drp.stella.DetectorMap`
+            Approximate mapping between fiberId,wavelength and x,y.
+        pfsConfig : `pfs.datamodel.PfsConfig`, optional
+            Top-end configuration, for specifying good fibers. If not provided,
+            will use all fibers in the detectorMap.
+        seed : `int`
+            Seed for random number generator.
+
+        Returns
+        -------
+        catalog : `lsst.afw.table.SourceCatalog`
+            Catalog of arc lines with measured centroids, shapes and fluxes.
+        """
+        # SdssCentroid uses the exposure's PSF as its smoothing (matched-filter) kernel. We always use a
+        # Gaussian with the configured FWHM (rather than any PSF that happens to be attached, e.g., by
+        # cosmic-ray repair), so that the line centroids are consistent with the trace centroids (see
+        # CentroidTracesConfig.fwhmCol). The original PSF is restored afterwards.
+        originalPsf = exposure.getPsf()
+        exposure.setPsf(makeGaussianPsf(self.config.fwhm, self.config.kernelSize))
 
         traces = None
         if self.config.doSubtractTraces:
@@ -173,10 +217,9 @@ class CentroidLinesTask(Task):
         finally:
             if traces is not None:
                 exposure.image.array += traces
+            exposure.setPsf(originalPsf)
 
-        lines = self.translate(catalog)
-        self.log.info("Measured %d line centroids", len(lines))
-        return lines
+        return catalog
 
     def convolveImage(self, exposure):
         """Convolve image by Gaussian kernel
@@ -232,8 +275,8 @@ class CentroidLinesTask(Task):
         bbox = convolved.getBBox()
 
         if pfsConfig is not None:
-            indices = pfsConfig.selectByFiberStatus(FiberStatus.GOOD, detectorMap.fiberId)
-            fiberId = detectorMap.fiberId[indices]
+            fiberId = self.selectFibers.run(pfsConfig).fiberId
+            fiberId = np.intersect1d(fiberId, detectorMap.fiberId)
         else:
             fiberId = detectorMap.fiberId
 

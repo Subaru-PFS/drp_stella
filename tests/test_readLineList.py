@@ -29,11 +29,15 @@ class Line(SimpleNamespace):
         Line ionic species.
     flag : `int`
         If non-zero, indicates the line should not be used for some reason.
+    transition : `str`, optional
+        Transition.
+    source : `int`, optional
+        Source of the line (`ReferenceLineSource` bitmask).
     """
     def __init__(self, wavelength, intensity, description, flag, transition="UNKNOWN",
-                 status=ReferenceLineSource.NONE):
+                 source=ReferenceLineSource.NONE):
         super().__init__(wavelength=wavelength, intensity=intensity, description=description, flag=flag,
-                         transition=transition, status=status)
+                         transition=transition, source=source)
 
 
 class ReadLineListTestCase(lsst.utils.tests.TestCase):
@@ -65,7 +69,10 @@ class ReadLineListTestCase(lsst.utils.tests.TestCase):
         with open(filename, "w") as fd:
             fd.write("# This is a fake line list\n")
             for line in contents:
-                fd.write(f"{line.wavelength} {line.intensity} {line.description} {line.flag}\n")
+                fd.write(
+                    f"{line.wavelength} {line.intensity} {line.description} {line.flag} "
+                    f"{line.transition} {int(line.source)}\n"
+                )
 
     def makeLineList(self, lightSource='fake', **kwargs):
         """Generate a lineList from the defined contents
@@ -272,6 +279,32 @@ class ReadLineListTestCase(lsst.utils.tests.TestCase):
         expect = [ll for ll in self.contents if ll.intensity >= self.config.minIntensity]
         assert len(expect) == 5
         self.assertLineList(lineList, expect)
+
+    def testFlagNoIntensity(self):
+        """Test that lines with measured non-positive or NaN intensity are
+        NOT_VISIBLE, but lines without a measured intensity are left alone
+        """
+        measured = ReferenceLineSource.NIST | ReferenceLineSource.EMPIRICAL_INTENSITY
+        catalogue = ReferenceLineSource.NIST
+        self.contents = [
+            Line(123.456, 1000, "NeI", 0, source=measured),
+            Line(456.789, 0, "NeI", 0, source=measured),
+            Line(567.890, -1, "ArI", 0, source=measured),
+            Line(678.901, np.nan, "KrI", 0, source=measured),
+            Line(723.456, 0, "HgI", 0, source=catalogue),  # Catalogue-only line list: no intensity
+            Line(745.678, np.nan, "HgI", 0, source=catalogue),
+            Line(789.012, 0, "ArI", ReferenceLineStatus.BLEND, source=measured),
+        ]
+        noIntensity = np.array([False, True, True, True, False, False, True])
+        for flag in (True, False):
+            with self.subTest(flagNoIntensity=flag):
+                self.config.flagNoIntensity = flag
+                lines = self.makeLineList()
+                self.assertEqual(len(lines), len(self.contents))
+                notVisible = (lines.status & ReferenceLineStatus.NOT_VISIBLE) != 0
+                np.testing.assert_array_equal(notVisible, noIntensity if flag else False)
+                # Other status bits are preserved
+                self.assertTrue(lines.status[-1] & ReferenceLineStatus.BLEND)
 
     def testDetectorMap(self):
         """Test that we can get a wavelength-filtered lineList"""

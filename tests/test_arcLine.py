@@ -120,6 +120,86 @@ class ArcLineTestCase(lsst.utils.tests.TestCase):
             copy = ArcLineSet.readFits(filename)
             self.assertArcLineSet(copy)
 
+    def makeColumns(self, convertStrings):
+        """Make columns for an ArcLineSet
+
+        Parameters
+        ----------
+        convertStrings : callable
+            Function to convert a `list` of `str` to the form to use for the
+            string columns.
+
+        Returns
+        -------
+        columns : `dict` [`str`: array_like]
+            Columns of the ArcLineSet.
+        """
+        return dict(
+            fiberId=self.fiberId,
+            wavelength=self.wavelength,
+            x=self.x,
+            y=self.y,
+            xErr=self.xErr,
+            yErr=self.yErr,
+            xx=self.xx,
+            yy=self.yy,
+            xy=self.xy,
+            flux=self.flux,
+            fluxErr=self.fluxErr,
+            fluxNorm=self.fluxNorm,
+            flag=self.flag,
+            status=self.status,
+            description=convertStrings(self.description.tolist()),
+            transition=convertStrings(self.transition.tolist()),
+            source=self.source,
+        )
+
+    def testFromColumnsStrings(self):
+        """Test fromColumns with different kinds of string columns"""
+        conversions = {
+            "list": list,
+            "unicode": np.array,
+            "object": lambda values: np.array(values, dtype=object),
+            "bytes": lambda values: np.array([vv.encode() for vv in values]),
+            # As read from fixed-width FITS columns, which may be padded with spaces
+            "chararray": lambda values: np.char.array([vv + "  " for vv in values]),
+            "bytes chararray": lambda values: np.char.array([(vv + "  ").encode() for vv in values]),
+        }
+        for name, convert in conversions.items():
+            with self.subTest(name):
+                lines = ArcLineSet.fromColumns(**self.makeColumns(convert))
+                self.assertArcLineSet(lines)
+                self.assertEqual(lines.data["description"].dtype, object)
+
+    def testReadFixedWidthStrings(self):
+        """Test reading a file with fixed-width string columns
+
+        Older files have the string columns stored as fixed-width strings in
+        the main table, rather than in separate tables.
+        """
+        from astropy.io import fits
+
+        lines = ArcLineSet.fromRows(self.lines)
+        with lsst.utils.tests.getTempFilePath(".fits") as filename:
+            lines.writeFits(filename)
+            with fits.open(filename) as hduList:
+                hdu = hduList["ARCLINES"]
+                columns = []
+                for col in hdu.columns:
+                    if col.name in ("description", "transition"):
+                        values = getattr(self, col.name)
+                        width = max(len(vv) for vv in values)
+                        columns.append(fits.Column(name=col.name, format=f"{width}A", array=values))
+                    else:
+                        array = hdu.data[col.name]
+                        columns.append(fits.Column(name=col.name, format=col.format, array=array))
+                table = fits.BinTableHDU.from_columns(columns, header=hdu.header, name="ARCLINES")
+                fits.HDUList([hduList[0].copy(), table]).writeto(filename, overwrite=True)
+            with fits.open(filename) as hduList:
+                self.assertEqual(len(hduList), 2)  # No string tables
+            copy = ArcLineSet.readFits(filename)
+            self.assertArcLineSet(copy)
+
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
     pass

@@ -5,7 +5,7 @@ import logging
 import astropy.time
 
 from lsst.daf.butler import Timespan
-from pfs.drp.stella.gen3 import certifyDetectorMaps
+from pfs.drp.stella.gen3 import certifyDetectorMaps, parseDataIds
 
 
 def main():
@@ -27,6 +27,13 @@ def main():
         help="Mode for transferring files into the datastore",
     )
 
+    parser.add_argument(
+        "--id",
+        nargs="*",
+        action="append",
+        help="KEY=VALUE pairs of dataId selecting the datasets to certify (e.g., arm=b); may be repeated",
+    )
+
     args = parser.parse_args()
 
     timespan = Timespan(
@@ -46,6 +53,7 @@ def main():
         args.target,
         timespan,
         args.transfer,
+        dataIds=parseDataIds(args.id),
     )
 
 

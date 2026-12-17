@@ -10,12 +10,14 @@ from lsst.pex.exceptions import DomainError
 
 from pfs.datamodel import CalibIdentity
 from pfs.drp.stella.synthetic import SyntheticConfig, makeSyntheticDetectorMap
-from pfs.drp.stella import DetectorMap, PolynomialDistortion
+from pfs.drp.stella import DetectorMap, PolynomialDistortion, BSpline2D, BSplineDistortion
+from pfs.drp.stella import LayeredDetectorMap, SplinedDetectorMap
 from pfs.drp.stella import ReferenceLineStatus
 from pfs.drp.stella import FiberProfile, FiberProfileSet
 from pfs.drp.stella import SpectrumSet
 from pfs.drp.stella.arcLine import ArcLine, ArcLineSet
 from pfs.drp.stella.fitDetectorMap import FitDetectorMapTask
+from pfs.drp.stella.fitDetectorCorrection import FitDetectorCorrectionTask
 from pfs.drp.stella.tests.utils import runTests, methodParameters
 from pfs.drp.stella.referenceLine import ReferenceLineSource
 from pfs.drp.stella.OpticalModel import SlitModel, OpticsModel, DetectorModel
@@ -92,7 +94,23 @@ class OpticalModelDetectorMapTestCase(lsst.utils.tests.TestCase):
             optics = OpticsModel(base, [opticsDistortion])
 
             rightCcd = makeAffineTransform(rng.uniform(size=6))
-            detector = DetectorModel(base.bbox, rightCcd)  # distortions aren't supported yet
+            bbox = base.bbox
+            xCenter = bbox.getCenterX()
+            order = 3
+
+            def makeKnots(low, high, num):
+                return np.concatenate([[low]*order, np.linspace(low, high, num), [high]*order])
+
+            yKnots = makeKnots(bbox.getMinY(), bbox.getMaxY(), 5)
+            xSplines = []
+            for low, high in ((bbox.getMinX(), xCenter), (xCenter, bbox.getMaxX())):
+                xKnots = makeKnots(low, high, 4)
+                coeff = rng.normal(0.0, 0.01, size=(len(xKnots) - order - 1, len(yKnots) - order - 1))
+                xSplines.append(BSpline2D(order, xKnots, yKnots, coeff))
+            detectorDistortion = BSplineDistortion(
+                np.array([xCenter]), xSplines, [BSpline2D(order), BSpline2D(order)]
+            )
+            detector = DetectorModel(base.bbox, rightCcd, [detectorDistortion])
 
         visitInfo = lsst.afw.image.VisitInfo(darkTime=self.darkTime)
         metadata = lsst.daf.base.PropertyList()
@@ -123,8 +141,17 @@ class OpticalModelDetectorMapTestCase(lsst.utils.tests.TestCase):
         """Assert that the distortions are the same"""
         self.assertEqual(len(lhs), len(rhs))
         for ll, rr in zip(lhs, rhs):
+            self.assertEqual(type(ll), type(rr))
+            if isinstance(ll, BSplineDistortion):
+                self.assertFloatsEqual(ll.getXBoundaries(), rr.getXBoundaries())
+                for lSpline, rSpline in zip(ll.getXSplines() + ll.getYSplines(),
+                                            rr.getXSplines() + rr.getYSplines()):
+                    self.assertEqual(lSpline.isEmpty(), rSpline.isEmpty())
+                    self.assertFloatsEqual(lSpline.getXKnots(), rSpline.getXKnots())
+                    self.assertFloatsEqual(lSpline.getYKnots(), rSpline.getYKnots())
+                    self.assertFloatsEqual(lSpline.getCoefficients(), rSpline.getCoefficients())
+                continue
             self.assertTrue(isinstance(ll, PolynomialDistortion))
-            self.assertTrue(isinstance(rr, PolynomialDistortion))
             self.assertFloatsEqual(ll.getXCoefficients(), rr.getXCoefficients())
             self.assertFloatsEqual(ll.getYCoefficients(), rr.getYCoefficients())
 
@@ -156,7 +183,7 @@ class OpticalModelDetectorMapTestCase(lsst.utils.tests.TestCase):
             getAffineParameters(lhs.detectorModel.getRightCcd()),
             getAffineParameters(rhs.detectorModel.getRightCcd()),
         )
-        # Use of distortions isn't supported yet
+        self.assertDistortionsEqual(lhs.detectorModel.getDistortions(), rhs.detectorModel.getDistortions())
 
         # Metadata
         for name in lhs.metadata.names():
@@ -197,6 +224,49 @@ class OpticalModelDetectorMapTestCase(lsst.utils.tests.TestCase):
         # Now the values should have changed
         self.assertFloatsEqual(detMap.getSpatialOffsets(), value)
         self.assertFloatsEqual(detMap.getSpectralOffsets(), -value)
+
+    @methodParameters(flipX=(False, True))
+    def testFromLayered(self, flipX):
+        """Test conversion of a LayeredDetectorMap with slit offsets
+
+        The fiberPitch of the base can be negative, which affects how the
+        slit offsets are applied.
+
+        Parameters
+        ----------
+        flipX : `bool`
+            Make the fiberPitch negative (fiberId decreases with x)?
+        """
+        config = self.synthConfig
+        width, height = config.dims
+        knots = np.arange(height, dtype=float)
+        xCenter = []
+        wavelength = []
+        for ii in range(config.numFibers):
+            xx = (config.traceCenters[ii] + config.traceOffset).astype(float)
+            xCenter.append(width - 1 - xx if flipX else xx)
+            wavelength.append(np.linspace(self.minWl, self.maxWl, height, dtype=float))
+        numFibers = config.numFibers
+        base = SplinedDetectorMap(
+            self.base.bbox, config.fiberId, [knots]*numFibers, xCenter, [knots]*numFibers, wavelength
+        )
+
+        rng = np.random.RandomState(12345)
+        spatial = rng.uniform(-0.5, 0.5, size=numFibers)
+        spectral = rng.uniform(-0.5, 0.5, size=numFibers)
+        distortion = PolynomialDistortion(1, Box2D(base.bbox), np.zeros(3), np.zeros(3))
+        layered = LayeredDetectorMap(
+            base.bbox, spatial, spectral, base, [distortion], False, np.zeros(6, dtype=float)
+        )
+        converted = OpticalModelDetectorMap.fromDetectorMap(layered)
+
+        wavelength = np.linspace(self.minWl + 50, self.maxWl - 50, 7)
+        for fiberId in config.fiberId:
+            self.assertFloatsAlmostEqual(
+                converted.findPoint(fiberId, wavelength),
+                layered.findPoint(fiberId, wavelength),
+                atol=1.0e-3,
+            )
 
     def testSlitOffsetsAfterClone(self):
         """Test the slit offsets after cloning
@@ -280,6 +350,321 @@ class OpticalModelDetectorMapTestCase(lsst.utils.tests.TestCase):
         copy = pickle.loads(pickle.dumps(detMap))
         self.assertOpticalModelDetectorMapsEqual(detMap, copy)
 
+    def makeBumpLines(
+        self,
+        base: DetectorMap,
+        fiberId: np.ndarray,
+        bumpCenter: Point2D,
+        amplitude: float = 0.05,
+        sigma: float = 60.0,
+        yStretch: float = 0.0,
+        xShear: float = 0.0,
+        rightShift: float = 0.0,
+    ) -> ArcLineSet:
+        """Make trace and line measurements with a bump in the trace positions
+
+        The measurements are those of the ``base``, displaced by a stretch in
+        y and a shear in x (both of which vary along the traces, so they can't
+        be absorbed by slit offsets), with an additional ``rightShift`` in x
+        for the right half of the detector. A Gaussian bump, fixed on the
+        detector, is added to the x position of the traces. Measurements that
+        land off the detector are dropped, as are fibers that would land on
+        both halves of a divided detector.
+
+        Parameters
+        ----------
+        base : `pfs.drp.stella.DetectorMap`
+            DetectorMap from which to generate measurements.
+        fiberId : `numpy.ndarray` of `int`
+            Fiber identifiers.
+        bumpCenter : `lsst.geom.Point2D`
+            Center of the bump on the detector (pixels).
+        amplitude : `float`
+            Amplitude of the bump (pixels).
+        sigma : `float`
+            Gaussian sigma of the bump (pixels).
+        yStretch : `float`
+            Fractional stretch in y of the measurements relative to the
+            ``base``, about the bottom of the detector.
+        xShear : `float`
+            Shift in x of the measurements per pixel in y (pixels/pixel).
+        rightShift : `float`
+            Additional shift in x for measurements landing on the right half
+            of the detector (pixels). Should be non-negative, so the halves
+            don't overlap.
+
+        Returns
+        -------
+        lines : `pfs.drp.stella.ArcLineSet`
+            Trace and line measurements. The traces have description
+            ``Trace``, and their true positions (with the bump) are in ``x``.
+        """
+        bbox = base.bbox
+        xMiddle = 0.5*(bbox.getMinX() + bbox.getMaxX())
+
+        def bump(xx, yy):
+            return amplitude*np.exp(
+                -0.5*((xx - bumpCenter.getX())**2 + (yy - bumpCenter.getY())**2)/sigma**2
+            )
+
+        baseRows = np.arange(bbox.getMinY(), bbox.getMaxY(), dtype=float)
+        columns = dict(fiberId=[], wavelength=[], x=[], y=[], description=[])
+        for ff in fiberId:
+            fiberArray = np.full(baseRows.size, ff, dtype=np.int32)
+            xMeas = base.getXCenter(fiberArray, baseRows) + xShear*baseRows
+            yMeas = baseRows*(1.0 + yStretch)
+            # The right CCD is displaced relative to the left; which CCD the light falls on depends on
+            # where it lands. This simple simulation doesn't handle a fiber that falls on both.
+            onRight = xMeas > xMiddle
+            if rightShift != 0.0 and np.any(onRight) and not np.all(onRight):
+                continue
+            xMeas = np.where(onRight, xMeas + rightShift, xMeas)
+            wavelength = base.findWavelength(fiberArray, baseRows)
+            onDetector = (xMeas >= bbox.getMinX()) & (xMeas <= bbox.getMaxX())
+            onDetector &= (yMeas >= bbox.getMinY()) & (yMeas <= bbox.getMaxY())
+            fiberArray = fiberArray[onDetector]
+            xMeas = xMeas[onDetector]
+            yMeas = yMeas[onDetector]
+            wavelength = wavelength[onDetector]
+            # Traces, with the bump
+            columns["fiberId"].append(fiberArray)
+            columns["wavelength"].append(wavelength)
+            columns["x"].append(xMeas + bump(xMeas, yMeas))
+            columns["y"].append(yMeas)
+            columns["description"].append(np.full(yMeas.size, "Trace"))
+            # Arc lines, to constrain the wavelengths
+            columns["fiberId"].append(fiberArray[::50])
+            columns["wavelength"].append(wavelength[::50])
+            columns["x"].append(xMeas[::50])
+            columns["y"].append(yMeas[::50])
+            columns["description"].append(np.full(yMeas[::50].size, "Fake"))
+        columns = {key: np.concatenate(value) for key, value in columns.items()}
+        num = columns["fiberId"].size
+        return ArcLineSet.fromColumns(
+            **columns,
+            xErr=np.full(num, 0.01),
+            yErr=np.full(num, 0.01),
+            xx=np.full(num, np.nan),
+            yy=np.full(num, np.nan),
+            xy=np.full(num, np.nan),
+            flux=np.full(num, 1000.0),
+            fluxErr=np.full(num, 1.0),
+            fluxNorm=np.full(num, np.nan),
+            flag=np.zeros(num, dtype=bool),
+            status=np.full(num, int(ReferenceLineStatus.GOOD)),
+            transition=np.full(num, "UNKNOWN"),
+            source=np.full(num, int(ReferenceLineSource.NONE)),
+        )
+
+    def fitWithDetectorCorrection(
+        self, base: DetectorMap, lines: ArcLineSet, arm: str, doDetectorCorrection: bool = True
+    ) -> OpticalModelDetectorMap:
+        """Fit a detectorMap to measurements, with the detector correction
+
+        Parameters
+        ----------
+        base : `pfs.drp.stella.DetectorMap`
+            Base detectorMap.
+        lines : `pfs.drp.stella.ArcLineSet`
+            Measurements. The ``status`` is updated by the fit.
+        arm : `str`
+            Spectrograph arm; affects behaviour of `FitDetectorMapTask` (``r``
+            uses a divided detector, ``n`` doesn't).
+        doDetectorCorrection : `bool`
+            Fit the detector correction?
+
+        Returns
+        -------
+        detMap : `pfs.drp.stella.OpticalModelDetectorMap`
+            Fitted detectorMap.
+        """
+        config = FitDetectorMapTask.ConfigClass()
+        config.order = 1
+        config.doSlitOffsets = True
+        config.doDetectorCorrection = doDetectorCorrection
+        config.exclusionRadius = 1.0  # Lots of close lines, but no real fear of confusion
+        config.reserveFraction = 0.0
+        task = FitDetectorMapTask(name="fitDetectorMap", config=config)
+        dataId = dict(visit=12345, arm=arm, spectrograph=1)
+        return task.run(dataId, base.bbox, lines, base.visitInfo, base=base).detectorMap
+
+    @methodParameters(arm=("r", "n"))
+    def testFitDetectorCorrection(self, arm):
+        """Test FitDetectorMapTask with doDetectorCorrection
+
+        We plant a bump in the trace positions, which can't be fit by the
+        low-order distortion and slit offsets, and check that the detector
+        correction recovers it.
+
+        Parameters
+        ----------
+        arm : `str`
+            Spectrograph arm; affects behaviour of `FitDetectorMapTask` (``r``
+            uses a divided detector, ``n`` doesn't).
+        """
+        synthConfig = SyntheticConfig()
+        synthConfig.separation = 8.0  # Dense enough to constrain the correction
+        base = makeSyntheticDetectorMap(synthConfig, self.minWl, self.maxWl)
+        bbox = base.bbox
+        amplitude = 0.05
+        center = Point2D(0.25*bbox.getWidth(), 0.5*bbox.getHeight())
+        lines = self.makeBumpLines(base, synthConfig.fiberId, center, amplitude=amplitude)
+        isTrace = lines.description == "Trace"
+        truth = lines.x[isTrace]
+
+        for doDetectorCorrection in (False, True):
+            with self.subTest(doDetectorCorrection=doDetectorCorrection):
+                detMap = self.fitWithDetectorCorrection(base, lines.copy(), arm, doDetectorCorrection)
+                model = detMap.getXCenter(lines.fiberId[isTrace], lines.y[isTrace].astype(float))
+                residual = truth - model
+                distortions = detMap.detectorModel.getDistortions()
+                if doDetectorCorrection:
+                    self.assertEqual(len(distortions), 1)
+                    self.assertIsInstance(distortions[0], BSplineDistortion)
+                    self.assertTrue(all(ss.isEmpty() for ss in distortions[0].getYSplines()))
+                    self.assertLess(np.sqrt(np.mean(residual**2)), 2.0e-3)
+                    self.assertLess(np.max(np.abs(residual)), 0.01)
+                    # The correction survives persistence
+                    copy = pickle.loads(pickle.dumps(detMap))
+                    self.assertFloatsAlmostEqual(
+                        copy.getXCenter(lines.fiberId[isTrace], lines.y[isTrace].astype(float)),
+                        model,
+                        atol=1.0e-6,
+                    )
+                else:
+                    self.assertEqual(len(distortions), 0)
+                    self.assertGreater(np.nanmax(np.abs(residual)), 0.5*amplitude)
+
+    @methodParameters(
+        arm=("r", "r", "n"),
+        bumpFraction=(0.25, 0.75, 0.75),
+    )
+    def testFitDetectorCorrectionDisplaced(self, arm, bumpFraction):
+        """Test the detector correction when the base is far from the data
+
+        In real data, the base detectorMap can be tens of pixels from the
+        measured positions until the distortion is fit (and further on the
+        right CCD), and the difference varies along the traces. The traces in
+        a large bump must not be rejected from the fit, and the correction
+        must recover the bump.
+
+        Parameters
+        ----------
+        arm : `str`
+            Spectrograph arm; affects behaviour of `FitDetectorMapTask` (``r``
+            uses a divided detector, ``n`` doesn't).
+        bumpFraction : `float`
+            Position of the bump across the detector, as a fraction of the
+            width: 0.25 is on the left CCD, and 0.75 on the right CCD (for a
+            divided detector).
+        """
+        synthConfig = SyntheticConfig()
+        synthConfig.separation = 8.0  # Dense enough to constrain the correction
+        base = makeSyntheticDetectorMap(synthConfig, self.minWl, self.maxWl)
+        bbox = base.bbox
+        sigma = 60.0
+        # The stretch and shear vary along the traces, so the slit offsets can't absorb them, except for
+        # their mean along each trace. With the bump near the bottom of the detector, the base is about 35
+        # pixels from the measurements there.
+        center = Point2D(bumpFraction*bbox.getWidth(), 0.15*bbox.getHeight())
+        lines = self.makeBumpLines(
+            base,
+            synthConfig.fiberId,
+            center,
+            amplitude=0.15,  # Typical of the larger bumps in real data
+            sigma=sigma,
+            yStretch=0.05,
+            xShear=0.002,
+            rightShift=10.0 if arm == "r" else 0.0,
+        )
+        detMap = self.fitWithDetectorCorrection(base, lines, arm)
+
+        isTrace = lines.description == "Trace"
+        used = (lines.status & ReferenceLineStatus.DETECTORMAP_USED) != 0
+        nearBump = isTrace & (np.hypot(lines.x - center.getX(), lines.y - center.getY()) < sigma)
+        self.assertGreater(nearBump.sum(), 100)
+        self.assertGreater(used[nearBump].mean(), 0.95)
+
+        residual = lines.x - detMap.getXCenter(lines.fiberId, lines.y.astype(float))
+        self.assertTrue(np.all(np.isfinite(residual[isTrace])))
+        self.assertLess(np.sqrt(np.mean(residual[nearBump]**2)), 5.0e-3)
+        self.assertLess(np.max(np.abs(residual[isTrace])), 0.01)
+        self.assertLess(np.sqrt(np.mean(residual[isTrace]**2)), 2.0e-3)
+
+    def testBaseResidualsWithDetectorCorrection(self):
+        """Test that calculateBaseResiduals applies the detector correction
+        at the measured positions
+
+        The detector correction is in the pixel frame, so it must be evaluated
+        where the light lands, not where the base puts it. We generate
+        measurements from a detectorMap that is far (40 pixels in y) from the
+        base, but has the same detector correction. The residuals should be
+        the difference between the two detectorMaps without the correction.
+        """
+        synthConfig = SyntheticConfig()
+        synthConfig.separation = 8.0
+        base = OpticalModelDetectorMap.fromDetectorMap(
+            makeSyntheticDetectorMap(synthConfig, self.minWl, self.maxWl)
+        )
+        bbox = base.bbox
+        task = FitDetectorMapTask()
+
+        # A correction with a bump, fit to the traces of the base
+        center = Point2D(0.75*bbox.getWidth(), 0.5*bbox.getHeight())
+        rows = np.arange(bbox.getMinY(), bbox.getMaxY(), 4, dtype=float)
+        fiberId = np.repeat(base.fiberId, rows.size).astype(np.int32)
+        yy = np.tile(rows, len(base))
+        xx = base.getXCenter(fiberId, yy)
+        dx = 0.15*np.exp(-0.5*((xx - center.getX())**2 + (yy - center.getY())**2)/60.0**2)
+        correction = FitDetectorCorrectionTask().run(bbox, False, fiberId, xx, yy, dx)
+        self.assertGreater(np.max(np.abs(correction(xx, yy)[:, 0])), 0.1)
+
+        baseWithCorrection = task.setDetectorDistortions(base, [correction])
+        spatialOffsets = np.full(len(base), 0.5)
+        spectralOffsets = np.full(len(base), 40.0)
+        truthNoCorrection = OpticalModelDetectorMap.fromDetectorMap(base)
+        truthNoCorrection.setSlitOffsets(spatialOffsets, spectralOffsets)
+        truth = task.setDetectorDistortions(truthNoCorrection, [correction])
+
+        # Measurements from the truth: traces and lines at the same fiberId,wavelength
+        wavelength = base.findWavelength(fiberId, yy)
+        points = truth.findPoint(fiberId, wavelength)
+        select = np.all(np.isfinite(points), axis=1)
+        self.assertGreater(np.median(points[select, 1] - yy[select]), 35.0)  # Far from the base
+        num = select.sum()
+        description = np.where(np.arange(num) % 10 == 0, "Fake", "Trace")
+        lines = ArcLineSet.fromColumns(
+            fiberId=fiberId[select],
+            wavelength=wavelength[select],
+            x=points[select, 0],
+            y=points[select, 1],
+            xErr=np.full(num, 0.01),
+            yErr=np.full(num, 0.01),
+            xx=np.full(num, np.nan),
+            yy=np.full(num, np.nan),
+            xy=np.full(num, np.nan),
+            flux=np.full(num, 1000.0),
+            fluxErr=np.full(num, 1.0),
+            fluxNorm=np.full(num, np.nan),
+            flag=np.zeros(num, dtype=bool),
+            status=np.full(num, int(ReferenceLineStatus.GOOD)),
+            description=description,
+            transition=np.full(num, "UNKNOWN"),
+            source=np.full(num, int(ReferenceLineSource.NONE)),
+        )
+
+        residuals = task.calculateBaseResiduals(baseWithCorrection, lines)
+        expected = (
+            truthNoCorrection.findPoint(lines.fiberId, lines.wavelength)
+            - base.findPoint(lines.fiberId, lines.wavelength)
+        )
+        # Measured positions are stored as float32; the correction is up to 0.15 pixels
+        self.assertFloatsAlmostEqual(residuals.x, expected[:, 0], atol=1.0e-4)
+        self.assertFloatsAlmostEqual(residuals.y, expected[:, 1], atol=1.0e-4)
+        # The measured positions are recorded unchanged
+        self.assertFloatsAlmostEqual(residuals.xOrig, lines.x, atol=0.0)
+        self.assertFloatsAlmostEqual(residuals.yOrig, lines.y, atol=0.0)
+
     @methodParameters(arm=("r", "m"))
     def testFit(self, arm):
         """Test FitDetectorMapTask
@@ -322,6 +707,86 @@ class OpticalModelDetectorMapTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(detMap.opticsModel.distortions[0].getCoefficients(), 0.0, atol=2.0e-7)
         self.assertFloatsAlmostEqual(detMap.getSpatialOffsets(), 0.0, atol=1.0e-6)
         self.assertFloatsAlmostEqual(detMap.getSpectralOffsets(), 0.0, atol=1.0e-6)
+
+    @methodParameters(arm=("r", "n"))
+    def testFitSlopedWithYDistortion(self, arm):
+        """Fit sloped traces and lines that need a y distortion
+
+        The truth has a different wavelength solution (a stretch and shift in
+        y), but the same traces. With sloped traces, a y distortion moves the
+        lines along the traces, so mis-handling the coupling between x and y
+        would leave a trace x residual of about the slope times the y
+        distortion (here, up to about 0.05 * 7 = 0.35 pixels).
+
+        Parameters
+        ----------
+        arm : `str`
+            Spectrograph arm; affects behaviour of `FitDetectorMapTask` (``r``
+            uses a divided detector, ``n`` doesn't).
+        """
+        synthConfig = SyntheticConfig()
+        synthConfig.slope = 0.05
+        base = makeSyntheticDetectorMap(synthConfig, self.minWl, self.maxWl)
+        truth = makeSyntheticDetectorMap(synthConfig, self.minWl + 1.0, self.maxWl + 0.5)
+        bbox = base.bbox
+        rows = np.arange(bbox.getMinY() + 10, bbox.getMaxY() - 10, 5, dtype=float)
+        lineWavelengths = np.linspace(self.minWl + 10, self.maxWl - 10, 40)
+        columns = dict(fiberId=[], wavelength=[], x=[], y=[], description=[])
+        for ff in synthConfig.fiberId:
+            fiberId = np.full(rows.size, ff, dtype=np.int32)
+            columns["fiberId"].append(fiberId)
+            columns["wavelength"].append(truth.findWavelength(fiberId, rows))
+            columns["x"].append(truth.getXCenter(fiberId, rows))
+            columns["y"].append(rows)
+            columns["description"].append(np.full(rows.size, "Trace"))
+            fiberId = np.full(lineWavelengths.size, ff, dtype=np.int32)
+            points = truth.findPoint(fiberId, lineWavelengths)
+            columns["fiberId"].append(fiberId)
+            columns["wavelength"].append(lineWavelengths)
+            columns["x"].append(points[:, 0])
+            columns["y"].append(points[:, 1])
+            columns["description"].append(np.full(lineWavelengths.size, "Fake"))
+        columns = {key: np.concatenate(value) for key, value in columns.items()}
+        num = columns["fiberId"].size
+        lines = ArcLineSet.fromColumns(
+            **columns,
+            xErr=np.full(num, 0.01),
+            yErr=np.full(num, 0.01),
+            xx=np.full(num, np.nan),
+            yy=np.full(num, np.nan),
+            xy=np.full(num, np.nan),
+            flux=np.full(num, 1000.0),
+            fluxErr=np.full(num, 1.0),
+            fluxNorm=np.full(num, np.nan),
+            flag=np.zeros(num, dtype=bool),
+            status=np.full(num, int(ReferenceLineStatus.GOOD)),
+            transition=np.full(num, "UNKNOWN"),
+            source=np.full(num, int(ReferenceLineSource.NONE)),
+        )
+        # The y distortion is substantial, and the traces are sloped
+        isTrace = lines.description == "Trace"
+        isLine = ~isTrace
+        baseY = base.findPoint(lines.fiberId[isLine], lines.wavelength[isLine])[:, 1]
+        self.assertGreater(np.max(np.abs(lines.y[isLine] - baseY)), 5.0)
+
+        config = FitDetectorMapTask.ConfigClass()
+        config.order = 1
+        config.doSlitOffsets = False
+        config.doDetectorCorrection = False
+        config.exclusionRadius = 1.0
+        config.reserveFraction = 0.0
+        task = FitDetectorMapTask(name="fitDetectorMap", config=config)
+        dataId = dict(visit=12345, arm=arm, spectrograph=1)
+        detMap = task.run(dataId, bbox, lines, base.visitInfo, base=base).detectorMap
+
+        xTrace = detMap.getXCenter(lines.fiberId[isTrace], lines.y[isTrace].astype(float))
+        # A point exactly on the boundary between the CCDs of a divided detector has no position
+        finite = np.isfinite(xTrace)
+        self.assertGreater(finite.mean(), 0.99)
+        self.assertLess(np.max(np.abs(lines.x[isTrace][finite] - xTrace[finite])), 2.0e-3)
+        points = detMap.findPoint(lines.fiberId[isLine], lines.wavelength[isLine])
+        self.assertLess(np.max(np.abs(lines.x[isLine] - points[:, 0])), 2.0e-3)
+        self.assertLess(np.max(np.abs(lines.y[isLine] - points[:, 1])), 2.0e-3)
 
     def testOutOfRange(self):
         """Test that inputs that are out-of-range produce NaNs"""

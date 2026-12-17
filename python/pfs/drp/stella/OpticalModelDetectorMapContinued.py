@@ -12,7 +12,65 @@ from .OpticalModelDetectorMap import OpticalModelDetectorMap
 from .SplinedDetectorMapContinued import SplinedDetectorMap
 from .utils.sysUtils import headerToMetadata
 
-__all__ = ("OpticalModelDetectorMap",)
+__all__ = ("OpticalModelDetectorMap", "getPhysicalSlitOffsets")
+
+
+def getScaleSigns(detectorMap: DetectorMap) -> tuple[int, int]:
+    """Return the signs of the fiber pitch and wavelength dispersion
+
+    These are measured from the positions, so they work for any type of
+    `DetectorMap`.
+
+    Parameters
+    ----------
+    detectorMap : `pfs.drp.stella.DetectorMap`
+        Mapping from fiberId,wavelength to x,y.
+
+    Returns
+    -------
+    pitchSign : `int`
+        Sign of the change in x with increasing fiberId.
+    dispersionSign : `int`
+        Sign of the change in wavelength with increasing y.
+    """
+    row = detectorMap.bbox.getCenterY()
+    fiberId = detectorMap.fiberId
+    fiberPitch = np.median(np.diff(detectorMap.getXCenter(fiberId, np.full(len(fiberId), float(row)))))
+    middleFiberId = int(fiberId[len(fiberId) // 2])
+    dispersion = (
+        detectorMap.findWavelength(middleFiberId, row + 1.0) - detectorMap.findWavelength(middleFiberId, row)
+    )
+    return int(np.sign(fiberPitch)), int(np.sign(dispersion))
+
+
+def getPhysicalSlitOffsets(detectorMap: DetectorMap) -> tuple[np.ndarray, np.ndarray]:
+    """Return the slit offsets of a detectorMap in a common convention
+
+    The sign convention of the slit offsets depends on the type of
+    `DetectorMap`: the `SplinedDetectorMap` and `LayeredDetectorMap` apply them
+    in the directions of increasing x and y, but the `OpticalModelDetectorMap`
+    applies them in the directions of its (signed) fiber pitch and wavelength
+    dispersion. This returns them in the former convention, which can be
+    applied to any `OpticalModelDetectorMap` with
+    `OpticalModelDetectorMap.setPhysicalSlitOffsets`.
+
+    Parameters
+    ----------
+    detectorMap : `pfs.drp.stella.DetectorMap`
+        Mapping from fiberId,wavelength to x,y.
+
+    Returns
+    -------
+    spatialOffsets, spectralOffsets : `numpy.ndarray` of `float`
+        Slit offsets in the directions of increasing x and y (pixels).
+    """
+    spatial = np.array(detectorMap.getSpatialOffsets(), dtype=float)
+    spectral = np.array(detectorMap.getSpectralOffsets(), dtype=float)
+    if isinstance(detectorMap, OpticalModelDetectorMap):
+        spatialSign, spectralSign = detectorMap.getSlitOffsetSigns()
+        spatial *= spatialSign
+        spectral *= spectralSign
+    return spatial, spectral
 
 
 @continueClass  # noqa: F811 (redefinition)
@@ -60,10 +118,53 @@ class OpticalModelDetectorMap:  # noqa: F811 (redefinition)
             else:
                 detector = DetectorModel(bbox)
             new = cls(slit, optics, detector, visitInfo, metadata)
-            new.setSlitOffsets(detectorMap.getSpatialOffsets(), detectorMap.getSpectralOffsets())
+            # The LayeredDetectorMap applies the slit offsets using the signed fiberPitch and
+            # wavelengthDispersion of the base, but the SlitModel uses their absolute values (so the
+            # offsets need to be negated if the scale is negative).
+            base = detectorMap.base
+            row = bbox.getCenterY()
+            fiberPitch = np.median(np.diff(base.getXCenter(base.fiberId, np.full(len(base), row))))
+            middleFiberId = base.fiberId[len(base) // 2]
+            dispersion = base.findWavelength(middleFiberId, row + 1) - base.findWavelength(middleFiberId, row)
+            spatialOffsets = detectorMap.getSpatialOffsets() * np.sign(fiberPitch)
+            spectralOffsets = detectorMap.getSpectralOffsets() * np.sign(dispersion)
+            new.setSlitOffsets(spatialOffsets, spectralOffsets)
             return new
 
         raise RuntimeError(f"Unsupported DetectorMap type: {type(detectorMap)}")
+
+    def getSlitOffsetSigns(self) -> tuple[int, int]:
+        """Return the signs relating the slit offsets to x and y
+
+        Returns
+        -------
+        spatialSign, spectralSign : `int`
+            Factors that convert the slit offsets to the directions of
+            increasing x and y; also their inverses.
+        """
+        pitchSign, dispersionSign = getScaleSigns(self)
+        slit = self.slitModel
+        return (
+            pitchSign * int(np.sign(slit.getFiberPitch())),
+            dispersionSign * int(np.sign(slit.getWavelengthDispersion())),
+        )
+
+    def setPhysicalSlitOffsets(self, spatialOffsets: np.ndarray, spectralOffsets: np.ndarray) -> None:
+        """Set slit offsets given in the directions of increasing x and y
+
+        This is the inverse of `getPhysicalSlitOffsets`, and allows the slit
+        offsets of any type of `DetectorMap` to be applied.
+
+        Parameters
+        ----------
+        spatialOffsets, spectralOffsets : `numpy.ndarray` of `float`
+            Slit offsets in the directions of increasing x and y (pixels).
+        """
+        spatialSign, spectralSign = self.getSlitOffsetSigns()
+        self.setSlitOffsets(
+            np.asarray(spatialOffsets, dtype=float) * spatialSign,
+            np.asarray(spectralOffsets, dtype=float) * spectralSign,
+        )
 
     @classmethod
     def fromDatamodel(cls, detMap):
@@ -81,10 +182,22 @@ class OpticalModelDetectorMap:  # noqa: F811 (redefinition)
         """
         if not isinstance(detMap, pfs.datamodel.OpticalModelDetectorMap):
             raise RuntimeError(f"Wrong type: {detMap}")
+
+        # Before PIPE2D-1823, the fiberPitch could be negative, and this leads to worse distortion fits
+        # because the normalized range is outside the expected bounds. If the fiberPitch is negative and
+        # there's a distortion, it was fit using the negative fiberPitch, so we'll leave it alone.
+        # But if there's no distortion, we can fix it without causing any problems, so long as we also
+        # change the sign of the spatial offsets (which are divided by the fiberPitch).
+        fiberPitch = detMap.fiberPitch
+        spatialOffsets = detMap.spatialOffsets.astype(np.float64)
+        if fiberPitch < 0 and not detMap.slitDistortions:
+            fiberPitch = abs(fiberPitch)
+            spatialOffsets = -spatialOffsets
+
         slit = SlitModel(
             detMap.fiberId.astype(np.int32),
-            detMap.fiberPitch, detMap.fiberMin, detMap.wavelengthDispersion, detMap.wavelengthMin,
-            detMap.spatialOffsets.astype(np.float64), detMap.spectralOffsets.astype(np.float64),
+            fiberPitch, detMap.fiberMin, detMap.wavelengthDispersion, detMap.wavelengthMin,
+            spatialOffsets, detMap.spectralOffsets.astype(np.float64),
             [Distortion.fromDatamodel(dd) for dd in detMap.slitDistortions],
         )
 
