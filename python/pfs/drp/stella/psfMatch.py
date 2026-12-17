@@ -733,7 +733,8 @@ class PsfMatchTask(BasePsfMatchTask):
     ``source`` used for the fit are scaled by their ratio relative to the
     median. The kernel then accounts for the median ratio and the PSF
     change, and its sum isn't driven by the line-to-line variations, which
-    remain in the matched exposure.
+    remain in the matched exposure. Lines that are measured well but have
+    outlying ratios can't be scaled, so they are excluded from the fit.
 
     Notes
     -----
@@ -947,6 +948,20 @@ class PsfMatchTask(BasePsfMatchTask):
             lineRatios = self._measureLineRatios(bbox, sourceFit, targetFit, goodLines, detectorMap, exclude)
             if np.any(lineRatios.good):
                 sourceFit = self._scaleLines(bbox, sourceFit, lineRatios, detectorMap)
+            # Lines that were measured well but have outlying ratios can't be scaled, and would bias the
+            # kernel sum, so we exclude them from the fit.
+            outliers = lineRatios.measured & ~lineRatios.good
+            if np.any(outliers):
+                outlierExclusion = self._maskLinePixels(bbox, goodLines[outliers], detectorMap)
+                exclude = outlierExclusion if exclude is None else exclude | outlierExclusion
+                excludedFraction = float(exclude.mean())
+                self.log.info(
+                    "Excluding %d lines with outlying flux ratios from kernel fit: %.1f%% of pixels "
+                    "excluded in total",
+                    outliers.sum(),
+                    100 * excludedFraction,
+                )
+            self.metadata["numLineRatioOutliers"] = int(outliers.sum())
 
         buildResult = self._buildCellSet(sourceFit, targetFit, seed=seed, exclude=exclude)
         self.log.info(
@@ -1283,11 +1298,7 @@ class PsfMatchTask(BasePsfMatchTask):
         """
         select = self._selectExcludedLines(refLines)
         numLines = int(select.sum())
-
-        mask = afwImage.Mask(bbox)
-        radius = self.config.lineMaskRadius + self.kConfig.kernelSize // 2
-        maskLines(mask, detectorMap, refLines[select], radius, maskPlane=self.config.lineMaskPlane)
-        exclude = (mask.array & mask.getPlaneBitMask(self.config.lineMaskPlane)) != 0
+        exclude = self._maskLinePixels(bbox, refLines[select], detectorMap)
         fraction = float(exclude.mean())
         self.log.info(
             "Excluding %d/%d lines (%s) from kernel fit: %.1f%% of pixels",
@@ -1297,6 +1308,34 @@ class PsfMatchTask(BasePsfMatchTask):
             100 * fraction,
         )
         return pipeBase.Struct(exclude=exclude, numLines=numLines, fraction=fraction)
+
+    def _maskLinePixels(
+        self, bbox: geom.Box2I, refLines: ReferenceLineSet, detectorMap: DetectorMap
+    ) -> np.ndarray:
+        """Return the pixels around lines, to exclude from the kernel fit
+
+        The radius is ``config.lineMaskRadius``, grown by half the kernel
+        size, so that excluded pixels in the ``source`` don't contribute
+        (through the convolution) to pixels that are used in the fit.
+
+        Parameters
+        ----------
+        bbox : `lsst.geom.Box2I`
+            Bounding box of the region of interest.
+        refLines : `ReferenceLineSet`
+            Lines to exclude.
+        detectorMap : `DetectorMap`
+            Mapping of fiberId,wavelength to x,y.
+
+        Returns
+        -------
+        exclude : `numpy.ndarray` of `bool`
+            Pixels to exclude, with shape matching ``bbox``.
+        """
+        mask = afwImage.Mask(bbox)
+        radius = self.config.lineMaskRadius + self.kConfig.kernelSize // 2
+        maskLines(mask, detectorMap, refLines, radius, maskPlane=self.config.lineMaskPlane)
+        return (mask.array & mask.getPlaneBitMask(self.config.lineMaskPlane)) != 0
 
     def _makeFiberExclusion(
         self, bbox: geom.Box2I, detectorMap: DetectorMap, pfsConfigList: Iterable[PfsConfig]
@@ -1404,6 +1443,9 @@ class PsfMatchTask(BasePsfMatchTask):
         signalToNoise : `numpy.ndarray` of `float`
             Signal-to-noise ratio of each line's summed flux (the lesser of
             ``source`` and ``target``).
+        measured : `numpy.ndarray` of `bool`
+            Whether each line's ratio was measured with sufficient
+            signal-to-noise (before rejection of outlying ratios).
         good : `numpy.ndarray` of `bool`
             Whether each line's ratio is good.
         median : `float`
@@ -1453,7 +1495,8 @@ class PsfMatchTask(BasePsfMatchTask):
             signalToNoise = np.minimum(
                 sourceFlux / np.sqrt(sourceVariance), targetFlux / np.sqrt(targetVariance)
             )
-            good = np.isfinite(ratio) & (signalToNoise >= self.config.lineRatioMinSignalToNoise)
+            measured = np.isfinite(ratio) & (signalToNoise >= self.config.lineRatioMinSignalToNoise)
+        good = measured.copy()
         median = np.nan
         if np.any(good):
             median = np.median(ratio[good])
@@ -1479,6 +1522,7 @@ class PsfMatchTask(BasePsfMatchTask):
             wavelength=wavelength,
             ratio=ratio,
             signalToNoise=signalToNoise,
+            measured=measured,
             good=good,
             median=median,
             relative=relative,
