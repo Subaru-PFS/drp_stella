@@ -2,6 +2,7 @@ from typing import Iterable, List
 
 import matplotlib
 import numpy as np
+import pandas as pd
 from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 
@@ -38,6 +39,7 @@ __all__ = (
     "stackResiduals",
     "compareCandidateToModel",
     "selectOutliers",
+    "makeCandidateTable",
 )
 
 # Size (pixels) of PSF candidate stamps; the fit and QA must use the same size. This must be at least
@@ -486,6 +488,53 @@ def compareCandidateToModel(
     return Struct(reducedChi2=reducedChi2, chi=chi, numGood=numGood, xShift=xShift, yShift=yShift)
 
 
+def makeCandidateTable(
+    catalog: SourceCatalog, visit: np.ndarray, reserved: np.ndarray, selectedIds: set, usedIds: set
+) -> pd.DataFrame:
+    """Make a table of PSF candidates and what became of them in the fit
+
+    Parameters
+    ----------
+    catalog : `lsst.afw.table.SourceCatalog`
+        Line measurements of the candidates.
+    visit : `numpy.ndarray` of `int`
+        Visit of each candidate.
+    reserved : `numpy.ndarray` of `bool`
+        Whether each candidate was reserved from the fit.
+    selectedIds : `set` of `int`
+        Source ids of the candidates sent to the PSF determiner.
+    usedIds : `set` of `int`
+        Source ids of the candidates used in the final fit (after outlier
+        rejection).
+
+    Returns
+    -------
+    table : `pandas.DataFrame`
+        Columns ``visit``, ``fiberId``, ``wavelength``, ``x``, ``y``,
+        ``reserved``, ``selected`` (sent to the PSF determiner; candidates
+        that were neither reserved nor selected were dropped to limit the
+        number), ``used`` (in the final fit) and ``outlier`` (selected but
+        rejected as an outlier).
+    """
+    catalog = catalog.copy(deep=True)  # Contiguous, for column access
+    ids = catalog["id"]
+    selected = np.isin(ids, list(selectedIds))
+    used = np.isin(ids, list(usedIds))
+    return pd.DataFrame(
+        dict(
+            visit=np.asarray(visit, dtype=int),
+            fiberId=np.asarray(catalog["fiberId"], dtype=np.int32),
+            wavelength=np.asarray(catalog["wavelength"], dtype=float),
+            x=np.asarray(catalog.getX(), dtype=float),
+            y=np.asarray(catalog.getY(), dtype=float),
+            reserved=np.asarray(reserved, dtype=bool),
+            selected=selected,
+            used=used,
+            outlier=selected & ~used,
+        )
+    )
+
+
 def candidateFlux(candidate) -> float:
     """Return the line flux of a PSF candidate (NaN if unavailable)"""
     try:
@@ -659,6 +708,13 @@ class FitImagePsfConnections(PipelineTaskConnections, dimensions=("instrument", 
         storageClass="DetectorMap",
         dimensions=("instrument", "visit", "arm", "spectrograph"),
         multiple=True,
+    )
+    candidates = OutputConnection(
+        name="imagePsfCandidates",
+        doc="PSF candidates, with what became of each in the fit (reserved, selected, used, outlier); "
+        "for reuse by e.g. FitImagePsfQaTask.",
+        storageClass="DataFrame",
+        dimensions=("instrument", "arm", "spectrograph"),
     )
 
 
@@ -896,6 +952,7 @@ class FitImagePsfTask(PipelineTask):
         detectorMap = butler.get(detectorMapRefs[visits[0]])
         outputs = self.run(exposures, pfsConfigs, detectorMap, arm=arm, spectrograph=spectrograph)
         butler.put(outputs.psf, outputRefs.psf)
+        butler.put(outputs.candidates, outputRefs.candidates)
         for vv, adjusted in zip(visits, outputs.adjustedDetectorMaps):
             butler.put(adjusted, adjustedRefs[vv])
         return outputs
@@ -946,6 +1003,9 @@ class FitImagePsfTask(PipelineTask):
         adjustedDetectorMaps : `list` of `pfs.drp.stella.DetectorMap`
             The per-visit adjusted detectorMap for each input exposure (same
             order, one per element of ``exposures``).
+        candidates : `pandas.DataFrame`
+            What became of each candidate in ``allCandidates`` (same order);
+            see `makeCandidateTable`.
         """
         exclusionRadius = None  # None means: leave readLineList.config.exclusionRadius as configured
         if self.config.computeExclusionRadius:
@@ -1077,11 +1137,15 @@ class FitImagePsfTask(PipelineTask):
             numExposures,
         )
 
+        selectedIds = {cand.getSource().getId() for cand in psfCandidateList}
         psf, cellSet = self.psfDeterminer.determinePsf(referenceExposure, psfCandidateList, self.metadata)
         if self.config.doRejectOutliers:
             psf, cellSet, psfCandidateList = self.rejectOutliers(
                 referenceExposure, psfCandidateList, psf, cellSet
             )
+        usedIds = {cand.getSource().getId() for cand in psfCandidateList}
+        visits = np.concatenate([np.full(len(group.catalog), group.visit, dtype=int) for group in groups])
+        candidateTable = makeCandidateTable(goodStarCat, visits, reserved, selectedIds, usedIds)
         size = psf.computeShape(psf.getAveragePosition()).getDeterminantRadius()
         if not np.isfinite(size):
             raise RuntimeError(f"Fitted PSF ({arm}{spectrograph}) has a non-finite size")
@@ -1093,6 +1157,7 @@ class FitImagePsfTask(PipelineTask):
             usedCatalog=goodStarCat,
             allCandidates=allCandidates,
             adjustedDetectorMaps=adjustedDetectorMaps,
+            candidates=candidateTable,
         )
 
     def rejectOutliers(self, exposure: ExposureF, candidates: List, psf, cellSet) -> tuple:
@@ -1348,6 +1413,12 @@ class FitImagePsfQaConnections(PipelineTaskConnections, dimensions=("instrument"
         dimensions=("instrument", "arm", "spectrograph"),
         isCalibration=True,
     )
+    candidates = InputConnection(
+        name="imagePsfCandidates",
+        doc="PSF candidates, with what became of each in the fit, as produced by FitImagePsfTask",
+        storageClass="DataFrame",
+        dimensions=("instrument", "arm", "spectrograph"),
+    )
     qualityPlot = OutputConnection(
         name="imagePsfQualityPlot",
         doc="PSF fit quality QA figure (chi2 distributions, stacked residual, sample stamps)",
@@ -1368,9 +1439,22 @@ class FitImagePsfQaConnections(PipelineTaskConnections, dimensions=("instrument"
         multiple=True,
     )
 
+    def __init__(self, *, config=None):
+        super().__init__(config=config)
+        if config is not None and not config.doUseFitCandidates:
+            del self.candidates
+
 
 class FitImagePsfQaConfig(PipelineTaskConfig, pipelineConnections=FitImagePsfQaConnections):
     """Configuration for FitImagePsfQaTask"""
+
+    doUseFitCandidates = Field(
+        dtype=bool,
+        default=True,
+        doc="Use the candidates of the fit (the imagePsfCandidates from FitImagePsfTask)? Otherwise, the "
+        "candidates are rebuilt here, which doesn't reproduce the fit's selection (limiting the number of "
+        "candidates, and rejecting outliers), so the 'used' candidates include some that weren't used.",
+    )
 
     readLineList = ConfigurableField(target=ReadLineListTask, doc="Read line lists")
     centroidLines = ConfigurableField(target=CentroidLinesTask, doc="Find and measure isolated line images")
@@ -1498,8 +1582,9 @@ class FitImagePsfQaTask(PipelineTask):
         pfsConfigs = [butler.get(pfsConfigRefs[vv]) for vv in visits]
         detectorMaps = [butler.get(detectorMapRefs[vv]) for vv in visits]
         psf = butler.get(inputRefs.psf)
+        candidates = butler.get(inputRefs.candidates) if self.config.doUseFitCandidates else None
 
-        outputs = self.run(exposures, pfsConfigs, detectorMaps, psf, arm=arm)
+        outputs = self.run(exposures, pfsConfigs, detectorMaps, psf, arm=arm, candidates=candidates)
         butler.put(outputs.qualityPlot, outputRefs.qualityPlot)
         butler.put(outputs.spatialPlot, outputRefs.spatialPlot)
         for vv, residual in zip(visits, outputs.residuals):
@@ -1513,8 +1598,14 @@ class FitImagePsfQaTask(PipelineTask):
         detectorMaps: Iterable[DetectorMap],
         psf,
         arm: str | None = None,
+        candidates: pd.DataFrame | None = None,
     ) -> Struct:
         """Build QA products for a fitted PSF
+
+        If the fit's ``candidates`` are provided, the candidates are limited to
+        those that were used in the fit or reserved from it, so the
+        diagnostics are for the fit's own candidates; otherwise, every
+        candidate that isn't reserved is treated as used.
 
         Parameters
         ----------
@@ -1531,6 +1622,9 @@ class FitImagePsfQaTask(PipelineTask):
         arm : `str`, optional
             Spectrograph arm in use (``b``, ``r``, ``n``, ``m``); required if the
             line list depends on the arm (e.g., for sky lines).
+        candidates : `pandas.DataFrame`, optional
+            The fit's candidates, from `FitImagePsfTask` (see
+            `makeCandidateTable`).
 
         Returns
         -------
@@ -1558,6 +1652,7 @@ class FitImagePsfQaTask(PipelineTask):
         nextId = 1
         residuals = []
         reservedList = []
+        fitCandidates = candidates  # The name "candidates" is reused below
 
         for exposure, pfsConfig, detectorMap in zip(exposures, pfsConfigs, detectorMaps):
             refLines = self.readLineList.run(
@@ -1598,16 +1693,23 @@ class FitImagePsfQaTask(PipelineTask):
                         log=self.log,
                     )
                     visitCandidates = candidates.psfCandidates
-                    allCandidates.extend(visitCandidates)
-                    goodStarCat.extend(candidates.goodStarCat, deep=True)
-                    reservedList.append(
-                        selectReserved(
-                            candidates.goodStarCat,
+                    visitCatalog = candidates.goodStarCat
+                    if fitCandidates is None:
+                        visitReserved = selectReserved(
+                            visitCatalog,
                             exposure.visitInfo.id,
                             self.reserve.config.fraction,
                             self.reserve.config.seed,
                         )
-                    )
+                    else:
+                        status = self.matchFitCandidates(visitCatalog, exposure.visitInfo.id, fitCandidates)
+                        keep = status.used | status.reserved
+                        visitCandidates = [cand for cand, use in zip(visitCandidates, keep) if use]
+                        visitCatalog = visitCatalog[keep].copy(deep=True)
+                        visitReserved = status.reserved[keep]
+                    allCandidates.extend(visitCandidates)
+                    goodStarCat.extend(visitCatalog, deep=True)
+                    reservedList.append(visitReserved)
             else:
                 self.log.warn("No reference lines for visit %d", exposure.visitInfo.id)
 
@@ -1616,7 +1718,8 @@ class FitImagePsfQaTask(PipelineTask):
         if not allCandidates:
             raise RuntimeError("No usable candidates found for PSF QA")
 
-        # The same lines are reserved as for the fit (provided the reserve configs match)
+        # The same lines are reserved as for the fit (provided the reserve configs match, or the fit's
+        # candidates were provided)
         reserved = np.concatenate(reservedList)
         self.reserve.markSources(goodStarCat, reserved)
 
@@ -1625,6 +1728,52 @@ class FitImagePsfQaTask(PipelineTask):
         spatialPlot = self.makeSpatialPlot(psf, exposures[0].getBBox(), rng)
 
         return Struct(qualityPlot=qualityPlot, spatialPlot=spatialPlot, residuals=residuals)
+
+    def matchFitCandidates(self, catalog: SourceCatalog, visit: int, fitCandidates: pd.DataFrame) -> Struct:
+        """Match candidates with those of the fit
+
+        Candidates are matched by visit, fiberId and wavelength.
+
+        Parameters
+        ----------
+        catalog : `lsst.afw.table.SourceCatalog`
+            Line measurements of the candidates for this visit.
+        visit : `int`
+            Visit of the candidates.
+        fitCandidates : `pandas.DataFrame`
+            The fit's candidates, from `FitImagePsfTask` (see
+            `makeCandidateTable`).
+
+        Returns
+        -------
+        used, reserved : `numpy.ndarray` of `bool`
+            Whether each candidate was used in the fit, or reserved from it.
+            Candidates that don't match any of the fit's are neither.
+        """
+        catalog = catalog.copy(deep=True)  # Contiguous, for column access
+        fit = fitCandidates[fitCandidates["visit"] == visit]
+        lookup = {
+            (int(ff), float(wl)): (bool(uu), bool(rr))
+            for ff, wl, uu, rr in zip(fit["fiberId"], fit["wavelength"], fit["used"], fit["reserved"])
+        }
+        flags = [
+            lookup.get((int(ff), float(wl))) for ff, wl in zip(catalog["fiberId"], catalog["wavelength"])
+        ]
+        numMatched = sum(ff is not None for ff in flags)
+        if numMatched < len(fit):
+            self.log.warning(
+                "Visit %d: matched only %d/%d of the fit's candidates", visit, numMatched, len(fit)
+            )
+        used = np.array([ff is not None and ff[0] for ff in flags], dtype=bool)
+        reserved = np.array([ff is not None and ff[1] for ff in flags], dtype=bool)
+        self.log.info(
+            "Visit %d: %d used and %d reserved of %d candidates match the fit's",
+            visit,
+            used.sum(),
+            reserved.sum(),
+            len(catalog),
+        )
+        return Struct(used=used, reserved=reserved)
 
     def buildResidualExposure(self, exposure: ExposureF, psf, candidates: List) -> ExposureF:
         """Subtract every candidate line from a copy of the exposure
