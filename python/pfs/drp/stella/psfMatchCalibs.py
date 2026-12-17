@@ -303,6 +303,7 @@ class PsfMatchCalibsConnections(PipelineTaskConnections, dimensions=("instrument
         dimensions=("instrument", "visit", "arm", "spectrograph"),
         multiple=True,
         deferGraphConstraint=True,  # Only needed for the reference
+        minimum=0,  # Checked in runQuantum: a missing reference calib is an error, not "no work"
     )
     psfs = InputConnection(
         name="imagePsf_forVisit",
@@ -312,6 +313,7 @@ class PsfMatchCalibsConnections(PipelineTaskConnections, dimensions=("instrument
         dimensions=("instrument", "visit", "arm", "spectrograph"),
         multiple=True,
         deferGraphConstraint=True,  # Only needed for the reference
+        minimum=0,  # Checked in runQuantum: a missing reference calib is an error, not "no work"
     )
     otherArmKernel = PrerequisiteConnection(
         name="psfMatchKernel",
