@@ -256,6 +256,7 @@ class PsfPeakOffsetsTestCase(lsst.utils.tests.TestCase):
         task = CentroidTracesTask()
         lines = task.run(makeExposure(maskedImage), detMap)
         self.assertGreater(len(lines), 50)
+        self.assertFalse(task.metadata["psfCorrected"])  # No PSF
         measured = np.median(lines.x)
 
         xx = detMap.getXCenter(fiberId, 50.0)
@@ -286,6 +287,8 @@ class PsfPeakOffsetsTestCase(lsst.utils.tests.TestCase):
         task.config.psfNumRows = 5
         corrected = task.run(makeExposure(maskedImage), detMap, psf=psf)
         self.assertEqual(len(corrected), len(lines))
+        self.assertTrue(task.metadata["psfCorrected"])
+        self.assertEqual(task.metadata["psfCorrectionNumInvalid"], 0)
         # The correction preserves the column type (x,y arrays must be of the same type for C++ functions)
         self.assertEqual(corrected.x.dtype, lines.x.dtype)
         self.assertEqual(corrected.x.dtype, corrected.y.dtype)
@@ -298,6 +301,7 @@ class PsfPeakOffsetsTestCase(lsst.utils.tests.TestCase):
         task.config.doCorrectPsf = False
         uncorrected = task.run(makeExposure(maskedImage), detMap, psf=psf)
         self.assertFloatsEqual(uncorrected.x, lines.x)
+        self.assertFalse(task.metadata["psfCorrected"])
 
     def testNonFinite(self):
         """Non-finite positions give NaN"""
