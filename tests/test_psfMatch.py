@@ -552,6 +552,7 @@ class LineScaleTestCase(lsst.utils.tests.TestCase):
         expected = np.ones(len(self.refLines), dtype=bool)
         expected[outlier] = False
         self.assertTrue(np.array_equal(ratios.good, expected))
+        self.assertTrue(np.all(ratios.measured))
         self.assertTrue(np.isnan(ratios.relative[outlier]))
 
         # A high signal-to-noise threshold rejects all lines
@@ -562,6 +563,36 @@ class LineScaleTestCase(lsst.utils.tests.TestCase):
         )
         self.assertFalse(np.any(ratios.good))
         self.assertTrue(np.isnan(ratios.median))
+
+    def testOutlierExcluded(self):
+        """A line with an outlying ratio is excluded from the kernel fit
+
+        Without the exclusion, the unscaled outlier would bias the kernel sum.
+        """
+        # Make one line an outlier, by scaling it in the target
+        fiberId = self.detectorMap.fiberId[len(self.detectorMap) // 2]
+        outlier = 5
+        row = int(self.detectorMap.findPoint(fiberId, self.refLines.wavelength[outlier]).getY() + 0.5)
+        self.targetExposure.maskedImage.image.array[row - 8:row + 9] *= 3.0
+        self.targetExposure.maskedImage.variance.array[row - 8:row + 9] *= 9.0
+
+        task = PsfMatchTask(config=self.config)
+        result = task.run(
+            self.sourceExposure,
+            self.targetExposure,
+            seed=1,
+            refLines=self.refLines,
+            detectorMap=self.detectorMap,
+        )
+        self.assertFalse(result.lineRatios.good[outlier])
+        self.assertTrue(result.lineRatios.measured[outlier])
+        self.assertEqual(task.metadata["numLineRatioOutliers"], 1)
+        self.assertGreater(result.selection.excludedFraction, 0.0)
+
+        # The kernel sum is still the median ratio of the other lines
+        median = np.median(np.delete(self.factors, outlier))
+        sums = calculateKernelSums(result.psfMatchingKernel, self.synth)
+        self.assertFloatsAlmostEqual(sums, median, rtol=0.01)
 
     def testScaleLines(self):
         """Pixels near lines with good ratios are scaled; others are not"""
