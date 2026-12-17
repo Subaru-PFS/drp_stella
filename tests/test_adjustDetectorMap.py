@@ -13,7 +13,7 @@ import lsst.log
 
 from pfs.datamodel import CalibIdentity
 from pfs.drp.stella.adjustDetectorMap import AdjustDetectorMapTask
-from pfs.drp.stella.fitDetectorMap import FIT_STATISTICS
+from pfs.drp.stella.fitDetectorMap import FIT_STATISTICS, FittingError
 from pfs.drp.stella.arcLine import ArcLineSet
 from pfs.drp.stella.buildFiberProfiles import BuildFiberProfilesTask
 from pfs.drp.stella.referenceLine import ReferenceLine, ReferenceLineSet, ReferenceLineStatus
@@ -303,11 +303,21 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
 
         self.assertExpected(adjusted.detectorMap, checkWavelengths=(numLines > 0))
         assertFitMetadata(self, task, adjusted, lines)
+        self.assertGreater(task.metadata["numGoodLines"], 0)
         if badLine:
             isBad = lines.wavelength == badWavelength
             used = (lines.status & ReferenceLineStatus.DETECTORMAP_USED) != 0
             self.assertFalse(np.any(used[isBad]))
             self.assertTrue(np.any(used[~isBad & (lines.description != "Trace")]))
+
+    def testNoLines(self):
+        """Without lines, the adjustment fails, but records that there were none"""
+        task = AdjustDetectorMapTask()
+        with self.assertRaises(FittingError):
+            task.run(
+                self.distorted, ArcLineSet.empty(), "n", self.distorted.visitInfo, self.distorted.metadata
+            )
+        self.assertEqual(task.metadata["numGoodLines"], 0)
 
 
 class FakeLines(SimpleNamespace):

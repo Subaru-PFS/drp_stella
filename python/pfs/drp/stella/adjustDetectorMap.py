@@ -124,6 +124,9 @@ class AdjustDetectorMapTask(FitDetectorMapTask):
         needNumLines = PolynomialDistortion.getNumDistortionForOrder(self.config.order)
         good = self.getGoodLines(lines, detectorMap.getDispersionAtCenter())
         numGoodLines = good.sum()
+        # Recorded before we can fail, so QA can tell an exposure without usable lines (e.g., a lamp
+        # without lines in this arm) from a failed fit.
+        self.metadata["numGoodLines"] = int(numGoodLines)
 
         if numGoodLines < needNumLines:
             raise FittingError(f"Insufficient good lines: {numGoodLines} vs {needNumLines}")
