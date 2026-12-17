@@ -7,6 +7,7 @@ import lsst.afw.image as afwImage
 import lsst.afw.math as afwMath
 from lsst.afw.detection import GaussianPsf
 from lsst.geom import Box2D, Point2D, Point2I
+from lsst.pipe.base import Struct
 
 from pfs.datamodel import CalibIdentity
 from pfs.drp.stella import PolynomialDistortion
@@ -18,6 +19,7 @@ from pfs.drp.stella.fiberProfileSet import FiberProfileSet
 from pfs.drp.stella.pipelines.lookups import lookupDatasetsForArm
 from pfs.drp.stella.pipelines.calibsForVisit import CalibsForVisitConfig, CalibsForVisitConnections
 from pfs.drp.stella.psfMatchCalibs import PsfMatchCalibsConnections, PsfMatchCalibsTask
+from pfs.drp.stella.psfMatchCalibs import PsfMatchCheckError, PsfMatchChecks
 from pfs.drp.stella.psfMatchCalibs import addOpticsDistortion, convolveFiberProfile, selectReferenceVisit
 from pfs.drp.stella.synthetic import (
     SyntheticConfig,
@@ -422,6 +424,137 @@ class PsfMatchCalibsTestCase(lsst.utils.tests.TestCase):
         )
         self.assertFloatsAlmostEqual(convolved.array.sum(), original.array.sum(), atol=1.0e-12)
 
+    def runWithKernel(self, kernel, referenceTime=np.nan, targetTime=np.nan):
+        """Run with a provided kernel, without adjusting or checking
+
+        Parameters
+        ----------
+        kernel : `lsst.afw.math.Kernel`
+            PSF-matching kernel.
+        referenceTime, targetTime : `float`, optional
+            Exposure times of the reference and target (seconds).
+
+        Returns
+        -------
+        result : `lsst.pipe.base.Struct`
+            Results of ``PsfMatchCalibsTask.run``.
+        profiles : `pfs.drp.stella.FiberProfileSet`
+            Input profiles of fibers.
+        """
+        self.task.config.doAdjustReference = False
+        self.task.config.doWarp = False
+        self.task.config.doCheckTarget = False
+        profile = FiberProfile.makeGaussian(1.5, self.synthConfig.height, 5, 10)
+        profiles = FiberProfileSet({ff: profile.copy() for ff in self.detectorMap.fiberId}, self.identity)
+        exposures = []
+        for visit, exposureTime in ((100, referenceTime), (200, targetTime)):
+            exposure = afwImage.makeExposure(afwImage.makeMaskedImage(afwImage.ImageF(self.synthConfig.dims)))
+            exposure.info.setVisitInfo(afwImage.VisitInfo(id=visit, exposureTime=exposureTime))
+            exposures.append(exposure)
+        result = self.task.run(*exposures, self.psf, self.detectorMap, profiles, self.identity, kernel=kernel)
+        return result, profiles
+
+    def testApplyCheck(self):
+        """Values are checked against the fail and flag ranges"""
+        checks = PsfMatchChecks()
+        kwargs = dict(failRange=(0.0, 10.0), flagRange=(1.0, 5.0))
+        self.task.applyCheck(checks, "GOOD", 3.0, "good", **kwargs)
+        self.task.applyCheck(checks, "LOW", 0.5, "low", **kwargs)
+        self.task.applyCheck(checks, "HIGH", 7.0, "high", **kwargs)
+        self.task.applyCheck(checks, "NAN", np.nan, "not measured", **kwargs)
+        self.task.applyCheck(checks, "ABSOLUTE", -3.0, "absolute", absolute=True, **kwargs)
+        self.assertEqual(checks.values, dict(GOOD=3.0, LOW=0.5, HIGH=7.0, ABSOLUTE=-3.0))
+        self.assertEqual(checks.flags, ["LOW", "HIGH"])
+        for value in (-1.0, 11.0):
+            with self.assertRaises(PsfMatchCheckError):
+                self.task.applyCheck(checks, "FAIL", value, "fail", **kwargs)
+        with self.assertRaises(PsfMatchCheckError):
+            self.task.applyCheck(checks, "FAIL", -3.0, "fail", **kwargs)  # Not absolute
+
+        # Without doFail, failures are flagged
+        self.task.config.checks.doFail = False
+        checks = PsfMatchChecks()
+        self.task.applyCheck(checks, "FAIL", 11.0, "fail", **kwargs)
+        self.assertEqual(checks.flags, ["FAIL"])
+
+    def testCheckOffset(self):
+        """The integer offset must have a good correlation peak, and not be at
+        the limit of the search"""
+        maxOffsetX = self.task.psfMatch.config.maxOffsetX
+        maxOffsetY = self.task.psfMatch.config.maxOffsetY
+
+        def check(peak, offset):
+            checks = PsfMatchChecks()
+            self.task.psfMatch.metadata["offsetPeak"] = peak
+            self.task.checkOffset(Struct(offset=offset), checks)
+            return checks
+
+        checks = check(0.5, (maxOffsetX - 1, 1 - maxOffsetY))
+        self.assertEqual(checks.flags, [])
+        expected = dict(OFFSET_PEAK=0.5, OFFSET_X=maxOffsetX - 1, OFFSET_Y=1 - maxOffsetY)
+        self.assertEqual(checks.values, expected)
+        self.assertEqual(check(0.07, (0, 0)).flags, ["OFFSET_PEAK"])
+        for peak, offset in (
+            (0.01, (0, 0)),
+            (0.5, (maxOffsetX, 0)),
+            (0.5, (-maxOffsetX, 0)),
+            (0.5, (0, maxOffsetY)),
+        ):
+            with self.subTest(peak=peak, offset=offset):
+                with self.assertRaises(PsfMatchCheckError):
+                    check(peak, offset)
+
+        # Nothing to check without the offset
+        self.task.psfMatch.config.doOffset = False
+        self.assertEqual(check(0.01, (maxOffsetX, 0)).values, {})
+
+    def testRunChecks(self):
+        """The kernel's shift and sum are checked"""
+        # Kernel sum is 1, so the exposure times should be the same
+        result, _ = self.runWithKernel(makeDeltaKernel(5, 1, 0), 10.0, 10.0)
+        self.assertEqual(result.checks.flags, [])
+        values = result.checks.values
+        self.assertFloatsAlmostEqual(values["KERNEL_SUM"], 1.0, atol=1.0e-6)
+        self.assertFloatsAlmostEqual(values["KERNEL_DX"], -1.0, atol=1.0e-3)  # Delta at +dx shifts by -dx
+        self.assertFloatsAlmostEqual(values["KERNEL_DY"], 0.0, atol=1.0e-3)
+        self.assertFloatsAlmostEqual(values["GRID_FRACTION"], 1.0, atol=1.0e-12)
+        self.assertLess(values["CHECK_XRMS"], 0.01)
+        self.assertLess(values["CHECK_YRMS"], 0.01)
+
+        # Kernel sum is inconsistent with the exposure times
+        with self.assertRaises(PsfMatchCheckError):
+            self.runWithKernel(makeDeltaKernel(5, 1, 0), 10.0, 100.0)
+        # Unknown exposure times: the kernel sum isn't checked
+        result, _ = self.runWithKernel(makeDeltaKernel(5, 1, 0))
+        self.assertNotIn("KERNEL_SUM", result.checks.values)
+
+        # Suspect shift is flagged, and recorded in the headers
+        result, _ = self.runWithKernel(makeDeltaKernel(7, 3, 0), 10.0, 10.0)
+        self.assertEqual(result.checks.flags, ["KERNEL_DX"])
+        self.assertEqual(result.detectorMap.metadata.get("PSFMATCH_FLAGS"), "KERNEL_DX")
+        self.assertEqual(result.fiberProfiles.metadata.get("PSFMATCH_FLAGS"), "KERNEL_DX")
+        # Bad shift fails
+        with self.assertRaises(PsfMatchCheckError):
+            self.runWithKernel(makeDeltaKernel(9, 0, -4), 10.0, 10.0)
+
+    def testRunProvenance(self):
+        """The provenance and checks are recorded in the output headers"""
+        self.detectorMap.metadata.set("CALIB_ID", "reference calib")
+        self.detectorMap.metadata.set("PSFMATCH_STALE", "from an earlier run")
+        result, profiles = self.runWithKernel(makeDeltaKernel(5, 1, 0), 10.0, 10.0)
+        for header in (result.detectorMap.metadata, result.fiberProfiles.metadata):
+            self.assertEqual(header.get("PSFMATCH_REF_VISIT"), 100)
+            self.assertEqual(header.get("PSFMATCH_REF_CALIB_ID"), "reference calib")
+            self.assertEqual(header.get("PSFMATCH_KERNEL_ARM"), self.identity.arm)
+            self.assertFalse(header.get("PSFMATCH_WARP"))
+            self.assertNotIn("PSFMATCH_TARGET_CALIB_ID", header)
+            self.assertEqual(header.get("PSFMATCH_FLAGS"), "")
+            for name, value in result.checks.values.items():
+                self.assertEqual(header.get(f"PSFMATCH_{name}"), value)
+        self.assertNotIn("PSFMATCH_STALE", result.detectorMap.metadata)
+        # The output is a new calib
+        self.assertNotEqual(result.detectorMap.metadata.get("CALIB_ID"), "reference calib")
+
     def testRunWithDrift(self):
         """The fiberProfiles follow the adjustment of the reference detectorMap
 
@@ -492,6 +625,8 @@ class PsfMatchCalibsTestCase(lsst.utils.tests.TestCase):
         exposure = afwImage.makeExposure(afwImage.makeMaskedImage(afwImage.ImageF(self.synthConfig.dims)))
         kernel = makeDeltaKernel(5, 1, 0)
         targetDetectorMap = self.makeShiftedDetectorMap([2.5, 0.3, 0.0], [-5.0, 0.0, 0.5])
+        targetDetectorMap.metadata.set("CALIB_ID", "target calib")
+        targetDetectorMap.metadata.set("CALIB_INPUT_0", 98765)
 
         self.task.psfMatch.run = unittest.mock.Mock(side_effect=AssertionError("Shouldn't measure kernel"))
         with self.assertRaises(ValueError):
@@ -517,6 +652,15 @@ class PsfMatchCalibsTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(shifts.dy, shifts.dyWarp, atol=1.0e-3)
         self.assertFloatsAlmostEqual(shifts.dxCentroid, shifts.dxWarp - 1.0, atol=1.0e-12)
         self.assertFloatsAlmostEqual(shifts.dyCentroid, shifts.dyWarp, atol=1.0e-12)
+
+        # The check of the kernel's shift excludes the warp (which would otherwise be flagged)
+        self.assertFloatsAlmostEqual(result.checks.values["KERNEL_DX"], -1.0, atol=1.0e-3)
+        self.assertFloatsAlmostEqual(result.checks.values["KERNEL_DY"], 0.0, atol=1.0e-3)
+        self.assertEqual(result.checks.flags, [])
+        header = result.detectorMap.metadata
+        self.assertTrue(header.get("PSFMATCH_WARP"))
+        self.assertEqual(header.get("PSFMATCH_TARGET_CALIB_ID"), "target calib")
+        self.assertEqual(header.get("PSFMATCH_TARGET_CALIB_INPUT"), 98765)
 
         # The new detectorMap matches the target, except for the kernel's shift
         wavelength = self.detectorMap.findWavelength(shifts.fiberId, shifts.row).astype(float)

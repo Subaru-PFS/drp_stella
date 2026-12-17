@@ -11,7 +11,7 @@ from lsst.afw.detection import Psf
 from lsst.afw.image import Exposure, VisitInfo
 from lsst.daf.base import PropertyList
 from lsst.geom import Box2D
-from lsst.pex.config import ChoiceField, ConfigurableField, Field
+from lsst.pex.config import ChoiceField, Config, ConfigField, ConfigurableField, Field
 from lsst.pipe.base import PipelineTask, PipelineTaskConfig, PipelineTaskConnections, Struct
 from lsst.pipe.base import QuantumContext
 from lsst.pipe.base.connections import InputQuantizedConnection, OutputQuantizedConnection
@@ -45,6 +45,8 @@ from .utils.psf import makeGaussianPsf
 
 __all__ = (
     "PsfMatchCalibsTask",
+    "PsfMatchCheckError",
+    "PsfMatchChecks",
     "calculatePeakShifts",
     "addOpticsDistortion",
     "convolveFiberProfile",
@@ -248,6 +250,27 @@ def convolveFiberProfile(
     )
 
 
+class PsfMatchCheckError(RuntimeError):
+    """Raised when the results of `PsfMatchCalibsTask` fail a check"""
+
+
+@dataclasses.dataclass
+class PsfMatchChecks:
+    """Results of checking the results of `PsfMatchCalibsTask`
+
+    Parameters
+    ----------
+    values : `dict` [`str`: `float`]
+        Value of each check that was made, indexed by name.
+    flags : `list` of `str`
+        Names of the checks whose values are suspect (beyond the flag
+        threshold).
+    """
+
+    values: dict[str, float] = dataclasses.field(default_factory=dict)
+    flags: list[str] = dataclasses.field(default_factory=list)
+
+
 def selectReferenceVisit(visits: list[int], referenceIsLater: bool) -> tuple[int, int]:
     """Identify the reference and target visits
 
@@ -386,6 +409,105 @@ class PsfMatchCalibsConnections(PipelineTaskConnections, dimensions=("instrument
         return {}, adjusted
 
 
+class PsfMatchChecksConfig(Config):
+    """Thresholds for checking the results of `PsfMatchCalibsTask`
+
+    Each check has a threshold beyond which the task fails (raising
+    `PsfMatchCheckError`), and a stricter threshold beyond which the result
+    is flagged (logged, and recorded in the ``PSFMATCH_FLAGS`` header of the
+    outputs). An integer offset (``PsfMatchConfig.doOffset``) at the limit
+    of the search always fails.
+    """
+
+    doFail = Field(
+        dtype=bool,
+        default=True,
+        doc="Fail if a check is beyond its failure threshold? Otherwise, it is only flagged.",
+    )
+    offsetPeakFail = Field(
+        dtype=float,
+        default=0.05,
+        doc="Failure threshold for the minimum correlation coefficient at the peak of the integer offset "
+        "search",
+    )
+    offsetPeakFlag = Field(
+        dtype=float,
+        default=0.1,
+        doc="Flag threshold for the minimum correlation coefficient at the peak of the integer offset "
+        "search",
+    )
+    kernelSumMinFail = Field(
+        dtype=float,
+        default=0.2,
+        doc="Failure threshold for the minimum ratio of the kernel sum to the ratio of exposure times "
+        "(target/reference)",
+    )
+    kernelSumMaxFail = Field(
+        dtype=float,
+        default=5.0,
+        doc="Failure threshold for the maximum ratio of the kernel sum to the ratio of exposure times "
+        "(target/reference)",
+    )
+    kernelSumMinFlag = Field(
+        dtype=float,
+        default=0.3,
+        doc="Flag threshold for the minimum ratio of the kernel sum to the ratio of exposure times "
+        "(target/reference)",
+    )
+    kernelSumMaxFlag = Field(
+        dtype=float,
+        default=3.0,
+        doc="Flag threshold for the maximum ratio of the kernel sum to the ratio of exposure times "
+        "(target/reference)",
+    )
+    kernelShiftFail = Field(
+        dtype=float,
+        default=3.5,
+        doc="Failure threshold for the median shift (pixels, in x or y) of the kernel alone (excluding any "
+        "warp)",
+    )
+    kernelShiftFlag = Field(
+        dtype=float,
+        default=2.5,
+        doc="Flag threshold for the median shift (pixels, in x or y) of the kernel alone (excluding any "
+        "warp)",
+    )
+    gridFractionFail = Field(
+        dtype=float,
+        default=0.25,
+        doc="Failure threshold for the minimum fraction of grid points with a measured peak shift",
+    )
+    gridFractionFlag = Field(
+        dtype=float,
+        default=0.75,
+        doc="Flag threshold for the minimum fraction of grid points with a measured peak shift",
+    )
+    reproductionFail = Field(
+        dtype=float,
+        default=0.15,
+        doc="Failure threshold for the robust rms (pixels, in x or y) of the new detectorMap's reproduction "
+        "of the peak shifts",
+    )
+    reproductionFlag = Field(
+        dtype=float,
+        default=0.08,
+        doc="Flag threshold for the robust rms (pixels, in x or y) of the new detectorMap's reproduction of "
+        "the peak shifts",
+    )
+    targetMedianFail = Field(
+        dtype=float,
+        default=0.2,
+        doc="Failure threshold for the median residual (pixels) of the target lines (x or y) or traces (x) "
+        "from the new detectorMap (doCheckTarget)",
+    )
+    targetMedianFlag = Field(
+        dtype=float,
+        default=0.1,
+        doc="Flag threshold for the median residual (pixels) of the target lines (x or y) or traces (x) from "
+        "the new detectorMap (doCheckTarget)",
+    )
+
+
 class PsfMatchCalibsConfig(PipelineTaskConfig, pipelineConnections=PsfMatchCalibsConnections):
     """Configuration for PsfMatchCalibsTask"""
 
@@ -459,6 +581,7 @@ class PsfMatchCalibsConfig(PipelineTaskConfig, pipelineConnections=PsfMatchCalib
         target=AdjustDetectorMapTask, doc="Adjust the detectorMap to the reference exposure"
     )
     psfMatch = ConfigurableField(target=PsfMatchTask, doc="Measure PSF-matching kernel")
+    checks = ConfigField(dtype=PsfMatchChecksConfig, doc="Thresholds for checking the results")
     numFibers = Field(dtype=int, default=40, doc="Number of fibers in grid for measuring peak shifts")
     numRows = Field(dtype=int, default=40, doc="Number of rows in grid for measuring peak shifts")
     gridMargin = Field(dtype=int, default=20, doc="Margin from top and bottom of detector for grid (pixels)")
@@ -544,6 +667,16 @@ class PsfMatchCalibsTask(PipelineTask):
     target using the new detectorMap and fiberProfiles, and their residuals
     from the new detectorMap are logged: this is an independent check of the
     outputs against the data.
+
+    The results are checked along the way (``config.checks``): the integer
+    offset of the target, the kernel sum (relative to the ratio of exposure
+    times), the shift of the kernel alone (excluding any warp), the fraction
+    of the grid with measured peak shifts, the reproduction of the peak shifts
+    by the new detectorMap, and the residuals of the target measurements. The
+    task fails (`PsfMatchCheckError`) if any of these is beyond its failure
+    threshold, and flags those beyond a stricter threshold. The headers of the
+    output detectorMap and fiberProfiles record the provenance of the inputs,
+    the checked values and the flags (``PSFMATCH_*``).
 
     In a pipeline, the data query should select two visits: the reference
     and the target; ``config.referenceIsLater`` says which is which. The
@@ -746,9 +879,20 @@ class PsfMatchCalibsTask(PipelineTask):
             Lines and traces measured on the target with the new
             detectorMap (see `checkTarget`), or `None` if not
             ``config.doCheckTarget``.
+        checks : `PsfMatchChecks`
+            Results of checking the results.
+
+        Raises
+        ------
+        PsfMatchCheckError
+            If the results fail a check (see ``config.checks``).
         """
         if self.config.doWarp and targetDetectorMap is None:
             raise ValueError("targetDetectorMap is required for doWarp")
+
+        # Before adjusting the reference detectorMap, which overwrites its calib headers
+        provenance = self.getInputProvenance(reference, detectorMap, targetDetectorMap, identity.arm)
+        checks = PsfMatchChecks()
 
         referenceDetectorMap = detectorMap
         if self.config.doAdjustReference:
@@ -776,15 +920,27 @@ class PsfMatchCalibsTask(PipelineTask):
             )
         if psfMatch is not None:
             kernel = psfMatch.psfMatchingKernel
+            self.checkOffset(psfMatch, checks)
         newPsf = ConvolvedPsf(psf, kernel)
 
         shifts = self.measurePeakShifts(kernel, psf, referenceDetectorMap, warpDetectorMaps)
+        self.checkPeakShifts(shifts, reference, target, checks)
         fit = self.fitDistortion(referenceDetectorMap, shifts)
 
         metadata = referenceDetectorMap.metadata.deepCopy()
         setCalibHeader(metadata, "detectorMap", [identity.visit0], identity.toDict())
         newDetectorMap = addOpticsDistortion(referenceDetectorMap, fit.distortion, target.visitInfo, metadata)
         self.checkDetectorMap(referenceDetectorMap, newDetectorMap, shifts, fit)
+        thresholds = self.config.checks
+        for axis in ("x", "y"):
+            self.applyCheck(
+                checks,
+                f"CHECK_{axis.upper()}RMS",
+                self.metadata[f"check{axis.upper()}Rms"],
+                f"Robust rms of the reproduction of the peak shifts in {axis}",
+                failRange=(None, thresholds.reproductionFail),
+                flagRange=(None, thresholds.reproductionFlag),
+            )
 
         # The fiberProfiles are relative to the input detectorMap, but the reference detectorMap has been
         # adjusted for any drift since then, so the reference fibers are where the reference detectorMap
@@ -805,6 +961,26 @@ class PsfMatchCalibsTask(PipelineTask):
             targetLines = self.checkTarget(
                 target, newDetectorMap, newFiberProfiles, targetPfsConfig, identity.arm, newPsf
             )
+            for name, key, description in (
+                ("TARGET_LINE_DX", "targetLineXMedian", "Median x residual of target lines"),
+                ("TARGET_LINE_DY", "targetLineYMedian", "Median y residual of target lines"),
+                ("TARGET_TRACE_DX", "targetTraceXMedian", "Median x residual of target traces"),
+            ):
+                self.applyCheck(
+                    checks,
+                    name,
+                    self.metadata[key],
+                    description,
+                    failRange=(None, thresholds.targetMedianFail),
+                    flagRange=(None, thresholds.targetMedianFlag),
+                    absolute=True,
+                )
+
+        if checks.flags:
+            self.log.warning("Results are flagged as suspect: %s", " ".join(checks.flags))
+        self.metadata["checkFlags"] = " ".join(checks.flags)
+        for metadata in (newDetectorMap.metadata, newFiberProfiles.metadata):
+            self.addProvenance(metadata, provenance, checks)
 
         return Struct(
             detectorMap=newDetectorMap,
@@ -816,7 +992,259 @@ class PsfMatchCalibsTask(PipelineTask):
             shifts=shifts,
             fit=fit,
             targetLines=targetLines,
+            checks=checks,
         )
+
+    def getInputProvenance(
+        self,
+        reference: Exposure,
+        detectorMap: DetectorMap,
+        targetDetectorMap: Optional[DetectorMap],
+        arm: str,
+    ) -> dict[str, str | int | bool]:
+        """Gather the provenance of the inputs, for the output headers
+
+        This must be called before the reference ``detectorMap`` is adjusted,
+        since that overwrites its calib headers.
+
+        Parameters
+        ----------
+        reference : `lsst.afw.image.Exposure`
+            Reference exposure.
+        detectorMap : `pfs.drp.stella.DetectorMap`
+            Calib mapping from fiberId,wavelength to x,y for the reference.
+        targetDetectorMap : `pfs.drp.stella.DetectorMap`, optional
+            Calib mapping from fiberId,wavelength to x,y for the target (used
+            for the warp).
+        arm : `str`
+            Spectrograph arm in use (``b``, ``r``, ``n``, ``m``).
+
+        Returns
+        -------
+        provenance : `dict` [`str`: `str`, `int` or `bool`]
+            Provenance values, indexed by header keyword (without the
+            ``PSFMATCH_`` prefix).
+        """
+        provenance: dict[str, str | int | bool] = {}
+        if reference.visitInfo is not None:
+            provenance["REF_VISIT"] = int(reference.visitInfo.id)
+        provenance["REF_CALIB_ID"] = detectorMap.metadata.get("CALIB_ID", "unknown")
+        if targetDetectorMap is not None:
+            provenance["TARGET_CALIB_ID"] = targetDetectorMap.metadata.get("CALIB_ID", "unknown")
+            if "CALIB_INPUT_0" in targetDetectorMap.metadata:
+                provenance["TARGET_CALIB_INPUT"] = targetDetectorMap.metadata.get("CALIB_INPUT_0")
+        provenance["KERNEL_ARM"] = self.config.kernelArm if self.config.kernelArm is not None else arm
+        provenance["WARP"] = bool(self.config.doWarp)
+        return provenance
+
+    def addProvenance(
+        self, metadata: PropertyList, provenance: dict[str, str | int | bool], checks: PsfMatchChecks
+    ) -> None:
+        """Record the provenance and checks in an output header
+
+        Any ``PSFMATCH_*`` keywords inherited from the reference calib are
+        removed first.
+
+        Parameters
+        ----------
+        metadata : `lsst.daf.base.PropertyList`
+            Header to update.
+        provenance : `dict` [`str`: `str`, `int` or `bool`]
+            Provenance of the inputs (from `getInputProvenance`).
+        checks : `PsfMatchChecks`
+            Results of checking the results.
+        """
+        for key in list(metadata.names()):
+            if key.startswith("PSFMATCH_"):
+                metadata.remove(key)
+        for key, value in provenance.items():
+            metadata.set(f"PSFMATCH_{key}", value)
+        for key, value in checks.values.items():
+            metadata.set(f"PSFMATCH_{key}", value)
+        metadata.set("PSFMATCH_FLAGS", " ".join(checks.flags))
+
+    def applyCheck(
+        self,
+        checks: PsfMatchChecks,
+        name: str,
+        value: float,
+        description: str,
+        failRange: tuple[float | None, float | None] = (None, None),
+        flagRange: tuple[float | None, float | None] = (None, None),
+        absolute: bool = False,
+    ) -> None:
+        """Check a value against its thresholds
+
+        Parameters
+        ----------
+        checks : `PsfMatchChecks`
+            Results of the checks so far; updated.
+        name : `str`
+            Name of the check, used for the flag and the header keyword.
+        value : `float`
+            Value to check. A non-finite value means it couldn't be measured,
+            so it is neither checked nor recorded.
+        description : `str`
+            Description of the value, for messages.
+        failRange, flagRange : `tuple` of `float` or `None`
+            Minimum and maximum acceptable values, for failing and flagging;
+            `None` for no limit.
+        absolute : `bool`, optional
+            Check the absolute value? The value itself is recorded.
+
+        Raises
+        ------
+        PsfMatchCheckError
+            If the value is outside the ``failRange`` and
+            ``config.checks.doFail``.
+        """
+        if not np.isfinite(value):
+            self.log.debug("Not checking %s: value is %s", name, value)
+            return
+        value = float(value)
+        checks.values[name] = value
+        checkValue = abs(value) if absolute else value
+
+        def formatRange(limits: tuple[float | None, float | None]) -> str:
+            low, high = limits
+            prefix = "|value|" if absolute else "value"
+            terms = []
+            if low is not None:
+                terms.append(f"{prefix} >= {low:.4g}")
+            if high is not None:
+                terms.append(f"{prefix} <= {high:.4g}")
+            return " and ".join(terms)
+
+        def isOutside(limits: tuple[float | None, float | None]) -> bool:
+            low, high = limits
+            return (low is not None and checkValue < low) or (high is not None and checkValue > high)
+
+        if isOutside(failRange):
+            message = f"{description} ({name}) = {value:.4g} fails the check {formatRange(failRange)}"
+            if self.config.checks.doFail:
+                raise PsfMatchCheckError(message)
+            self.log.warning("%s; flagging", message)
+            checks.flags.append(name)
+        elif isOutside(flagRange):
+            self.log.warning(
+                "%s (%s) = %.4g is suspect: expected %s; flagging",
+                description,
+                name,
+                value,
+                formatRange(flagRange),
+            )
+            checks.flags.append(name)
+
+    def checkOffset(self, psfMatch: Struct, checks: PsfMatchChecks) -> None:
+        """Check the integer offset measured when PSF-matching
+
+        The correlation peak must be strong enough for the offset to be
+        believable, and the offset mustn't be at the limit of the search
+        (where it may be beyond the limit).
+
+        Parameters
+        ----------
+        psfMatch : `PsfMatchResult`
+            Results from PSF-matching.
+        checks : `PsfMatchChecks`
+            Results of the checks so far; updated.
+
+        Raises
+        ------
+        PsfMatchCheckError
+            If the offset fails a check.
+        """
+        psfMatchConfig = self.psfMatch.config
+        if not psfMatchConfig.doOffset:
+            return
+        thresholds = self.config.checks
+        self.applyCheck(
+            checks,
+            "OFFSET_PEAK",
+            self.psfMatch.metadata["offsetPeak"],
+            "Correlation peak of the integer offset",
+            failRange=(thresholds.offsetPeakFail, None),
+            flagRange=(thresholds.offsetPeakFlag, None),
+        )
+        dx, dy = psfMatch.offset
+        for axis, offset, maxOffset in (
+            ("x", dx, psfMatchConfig.maxOffsetX),
+            ("y", dy, psfMatchConfig.maxOffsetY),
+        ):
+            if maxOffset == 0:
+                continue  # The offset isn't measured
+            self.applyCheck(
+                checks,
+                f"OFFSET_{axis.upper()}",
+                offset,
+                f"Integer offset in {axis} (at the limit of the search)",
+                failRange=(None, maxOffset - 1),
+                absolute=True,
+            )
+
+    def checkPeakShifts(
+        self, shifts: Struct, reference: Exposure, target: Exposure, checks: PsfMatchChecks
+    ) -> None:
+        """Check the peak shifts measured on the grid
+
+        We check the fraction of the grid with measured shifts, the kernel
+        sum relative to the ratio of exposure times (target/reference), and
+        the median shift of the kernel alone (excluding any warp, which comes
+        from the calib detectorMaps).
+
+        Parameters
+        ----------
+        shifts : `lsst.pipe.base.Struct`
+            Peak shifts measured on the grid (see `measurePeakShifts`).
+        reference, target : `lsst.afw.image.Exposure`
+            Reference and target exposures, for their exposure times.
+        checks : `PsfMatchChecks`
+            Results of the checks so far; updated.
+
+        Raises
+        ------
+        PsfMatchCheckError
+            If the peak shifts fail a check.
+        """
+        thresholds = self.config.checks
+        good = np.isfinite(shifts.dx) & np.isfinite(shifts.dy)
+        self.applyCheck(
+            checks,
+            "GRID_FRACTION",
+            good.sum() / len(good) if len(good) > 0 else 0.0,
+            "Fraction of the grid with measured peak shifts",
+            failRange=(thresholds.gridFractionFail, None),
+            flagRange=(thresholds.gridFractionFlag, None),
+        )
+        if not np.any(good):
+            return
+
+        exposureRatio = np.nan
+        if reference.visitInfo is not None and target.visitInfo is not None:
+            referenceTime = reference.visitInfo.exposureTime
+            targetTime = target.visitInfo.exposureTime
+            times = np.array([referenceTime, targetTime], dtype=float)
+            if np.all(np.isfinite(times)) and np.all(times > 0):
+                exposureRatio = targetTime / referenceTime
+        self.applyCheck(
+            checks,
+            "KERNEL_SUM",
+            np.median(shifts.kernelSum[good]) / exposureRatio,
+            "Kernel sum relative to the ratio of exposure times",
+            failRange=(thresholds.kernelSumMinFail, thresholds.kernelSumMaxFail),
+            flagRange=(thresholds.kernelSumMinFlag, thresholds.kernelSumMaxFlag),
+        )
+
+        for axis, shift, warp in (("x", shifts.dx, shifts.dxWarp), ("y", shifts.dy, shifts.dyWarp)):
+            self.applyCheck(
+                checks,
+                f"KERNEL_D{axis.upper()}",
+                np.median((shift - warp)[good]),
+                f"Median shift of the kernel in {axis}",
+                failRange=(None, thresholds.kernelShiftFail),
+                flagRange=(None, thresholds.kernelShiftFlag),
+                absolute=True,
+            )
 
     def adjustReferenceDetectorMap(
         self,
