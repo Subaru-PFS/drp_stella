@@ -475,6 +475,9 @@ class FitDetectorMapTask(Task):
             self.config.detectorCorrectionIterations if self.config.doDetectorCorrection else 0
         )
         correction = None
+        # Draw the reserved lines once, so that every fit (trace and correction iterations) reserves the same
+        # lines, and the reserved lines are never used in any of the fits.
+        reserved = self.selectReserved(self.getGoodLines(lines, dispersion), visitInfo.id)
         for correctionIteration in range(numCorrectionIterations + 1):
             for ii in range(self.config.traceIterations or 1):
                 self.log.debug("Commencing trace iteration %d", ii)
@@ -488,6 +491,7 @@ class FitDetectorMapTask(Task):
                     dispersion,
                     seed=visitInfo.id,
                     DistortionClass=DistortionClass,
+                    reserved=reserved,
                 )
                 reserved = results.reserved
                 detectorMap = self.makeDetectorMap(base, bbox, results.distortion, visitInfo, metadata)
@@ -1407,7 +1411,33 @@ class FitDetectorMapTask(Task):
                 weights[selectSpecies] = self.config.weightings[species]
         return weights
 
-    def fitDistortion(self, bbox, lines, weights, dispersion, seed=0, DistortionClass=None):
+    def selectReserved(self, good: np.ndarray, seed: int = 0) -> np.ndarray:
+        """Select lines to reserve from the fit
+
+        Parameters
+        ----------
+        good : `numpy.ndarray` of `bool`
+            Flags indicating which lines are good.
+        seed : `int`
+            Seed for random number generator.
+
+        Returns
+        -------
+        reserved : `numpy.ndarray` of `bool`
+            Flags indicating which lines are reserved: a fraction
+            ``reserveFraction`` of the ``good`` lines.
+        """
+        numGood = good.sum()
+        rng = np.random.RandomState(seed)
+        numReserved = int(self.config.reserveFraction*numGood + 0.5)
+        reservedIndices = rng.choice(np.arange(numGood, dtype=int), replace=False, size=numReserved)
+        reserved = np.zeros_like(good)
+        select = np.zeros(numGood, dtype=bool)
+        select[reservedIndices] = True
+        reserved[good] = select
+        return reserved
+
+    def fitDistortion(self, bbox, lines, weights, dispersion, seed=0, DistortionClass=None, reserved=None):
         """Fit a distortion model
 
         The statistics of the final fit and of the reserved lines are recorded
@@ -1417,7 +1447,10 @@ class FitDetectorMapTask(Task):
         of reserved lines (before outlier rejection). The RMS that the
         reserved-lines log message reports is ``reservedXRobustRms``,
         ``reservedYRobustRms``; ``reservedDof`` subtracts no parameters, since
-        the model was not fit to those lines. A later failure (e.g., in a following trace iteration)
+        the model was not fit to those lines. The ``reserved*`` statistics are
+        after the same outlier rejection as the lines used in the fit, for a
+        like-for-like comparison; ``reservedAll*`` are for all the reserved
+        lines, without the outlier rejection. A later failure (e.g., in a following trace iteration)
         leaves these in place: the ``final*`` keys of `measureQuality` mark a
         fit that completed.
 
@@ -1439,6 +1472,10 @@ class FitDetectorMapTask(Task):
         DistortionClass : subclass of `pfs.drp.stella.Distortion`
             Class to use for distortion. If ``None``, uses
             `MosaicPolynomialDistortion`.
+        reserved : `numpy.ndarray` of `bool`, optional
+            Flags indicating which lines to reserve from the fit (only those
+            that are good are reserved). If ``None``, the lines are selected
+            with `selectReserved` using the ``seed``.
 
         Returns
         -------
@@ -1469,13 +1506,11 @@ class FitDetectorMapTask(Task):
         numGood = good.sum()
         isLine = lines.description != "Trace"
 
-        rng = np.random.RandomState(seed)
-        numReserved = int(self.config.reserveFraction*numGood + 0.5)
-        reservedIndices = rng.choice(np.arange(numGood, dtype=int), replace=False, size=numReserved)
-        reserved = np.zeros_like(good)
-        select = np.zeros(numGood, dtype=bool)
-        select[reservedIndices] = True
-        reserved[good] = select
+        if reserved is None:
+            reserved = self.selectReserved(good, seed)
+        else:
+            reserved = reserved & good
+        numReserved = reserved.sum()
 
         # Errors used in rejection
         xErr = np.hypot(lines.xErr, self.config.soften)
@@ -1564,6 +1599,13 @@ class FitDetectorMapTask(Task):
                       getDescriptionCounts(lines.description, reservedKeep))
         recordFitStatistics(self.metadata, "reserved", reservedStats)
         self.metadata["reservedNumAvailable"] = int(reserved.sum())
+        # Without outlier rejection, which shows what the rejection is removing
+        reservedAllStats = calculateFitStatistics(fit, lines, reserved, 0, soften, isTrace=~isLine)
+        self.log.info("Fit quality from all reserved lines (no rejection): "
+                      "chi2=%f xRMS=%f yRMS=%f xSoften=%f ySoften=%f from %d lines",
+                      reservedAllStats.chi2, reservedAllStats.xRobustRms, reservedAllStats.yRobustRms,
+                      reservedAllStats.xSoften, reservedAllStats.ySoften, reservedAllStats.selection.sum())
+        recordFitStatistics(self.metadata, "reservedAll", reservedAllStats)
         self.log.debug("    Final fit model: %s", result.distortion)
         result.reserved = reserved
         if self.debugInfo.plot:
@@ -1620,18 +1662,26 @@ class FitDetectorMapTask(Task):
         """
         if not np.any(select):
             raise FittingError("No selected lines to fit")
+        if isLine is None:
+            isLine = lines.description != "Trace"
+        # Only lines constrain the y distortion: traces have a wavelength for each row, so would count as
+        # many discrete wavelengths.
         # Equivalent to len(set(...)), but much faster
-        numWavelengths = len(np.unique(lines.wavelength[select], equal_nan=False))
-        if numWavelengths < self.config.minNumWavelengths:
-            raise FittingError(f"Insufficient discrete wavelengths ({numWavelengths} vs "
-                               f"{self.config.minNumWavelengths} required)")
+        numWavelengths = len(np.unique(lines.wavelength[select & isLine], equal_nan=False))
+        fitY = numWavelengths >= self.config.minNumWavelengths
+        if not fitY:
+            if not np.any(select & ~isLine):
+                raise FittingError(f"Insufficient discrete wavelengths ({numWavelengths} vs "
+                                   f"{self.config.minNumWavelengths} required)")
+            # The traces constrain x, but nothing constrains y: leave y alone (no lines contribute)
+            if numWavelengths > 0:
+                self.log.warning("Insufficient discrete wavelengths (%d vs %d required): not fitting y",
+                                 numWavelengths, self.config.minNumWavelengths)
         if DistortionClass is None:
             DistortionClass = MosaicPolynomialDistortion
         if soften is None:
             soften = (self.config.soften, self.config.soften)
         xSoften, ySoften = soften
-        if isLine is None:
-            isLine = lines.description != "Trace"
 
         xx = lines.x[select].astype(float)
         yy = lines.y[select].astype(float)
@@ -1639,7 +1689,7 @@ class FitDetectorMapTask(Task):
         yBase = lines.yBase[select]
         with np.errstate(invalid="ignore", divide="ignore"):
             xErr = np.hypot(lines.xErr[select].astype(float), xSoften)/weights[select]
-            yErr = np.where(~isLine[select], np.inf,
+            yErr = np.where(~isLine[select] | (not fitY), np.inf,
                             np.hypot(lines.yErr[select].astype(float), ySoften)/weights[select])
 
         # The correction for applying the right CCD affine transform at the
@@ -1804,7 +1854,10 @@ class FitDetectorMapTask(Task):
         statistics for smaller sub-sections of the data.
 
         The statistics are also recorded in the task metadata
-        (`recordFitStatistics`): ``final*`` for the entire fit, and arrays
+        (`recordFitStatistics`): ``final*`` for the entire fit,
+        ``finalLines*`` and ``finalTraces*`` for the lines and traces
+        separately (with no parameters subtracted from the degrees of
+        freedom), and arrays
         ``species*`` (per ``speciesName``) and ``qaFiber*`` (per
         ``qaFiberId``) for the sub-sections.
 
@@ -1863,6 +1916,16 @@ class FitDetectorMapTask(Task):
                       results.xSoften, results.ySoften, results.selection.sum(),
                       getDescriptionCounts(lines.description, results.selection))
         recordFitStatistics(self.metadata, "final", results)
+
+        # Lines and traces separately: x mixes many traces with few lines, and they have different errors
+        for name, subset in (("Lines", isLine), ("Traces", isTrace)):
+            stats = calculateFitStatistics(fitPosition, lines, selection & subset, 0, isTrace=isTrace)
+            self.log.info(
+                "Final %s: chi2/dof=%f xRobustRms=%f yRobustRms=%f xSoften=%f ySoften=%f from %d points",
+                name.lower(), stats.chi2/stats.dof if stats.dof > 0 else np.nan,
+                stats.xRobustRms, stats.yRobustRms, stats.xSoften, stats.ySoften, stats.selection.sum(),
+            )
+            recordFitStatistics(self.metadata, "final" + name, stats)
 
         speciesNames = sorted(set(lines.description))
         speciesStats = []
