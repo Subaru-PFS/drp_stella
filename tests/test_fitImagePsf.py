@@ -16,7 +16,7 @@ from pfs.drp.stella.fitImagePsf import FitImagePsfTask, FitImagePsfConfig, maskN
 from pfs.drp.stella.fitImagePsf import FitImagePsfQaConfig, excludeNearBrighterInvisibleLines
 from pfs.drp.stella.fitImagePsf import getNeighborMaskParameters, stackResiduals
 from pfs.drp.stella.fitImagePsf import selectEvenlyInRows, selectReserved
-from pfs.drp.stella.fitImagePsf import compareCandidateToModel, selectOutliers
+from pfs.drp.stella.fitImagePsf import FitImagePsfQaTask, compareCandidateToModel, selectOutliers
 from pfs.drp.stella.synthetic import (
     SyntheticConfig,
     makeSyntheticDetectorMap,
@@ -502,6 +502,37 @@ class DenseExposureTestCase(lsst.utils.tests.TestCase):
         shape = result.psf.computeShape(result.psf.getAveragePosition())
         self.assertFloatsAlmostEqual(shape.getIxx(), sigma**2, rtol=0.2)
         self.assertFloatsAlmostEqual(shape.getIyy(), sigma**2, rtol=0.2)
+
+        self.checkCandidateTable(result, [sparseExposure, denseExposure])
+
+    def checkCandidateTable(self, result, exposures):
+        """Check the table of candidates, and matching it in the QA task
+
+        Parameters
+        ----------
+        result : `lsst.pipe.base.Struct`
+            Result of `FitImagePsfTask.run`.
+        exposures : `list` of `lsst.afw.image.ExposureF`
+            Exposures that were fit.
+        """
+        table = result.candidates
+        self.assertEqual(len(table), len(result.allCandidates))
+        self.assertEqual(len(table), len(result.usedCatalog))
+        self.assertFloatsEqual(table["fiberId"], result.usedCatalog["fiberId"])
+        self.assertEqual(set(table["visit"]), {exp.visitInfo.id for exp in exposures})
+        # Reserved candidates aren't sent to the determiner; used candidates were sent
+        self.assertFalse(np.any(table["reserved"] & table["selected"]))
+        self.assertTrue(np.all(table["selected"][table["used"]]))
+        self.assertTrue(np.array_equal(table["outlier"], table["selected"] & ~table["used"]))
+        self.assertGreater(table["used"].sum(), 0)
+
+        qa = FitImagePsfQaTask()
+        for visit in set(table["visit"]):
+            select = (table["visit"] == visit).values
+            catalog = result.usedCatalog[select].copy(deep=True)
+            status = qa.matchFitCandidates(catalog, visit, table)
+            self.assertTrue(np.array_equal(status.used, table["used"].values[select]))
+            self.assertTrue(np.array_equal(status.reserved, table["reserved"].values[select]))
 
 
 class FitImagePsfTestCase(lsst.utils.tests.TestCase):
