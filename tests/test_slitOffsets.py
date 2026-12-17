@@ -26,7 +26,7 @@ from pfs.drp.stella.adjustDetectorMap import AdjustDetectorMapTask
 from pfs.drp.stella.arcLine import ArcLine, ArcLineSet
 from pfs.drp.stella.fitDetectorMap import FitDetectorMapTask
 from pfs.drp.stella.OpticalModel import DetectorModel, OpticsModel, SlitModel
-from pfs.drp.stella.OpticalModelDetectorMapContinued import OpticalModelDetectorMap
+from pfs.drp.stella.OpticalModelDetectorMapContinued import OpticalModelDetectorMap, getPhysicalSlitOffsets
 from pfs.drp.stella.referenceLine import ReferenceLineSource
 from pfs.drp.stella.synthetic import SyntheticConfig
 from pfs.drp.stella.tests.utils import methodParameters, runTests
@@ -259,6 +259,60 @@ class SlitOffsetsTestCase(lsst.utils.tests.TestCase):
         self.assertGreater(detMap.slitModel.getFiberPitch(), 0)
         self.assertGreater(detMap.slitModel.getWavelengthDispersion(), 0)
         self.assertSamePositions(detMap, splined, atol=1.0e-3)
+
+    @methodParameters(xFlip=(False, True))
+    def testPhysicalFromSplined(self, xFlip):
+        """Slit offsets from a SplinedDetectorMap can be applied to an OpticalModelDetectorMap
+
+        The conventions differ when x decreases with fiberId.
+        """
+        splined = self.makeSplinedDetectorMap(xFlip)
+        detMap = OpticalModelDetectorMap(
+            SlitModel(splined), OpticsModel(splined), DetectorModel(splined.bbox), self.visitInfo
+        )
+        splined.setSlitOffsets(self.spatialOffsets, self.spectralOffsets)
+        self.assertPositionsDiffer(detMap, splined)
+        detMap.setPhysicalSlitOffsets(*getPhysicalSlitOffsets(splined))
+        self.assertSamePositions(detMap, splined, atol=1.0e-3)
+
+    @methodParameters(signs=SIGNS)
+    def testPhysicalFromOpticalModel(self, signs):
+        """Slit offsets can be copied between OpticalModelDetectorMaps with different signs"""
+        pitchSign, dispersionSign = signs
+        source = self.makeOpticalModelDetectorMap(
+            pitchSign, dispersionSign, self.spatialOffsets, self.spectralOffsets
+        )
+        for targetSigns in SIGNS:
+            with self.subTest(targetSigns=targetSigns):
+                target = self.makeOpticalModelDetectorMap(*targetSigns)
+                target.setPhysicalSlitOffsets(*getPhysicalSlitOffsets(source))
+                self.assertSamePositions(target, source)
+
+    def testFitCopiesOffsets(self):
+        """Fitting with the slit offsets of a calib applies them with the right sign
+
+        The base detectorMap may have negative scales (e.g., an old
+        OpticalModelDetectorMap).
+        """
+        config = FitDetectorMapTask.ConfigClass()
+        config.order = 1
+        config.doSlitOffsets = False
+        config.doDetectorCorrection = False
+        task = FitDetectorMapTask(name="fitDetectorMap", config=config)
+        dataId = dict(visit=12345, arm="r", spectrograph=1)
+        spatialOffsets = 0.05 / 0.3 * self.spatialOffsets
+        spectralOffsets = 0.05 / 0.3 * self.spectralOffsets
+        for truthSigns, startSigns in product(SIGNS, SIGNS):
+            with self.subTest(truthSigns=truthSigns, startSigns=startSigns):
+                truth = self.makeOpticalModelDetectorMap(*truthSigns, spatialOffsets, spectralOffsets)
+                start = self.makeOpticalModelDetectorMap(*startSigns)
+                lines = self.makeLines(truth)
+                fitted = task.run(
+                    dataId, start.bbox, lines, self.visitInfo, base=start,
+                    spatialOffsets=getPhysicalSlitOffsets(truth)[0],
+                    spectralOffsets=getPhysicalSlitOffsets(truth)[1],
+                ).detectorMap
+                self.assertMatchesLines(fitted, lines, atol=0.005)
 
     @methodParameters(signs=SIGNS)
     def testAdjustPreservesOffsets(self, signs):

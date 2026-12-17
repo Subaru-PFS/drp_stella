@@ -12,7 +12,65 @@ from .OpticalModelDetectorMap import OpticalModelDetectorMap
 from .SplinedDetectorMapContinued import SplinedDetectorMap
 from .utils.sysUtils import headerToMetadata
 
-__all__ = ("OpticalModelDetectorMap",)
+__all__ = ("OpticalModelDetectorMap", "getPhysicalSlitOffsets")
+
+
+def getScaleSigns(detectorMap: DetectorMap) -> tuple[int, int]:
+    """Return the signs of the fiber pitch and wavelength dispersion
+
+    These are measured from the positions, so they work for any type of
+    `DetectorMap`.
+
+    Parameters
+    ----------
+    detectorMap : `pfs.drp.stella.DetectorMap`
+        Mapping from fiberId,wavelength to x,y.
+
+    Returns
+    -------
+    pitchSign : `int`
+        Sign of the change in x with increasing fiberId.
+    dispersionSign : `int`
+        Sign of the change in wavelength with increasing y.
+    """
+    row = detectorMap.bbox.getCenterY()
+    fiberId = detectorMap.fiberId
+    fiberPitch = np.median(np.diff(detectorMap.getXCenter(fiberId, np.full(len(fiberId), float(row)))))
+    middleFiberId = int(fiberId[len(fiberId) // 2])
+    dispersion = (
+        detectorMap.findWavelength(middleFiberId, row + 1.0) - detectorMap.findWavelength(middleFiberId, row)
+    )
+    return int(np.sign(fiberPitch)), int(np.sign(dispersion))
+
+
+def getPhysicalSlitOffsets(detectorMap: DetectorMap) -> tuple[np.ndarray, np.ndarray]:
+    """Return the slit offsets of a detectorMap in a common convention
+
+    The sign convention of the slit offsets depends on the type of
+    `DetectorMap`: the `SplinedDetectorMap` and `LayeredDetectorMap` apply them
+    in the directions of increasing x and y, but the `OpticalModelDetectorMap`
+    applies them in the directions of its (signed) fiber pitch and wavelength
+    dispersion. This returns them in the former convention, which can be
+    applied to any `OpticalModelDetectorMap` with
+    `OpticalModelDetectorMap.setPhysicalSlitOffsets`.
+
+    Parameters
+    ----------
+    detectorMap : `pfs.drp.stella.DetectorMap`
+        Mapping from fiberId,wavelength to x,y.
+
+    Returns
+    -------
+    spatialOffsets, spectralOffsets : `numpy.ndarray` of `float`
+        Slit offsets in the directions of increasing x and y (pixels).
+    """
+    spatial = np.array(detectorMap.getSpatialOffsets(), dtype=float)
+    spectral = np.array(detectorMap.getSpectralOffsets(), dtype=float)
+    if isinstance(detectorMap, OpticalModelDetectorMap):
+        spatialSign, spectralSign = detectorMap.getSlitOffsetSigns()
+        spatial *= spatialSign
+        spectral *= spectralSign
+    return spatial, spectral
 
 
 @continueClass  # noqa: F811 (redefinition)
@@ -74,6 +132,39 @@ class OpticalModelDetectorMap:  # noqa: F811 (redefinition)
             return new
 
         raise RuntimeError(f"Unsupported DetectorMap type: {type(detectorMap)}")
+
+    def getSlitOffsetSigns(self) -> tuple[int, int]:
+        """Return the signs relating the slit offsets to x and y
+
+        Returns
+        -------
+        spatialSign, spectralSign : `int`
+            Factors that convert the slit offsets to the directions of
+            increasing x and y; also their inverses.
+        """
+        pitchSign, dispersionSign = getScaleSigns(self)
+        slit = self.slitModel
+        return (
+            pitchSign * int(np.sign(slit.getFiberPitch())),
+            dispersionSign * int(np.sign(slit.getWavelengthDispersion())),
+        )
+
+    def setPhysicalSlitOffsets(self, spatialOffsets: np.ndarray, spectralOffsets: np.ndarray) -> None:
+        """Set slit offsets given in the directions of increasing x and y
+
+        This is the inverse of `getPhysicalSlitOffsets`, and allows the slit
+        offsets of any type of `DetectorMap` to be applied.
+
+        Parameters
+        ----------
+        spatialOffsets, spectralOffsets : `numpy.ndarray` of `float`
+            Slit offsets in the directions of increasing x and y (pixels).
+        """
+        spatialSign, spectralSign = self.getSlitOffsetSigns()
+        self.setSlitOffsets(
+            np.asarray(spatialOffsets, dtype=float) * spatialSign,
+            np.asarray(spectralOffsets, dtype=float) * spectralSign,
+        )
 
     @classmethod
     def fromDatamodel(cls, detMap):

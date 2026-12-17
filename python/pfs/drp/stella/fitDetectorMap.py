@@ -417,7 +417,9 @@ class FitDetectorMapTask(Task):
         metadata : `lsst.daf.base.PropertyList`, optional
             DetectorMap metadata (FITS header).
         spatialOffsets, spectralOffsets : `numpy.ndarray` of `float`
-            Spatial and spectral offsets to use, if ``doSlitOffsets=False``.
+            Spatial and spectral offsets to use, if ``doSlitOffsets=False``,
+            in the directions of increasing x and y (as from
+            `pfs.drp.stella.getPhysicalSlitOffsets`).
         base : `pfs.drp.stella.SplinedDetectorMap`, optional
             Base detectorMap. If not provided, one pointed to in the config will
             be read in.
@@ -1253,18 +1255,20 @@ class FitDetectorMapTask(Task):
 
         Parameters
         ----------
-        base : `pfs.drp.stella.SplinedDetectorMap`, optional
-            Base detectorMap. If not provided, one pointed to in the config will
-            be read in.
+        detectorMap : `pfs.drp.stella.OpticalModelDetectorMap`
+            DetectorMap on which to set the slit offsets.
         spatialOffsets, spectralOffsets : `numpy.ndarray` of `float`
-            Spatial and spectral offsets to use.
+            Spatial and spectral offsets to use, in the directions of
+            increasing x and y (as from
+            `pfs.drp.stella.getPhysicalSlitOffsets`), so that they can come
+            from any type of `DetectorMap`.
         """
         if spatialOffsets is None or spectralOffsets is None:
             self.log.warning("No slit offsets provided")
             return
         if (np.all(spatialOffsets == 0) or np.all(spectralOffsets == 0)) and not self.config.doSlitOffsets:
             self.log.warn("All provided slit offsets are zero; consider using doSlitOffsets=True")
-        detectorMap.setSlitOffsets(spatialOffsets, spectralOffsets)
+        detectorMap.setPhysicalSlitOffsets(spatialOffsets, spectralOffsets)
 
     def calculateBaseResiduals(self, base, lines):
         """Calculate position residuals w.r.t. base detectorMap

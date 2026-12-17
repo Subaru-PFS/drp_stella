@@ -18,6 +18,7 @@ from pfs.drp.stella.gen3 import readDatasetRefs
 from ..arcLine import ArcLineSet
 from ..calibs import setCalibHeader
 from ..fitDetectorMap import FitDetectorMapTask as FitDistortedDetectorMapTask  # Historical name
+from ..OpticalModelDetectorMapContinued import getPhysicalSlitOffsets
 from .lookups import lookupDetectorMap
 
 __all__ = ("GatherSlitOffsetsTask", "FitDetectorMapTask")
@@ -35,11 +36,11 @@ class GatherSlitOffsetsConnections(
         dimensions=("instrument", "visit", "arm", "spectrograph"),
     )
 
-    slitOffsets = PrerequisiteConnection(
-        name="detectorMap_calib.slitOffsets",
-        doc="Slit offsets from mapping of fiberId,wavelength to x,y",
-        storageClass="NumpyArray",
-        dimensions=("instrument", "visit", "arm", "spectrograph"),
+    detectorMap = PrerequisiteConnection(
+        name="detectorMap_calib",
+        doc="Mapping of fiberId,wavelength to x,y, from which to take the slit offsets",
+        storageClass="DetectorMap",
+        dimensions=("instrument", "arm", "spectrograph"),
         isCalibration=True,
         lookupFunction=lookupDetectorMap,
         minimum=0,
@@ -47,7 +48,7 @@ class GatherSlitOffsetsConnections(
 
     output = OutputConnection(
         name="slitOffsets",
-        doc="Slit offsets from mapping of fiberId,wavelength to x,y",
+        doc="Slit offsets from mapping of fiberId,wavelength to x,y, in the directions of increasing x,y",
         storageClass="NumpyArray",
         dimensions=("instrument", "visit", "arm", "spectrograph"),
     )
@@ -94,7 +95,10 @@ class GatherSlitOffsetsTask(PipelineTask):
             # We're going to measure slit offsets; don't need to gather them
             return
 
-        offsets = butler.get(inputRefs.slitOffsets)
+        # The sign convention of the slit offsets depends on the type of detectorMap, so we convert them
+        # to a common convention.
+        detectorMap = butler.get(inputRefs.detectorMap)
+        offsets = np.vstack(getPhysicalSlitOffsets(detectorMap))
         butler.put(offsets, outputRefs.output)
 
 
