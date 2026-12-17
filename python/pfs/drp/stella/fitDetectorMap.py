@@ -328,6 +328,14 @@ class FitDetectorMapConfig(Config):
     qaNumFibers = Field(dtype=int, default=5, doc="Number of fibers to use for QA")
     exclusionRadius = Field(dtype=float, default=0,
                             doc="Exclusion radius to apply to reference lines (pixels)")
+    exclusionMinRelativeIntensity = Field(
+        dtype=float,
+        default=0.05,
+        doc="Lines fainter (median measured flux) than this fraction of another line within the exclusion "
+            "radius are treated as not visible when applying the exclusion zone to that line: the faint "
+            "line is excluded, but the bright line is not. Zero or negative disables this, so that all "
+            "lines within the exclusion radius are excluded. As for ReadLineListConfig.",
+    )
     doRejectBadLines = Field(
         dtype=bool,
         default=True,
@@ -851,10 +859,31 @@ class FitDetectorMapTask(Task):
             good &= ((lines.yErr > 0) & (lines.yErr < maxCentroidError)) | isTrace
             self.log.debug("%d good lines after centroid errors (%s)", good.sum(), getCounts())
         if dispersion is not None and self.config.exclusionRadius > 0 and not np.all(isTrace):
-            wavelength = np.unique(lines.wavelength[~isTrace])
-            status = [np.bitwise_or.reduce(lines.status[lines.wavelength == wl]) for wl in wavelength]
+            isLine = ~isTrace
+            lineWavelength = lines.wavelength[isLine]
+            groups = getGroupIndices(lineWavelength)
+            wavelength = np.array(sorted(groups.keys()), dtype=float)
+            lineStatus = lines.status[isLine]
+            status = [np.bitwise_or.reduce(lineStatus[groups[wl]]) for wl in wavelength]
+            # The measured fluxes stand in for the intensities of the line list, which aren't available
+            intensity = None
+            if self.config.exclusionMinRelativeIntensity > 0:
+                flux = lines.flux[isLine]
+                measured = (lines.flag[isLine] == 0) & np.isfinite(flux)
+                intensity = np.full(len(wavelength), np.nan)
+                for ii, wl in enumerate(wavelength):
+                    indices = groups[wl]
+                    indices = indices[measured[indices]]
+                    if indices.size > 0:
+                        intensity[ii] = np.median(flux[indices])
             exclusionRadius = dispersion*self.config.exclusionRadius
-            exclude = getExclusionZone(wavelength, exclusionRadius, np.array(status))
+            exclude = getExclusionZone(
+                wavelength,
+                exclusionRadius,
+                np.array(status),
+                intensity,
+                self.config.exclusionMinRelativeIntensity,
+            )
             good &= np.isin(lines.wavelength, wavelength[exclude], invert=True) | isTrace
             self.log.debug("%d good lines after %.2f nm exclusion zone (%s)",
                            good.sum(), exclusionRadius, getCounts())

@@ -316,6 +316,67 @@ class FakeLines(SimpleNamespace):
         return len(self.wavelength)
 
 
+class ExclusionZoneTestCase(lsst.utils.tests.TestCase):
+    """Test the exclusion zone in the selection of good lines"""
+
+    def makeLines(self, fluxes):
+        """Make line measurements of three lines for several fibers
+
+        The first two lines are close together; the third is isolated.
+
+        Parameters
+        ----------
+        fluxes : `list` of `float`
+            Flux of each of the three lines.
+        """
+        wavelengths = [600.0, 600.1, 650.0]
+        numFibers = 5
+        fiberId = np.repeat(np.arange(1, numFibers + 1), len(wavelengths)).astype(np.int32)
+        wavelength = np.tile(wavelengths, numFibers)
+        flux = np.tile(fluxes, numFibers).astype(float)
+        num = len(fiberId)
+        return ArcLineSet.fromColumns(
+            fiberId=fiberId,
+            wavelength=wavelength,
+            x=np.full(num, 100.0),
+            y=np.full(num, 100.0),
+            xErr=np.full(num, 0.01),
+            yErr=np.full(num, 0.01),
+            xx=np.full(num, np.nan),
+            yy=np.full(num, np.nan),
+            xy=np.full(num, np.nan),
+            flux=flux,
+            fluxErr=np.full(num, 1.0),
+            fluxNorm=np.full(num, np.nan),
+            flag=np.zeros(num, dtype=bool),
+            status=np.full(num, int(ReferenceLineStatus.GOOD), dtype=np.int32),
+            description=["Fake"] * num,
+            transition=["UNKNOWN"] * num,
+            source=np.full(num, int(ReferenceLineSource.NONE), dtype=np.int32),
+        )
+
+    def getGood(self, lines, minRelativeIntensity):
+        """Return which wavelengths are good"""
+        config = AdjustDetectorMapTask.ConfigClass()
+        config.exclusionRadius = 1.0  # pixels
+        config.exclusionMinRelativeIntensity = minRelativeIntensity
+        task = AdjustDetectorMapTask(config=config)
+        good = task.getGoodLines(lines, dispersion=0.2)  # Exclusion radius of 0.2 nm
+        return [bool(np.all(good[lines.wavelength == wl])) for wl in (600.0, 600.1, 650.0)]
+
+    def testComparable(self):
+        """Lines of comparable flux exclude each other"""
+        lines = self.makeLines([1000.0, 500.0, 1000.0])
+        self.assertEqual(self.getGood(lines, 0.05), [False, False, True])
+
+    def testFainter(self):
+        """A much fainter neighbor doesn't exclude a bright line"""
+        lines = self.makeLines([1000.0, 10.0, 1000.0])
+        self.assertEqual(self.getGood(lines, 0.05), [True, False, True])
+        # Disabled
+        self.assertEqual(self.getGood(lines, 0.0), [False, False, True])
+
+
 class RejectBadLinesTestCase(lsst.utils.tests.TestCase):
     """Test FitDetectorMapTask.rejectBadLines"""
     def setUp(self):
