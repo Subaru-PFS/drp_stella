@@ -721,8 +721,11 @@ class CompareCandidateToModelTestCase(lsst.utils.tests.TestCase):
         self.center = lsst.geom.Point2D(100.0, 200.0)
         self.variance = 4.0
 
-    def makeCandidate(self, sigma, flux, rng):
-        """Make a candidate with a Gaussian of the given width and flux"""
+    def makeCandidate(self, sigma, flux, rng, offset=(0.0, 0.0)):
+        """Make a candidate with a Gaussian of the given width and flux
+
+        The Gaussian is offset from the candidate's position by ``offset``.
+        """
         half = self.size // 2
         bbox = lsst.geom.Box2I(
             lsst.geom.Point2I(int(self.center.getX()) - half, int(self.center.getY()) - half),
@@ -730,8 +733,8 @@ class CompareCandidateToModelTestCase(lsst.utils.tests.TestCase):
         )
         image = lsst.afw.image.MaskedImageF(bbox)
         xx, yy = np.meshgrid(
-            np.arange(bbox.getMinX(), bbox.getMaxX() + 1) - self.center.getX(),
-            np.arange(bbox.getMinY(), bbox.getMaxY() + 1) - self.center.getY(),
+            np.arange(bbox.getMinX(), bbox.getMaxX() + 1) - self.center.getX() - offset[0],
+            np.arange(bbox.getMinY(), bbox.getMaxY() + 1) - self.center.getY() - offset[1],
         )
         model = flux * np.exp(-0.5 * (xx**2 + yy**2) / sigma**2) / (2 * np.pi * sigma**2)
         image.image.array[:] = model + rng.normal(0.0, np.sqrt(self.variance), size=model.shape)
@@ -747,6 +750,23 @@ class CompareCandidateToModelTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(result.numGood, self.size**2)
         self.assertLess(abs(result.reducedChi2 - 1.0), 0.3)
         self.assertEqual(result.chi.shape, (self.size, self.size))
+
+    def testOffCenter(self):
+        """The model center is fit, so an offset candidate isn't an outlier
+
+        The candidate's position (from the line peak) may differ from the
+        center of the PSF model (e.g., piff's is the centroid).
+        """
+        rng = np.random.default_rng(12345)
+        offset = (0.3, -0.2)
+        candidate = self.makeCandidate(self.sigma, 1.0e4, rng, offset)
+        fixed = compareCandidateToModel(self.psf, candidate, 0, numCenterIterations=0)
+        self.assertGreater(fixed.reducedChi2, 10.0)
+        self.assertEqual(fixed.xShift, 0.0)
+        result = compareCandidateToModel(self.psf, candidate, 0)
+        self.assertLess(abs(result.reducedChi2 - 1.0), 0.3)
+        self.assertFloatsAlmostEqual(result.xShift, offset[0], atol=0.01)
+        self.assertFloatsAlmostEqual(result.yShift, offset[1], atol=0.01)
 
     def testBad(self):
         """A bright candidate that's broader than the model has large chi^2"""
