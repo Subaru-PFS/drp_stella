@@ -1,12 +1,18 @@
+import warnings
+from types import SimpleNamespace
+from unittest import mock
+
 import numpy as np
 from scipy import stats
 
 import lsst.afw.image as afwImage
 import lsst.utils.tests
 from lsst.afw.cameraGeom.testUtils import DetectorWrapper
+from lsst.pex.exceptions import LengthError
 
-from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, findSlowProtons
-from pfs.drp.stella.cosmicray import gaussianMinimumStatistics, minimumTailFactor
+from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayConnections, CosmicRayTask, findSlowProtons
+from pfs.drp.stella.cosmicray import gaussianMinimumStatistics, leaveOneOutMedian, minimumTailFactor
+from pfs.drp.stella.cosmicray import nanMedian
 from pfs.drp.stella.tests import runTests
 
 
@@ -456,8 +462,301 @@ class CleanImageTestCase(lsst.utils.tests.TestCase):
     def testChiRmsMixedExposureTimes(self):
         """The noise normalisation is unity for correct variances, whatever the exposure times"""
         exposures = makeFlatExposures(4, scales=[1.0, 1.0, 4.8, 4.8])
+        config = CosmicRayConfig()
+        config.statisticsRowStep = 1  # These images are small: use all the pixels
+        task = CosmicRayTask(config=config, name="cosmicray")
+        clean = task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        self.assertFloatsAlmostEqual(task.calculateChiRms(exposures, clean), 1.0, atol=0.02)
+
+
+def makeTraceExposures(levels, detectorName="b1", seed=54321, size=200, readNoise=3.0):
+    """Make exposures with fiber-like structure across the columns
+
+    An exposure with a negative level is illuminated differently (as by a
+    different lamp, e.g. the IIS quartz in a group of PFI quartzes): its
+    traces are shifted by half their spacing, and its level is ``-level``, so
+    it isn't a scaled copy of the others.
+    """
+    rng = np.random.default_rng(seed)
+    xx = np.arange(size)
+    traces = 1.0 + 0.9*np.cos(2*np.pi*xx/8.0)  # From 0.1 to 1.9
+    shifted = 1.0 - 0.9*np.cos(2*np.pi*xx/8.0)
+    exposures = []
+    for level in levels:
+        exposure = afwImage.ExposureF(size, size)
+        exposure.setDetector(DetectorWrapper(name=detectorName, id=1).detector)
+        mean = np.broadcast_to(level*traces if level > 0 else -level*shifted, (size, size))
+        variance = mean + readNoise**2
+        exposure.image.array[:] = mean + rng.normal(0.0, 1.0, (size, size))*np.sqrt(variance)
+        exposure.variance.array[:] = variance
+        exposures.append(exposure)
+    return exposures
+
+
+class InconsistentExposureTestCase(lsst.utils.tests.TestCase):
+    """An exposure that doesn't belong in its group (e.g., a flat with a different lamp)"""
+
+    def setUp(self):
+        self.task = CosmicRayTask(config=CosmicRayConfig(), name="cosmicray")
+
+    def addCosmicRay(self, exposure):
+        """Add a CR to an exposure, returning the affected pixels"""
+        exposure.image.array[100, 60:64] += 20000.0
+        return (slice(100, 101), slice(60, 64))
+
+    def assertGroup(self, levels, odd):
+        """Check that only the odd exposures are rejected, and no exposure is ruined
+
+        Parameters
+        ----------
+        levels : `list` of `float`
+            Lamp levels of the exposures; negative for an exposure illuminated
+            differently (see `makeTraceExposures`).
+        odd : `list` of `int`
+            Indices of the exposures expected to be rejected.
+        """
+        exposures = makeTraceExposures(levels)
         clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
-        self.assertFloatsAlmostEqual(self.task.calculateChiRms(exposures, clean), 1.0, atol=0.02)
+        expected = np.zeros(len(levels), dtype=bool)
+        expected[odd] = True
+        np.testing.assert_array_equal(self.task.findInconsistentExposures(clean), expected)
+
+        good = [ii for ii in range(len(levels)) if ii not in odd]
+        target = good[0] if good else 0
+        cr = self.addCosmicRay(exposures[target])
+        # A CR found by ISR (as on the H4RGs) in each exposure, which must survive
+        crBit = exposures[0].mask.getPlaneBitMask("CR")
+        for exp in exposures:
+            exp.mask.array[10, 10] |= crBit
+        result = self.task.run(exposures)
+        for ii, exp in enumerate(exposures):
+            isCr = (exp.mask.array & crBit) != 0
+            self.assertLess(isCr.mean(), 0.01, f"exposure {ii}")
+            self.assertTrue(isCr[10, 10], f"exposure {ii}")
+            if ii == target:
+                self.assertTrue(np.all(isCr[cr]))
+        # The scales line up with the exposures
+        self.assertEqual(len(result.scales), len(levels))
+        np.testing.assert_array_equal(np.isnan(result.scales), expected)
+        self.assertEqual(result.image is None, not good)
+
+    def testConsistentGroups(self):
+        """Exposures with different levels (e.g., exposure times) are consistent"""
+        for levels in ([1000.0, 1000.0], [1000.0, 4800.0], [1000.0, 1000.0, 4800.0, 4800.0],
+                       [1000.0]*6):
+            exposures = makeTraceExposures(levels)
+            clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+            self.assertFalse(np.any(self.task.findInconsistentExposures(clean)), levels)
+
+    def testManyCosmicRays(self):
+        """Lots of CRs (as in long exposures) don't make exposures inconsistent
+
+        The CRs of each exposure also appear (negatively) in the comparison
+        of the others with it, for small groups.
+        """
+        rng = np.random.default_rng(1234)
+        for levels in ([1000.0, 1000.0], [1000.0, 1000.0, 1000.0], [1000.0]*6):
+            exposures = makeTraceExposures(levels)
+            size = exposures[0].getHeight()
+            for exp in exposures:
+                # Short thin tracks, in all directions, covering about 4% of the pixels
+                for _ in range(300):
+                    y0, x0 = rng.integers(0, size, 2)
+                    angle = rng.uniform(0, np.pi)
+                    tt = np.arange(6)
+                    yy = np.clip(np.round(y0 + tt*np.sin(angle)).astype(int), 0, size - 1)
+                    xx = np.clip(np.round(x0 + tt*np.cos(angle)).astype(int), 0, size - 1)
+                    exp.image.array[yy, xx] += 5000.0
+            clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+            self.assertFalse(np.any(self.task.findInconsistentExposures(clean)), levels)
+
+    def testSaturatedInAll(self):
+        """Pixels saturated in all the exposures don't make exposures with different levels inconsistent"""
+        exposures = makeTraceExposures([1000.0, 4800.0])
+        satBit = exposures[0].mask.getPlaneBitMask("SAT")
+        for exp in exposures:
+            exp.image.array[50:80, 50:80] = 10000.0  # About 2% of the pixels
+            exp.mask.array[50:80, 50:80] |= satBit
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        self.assertFalse(np.any(self.task.findInconsistentExposures(clean)))
+        reference = self.task.calculateReference(clean, 0)
+        psf = self.task.config.modelPsf.apply()
+        self.assertTrue(self.task.findCosmicRays(
+            exposures[0].getMaskedImage(), psf, reference.image, clean.scales[0], 1.0, clip=reference.clip
+        ))
+
+    def testSingleExposure(self):
+        """A single exposure gets the single-exposure search, and keeps the CRs found by ISR"""
+        exposure = makeTraceExposures([1000.0])[0]
+        cr = self.addCosmicRay(exposure)
+        crBit = exposure.mask.getPlaneBitMask("CR")
+        exposure.mask.array[10, 10] |= crBit  # Found by ISR
+        result = self.task.run([exposure])
+        isCr = (exposure.mask.array & crBit) != 0
+        self.assertTrue(np.all(isCr[cr]))
+        self.assertTrue(isCr[10, 10])
+        self.assertTrue(np.all(np.isnan(result.scales)))
+        self.assertIsNone(result.image)
+
+    def testNoCosmicRayResult(self):
+        """The result has scales and image even when no CR removal is done"""
+        config = CosmicRayConfig()
+        config.doCosmicRay = False
+        result = CosmicRayTask(config=config, name="cosmicray").run(makeTraceExposures([1000.0, 1000.0]))
+        self.assertEqual(len(result.scales), 2)
+        self.assertTrue(np.all(np.isnan(result.scales)))
+        self.assertIsNone(result.image)
+
+    def testGroupSearchFailure(self):
+        """An exposure whose group search fails gets the single-exposure search and a NaN scale"""
+        exposures = makeTraceExposures([1000.0, 1000.0, 1000.0])
+        original = self.task.findCosmicRays
+        calls = []
+
+        def findCosmicRays(image, *args, **kwargs):
+            calls.append(image)
+            return False if len(calls) == 2 else original(image, *args, **kwargs)
+
+        with mock.patch.object(self.task, "findCosmicRays", side_effect=findCosmicRays), \
+                mock.patch.object(self.task, "runSingle") as runSingle:
+            result = self.task.run(exposures)
+        self.assertEqual(runSingle.call_count, 1)
+        self.assertIs(runSingle.call_args.args[0], exposures[1])
+        np.testing.assert_array_equal(np.isnan(result.scales), [False, True, False])
+        self.assertIsNotNone(result.image)
+
+    def testSingleSearchFailure(self):
+        """A failure of the single-exposure CR search doesn't fail the group"""
+        exposures = makeTraceExposures([1000.0, -100.0])
+        crBit = exposures[0].mask.getPlaneBitMask("CR")
+        exposures[1].mask.array[10, 10] |= crBit  # Found by ISR
+        with mock.patch.object(self.task.repair, "run", side_effect=LengthError("Too many CR pixels")):
+            self.task.run(exposures)
+        self.assertEqual(((exposures[0].mask.array & crBit) != 0).sum(), 0)
+        self.assertEqual(((exposures[1].mask.array & crBit) != 0).sum(), 1)
+
+    def testOddInMedianGroup(self):
+        """An odd exposure in a group large enough for the median"""
+        self.assertGroup([1000.0]*6 + [-100.0], [6])
+
+    def testOddInMinimumGroup(self):
+        """An odd exposure in a group small enough for the minimum"""
+        self.assertGroup([1000.0, 1000.0, 1000.0, -100.0], [3])
+
+    def testOddFirst(self):
+        """The odd exposure's place in the group doesn't matter"""
+        self.assertGroup([-100.0, 1000.0, 1000.0, 1000.0], [0])
+
+    def testOddAsBright(self):
+        """An odd exposure is found even if it is as bright as the others"""
+        self.assertGroup([1000.0, 1000.0, 1000.0, -1000.0], [3])
+
+    def testOddPair(self):
+        """With a pair we can't tell which is at fault, so both are treated on their own"""
+        self.assertGroup([1000.0, -100.0], [0, 1])
+
+    def testLeaveOneOutMedian(self):
+        """The median of the other images matches numpy's, with NaNs and ties"""
+        rng = np.random.default_rng(2066)
+        for num in (2, 3, 4, 5, 7):
+            values = rng.normal(0.0, 1.0, (num, 30, 40))
+            values[:, 0, :] = np.round(values[:, 0, :])  # Ties
+            values[rng.random(values.shape) < 0.3] = np.nan
+            values[:, 1, 0] = np.nan  # No usable values at all
+            values[1:, 1, 1] = np.nan  # Only image 0 usable
+            median = leaveOneOutMedian(values)
+            for ii in range(num):
+                others = np.arange(num) != ii
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)  # All-NaN slices
+                    expected = np.nanmedian(values[others], axis=0)
+                np.testing.assert_allclose(median[ii], expected, rtol=0, atol=1.0e-12, err_msg=f"{num} {ii}")
+
+    def testNanMedian(self):
+        """The median matches numpy's nanmedian, with NaNs and ties"""
+        rng = np.random.default_rng(2067)
+        for num in (1, 2, 3, 4, 5, 7):
+            values = rng.normal(0.0, 1.0, (num, 30, 40)).astype(np.float32)
+            values[:, 0, :] = np.round(values[:, 0, :])  # Ties
+            values[rng.random(values.shape) < 0.3] = np.nan
+            values[:, 1, 0] = np.nan  # No usable values at all
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)  # All-NaN slices
+                expected = np.nanmedian(values, axis=0)
+            np.testing.assert_array_equal(nanMedian(values), expected, err_msg=f"{num}")
+
+    def testRunawaySearchIsStopped(self):
+        """A difference image with far too many pixels above threshold isn't searched"""
+        exposures = makeTraceExposures([1000.0, 1000.0])
+        clean = self.task.calculateCleanImage([exp.getMaskedImage() for exp in exposures])
+        reference = self.task.calculateReference(clean, 0)
+        crBit = exposures[0].mask.getPlaneBitMask("CR")
+        exposures[0].mask.array[0, 0] |= crBit
+        psf = self.task.config.modelPsf.apply()
+        self.assertFalse(self.task.findCosmicRays(
+            exposures[0].getMaskedImage(), psf, reference.image, clean.scales[0], 0.01, clip=reference.clip
+        ))
+        self.assertFalse(np.any(exposures[0].mask.array & crBit))
+        self.assertTrue(self.task.findCosmicRays(
+            exposures[0].getMaskedImage(), psf, reference.image, clean.scales[0], 1.0, clip=reference.clip
+        ))
+
+
+class VisitButler:
+    """The two lookups `CosmicRayConnections.groupingAuto` makes, from a table
+
+    Parameters
+    ----------
+    visits : `dict` [`int`, `tuple`]
+        For each visit: its pfsDesignId, visit0, lamps and observation type.
+    """
+
+    def __init__(self, visits: dict[int, tuple[int, int, str, str]]):
+        self.visits = visits
+
+    def get(self, datasetType: str, instrument: str, visit: int) -> SimpleNamespace:
+        """The visit's pfsConfig: only its design and visit0"""
+        assert datasetType == "pfsConfig"
+        pfsDesignId, visit0, _, _ = self.visits[visit]
+        return SimpleNamespace(pfsDesignId=pfsDesignId, visit0=visit0)
+
+    def query_dimension_records(self, element: str, instrument: str, visit: int) -> list[SimpleNamespace]:
+        """The visit's record: only its lamps and observation type"""
+        assert element == "visit"
+        _, _, lamps, observationType = self.visits[visit]
+        return [SimpleNamespace(lamps=lamps, observation_type=observationType)]
+
+
+class GroupingAutoTestCase(lsst.utils.tests.TestCase):
+    """Which visits the 'auto' grouping puts in one CR group.
+
+    Darks taken during a night carry the loaded field's pfsConfig and no
+    lamps, as the field's science exposures do. A dark's image is no model
+    of a science exposure's, so the two must not share a group.
+    """
+
+    def setUp(self):
+        self.connections = CosmicRayConnections(config=CosmicRayConfig())
+        design, visit0 = 0x4055344DB4F47F6A, 155795
+        self.butler = VisitButler({
+            155796: (design, visit0, "", "science"),
+            155797: (design, visit0, "", "science"),
+            155798: (design, visit0, "", "dark"),
+            155799: (design, visit0, "", "dark"),
+        })
+
+    def group(self) -> dict[int, int]:
+        """Group the table's visits with the 'auto' algorithm"""
+        return self.connections.groupingAuto("PFS", list(self.butler.visits), self.butler)
+
+    def testDarksAreNotGroupedWithScience(self):
+        groups = self.group()
+        self.assertNotEqual(groups[155796], groups[155798])
+
+    def testExposuresOfOneTypeAreGrouped(self):
+        groups = self.group()
+        self.assertEqual(groups[155796], groups[155797])
+        self.assertEqual(groups[155798], groups[155799])
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
