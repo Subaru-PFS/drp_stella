@@ -2,7 +2,7 @@ from lsst.pex.config import Config, Field, ListField, DictField, FieldValidation
 from lsst.pipe.base import Struct, Task
 
 from lsst.obs.pfs.utils import getLamps, getLampElements
-from .referenceLine import ReferenceLineSet, ReferenceLineStatus
+from .referenceLine import ReferenceLineSet, ReferenceLineSource, ReferenceLineStatus
 import re
 from collections import Counter
 import numpy as np
@@ -79,8 +79,8 @@ class ReadLineListConfig(Config):
     flagNoIntensity = Field(
         dtype=bool,
         default=True,
-        doc="Flag lines with non-positive or NaN intensity as NOT_VISIBLE? Line lists with measured "
-            "intensities use zero for lines that weren't detected.",
+        doc="Flag lines with measured (EMPIRICAL_INTENSITY) non-positive or NaN intensity as NOT_VISIBLE? "
+            "Line lists with measured intensities use zero for lines that weren't detected.",
     )
     exclusionRadius = Field(dtype=float, default=0.0, doc="Exclusion radius around lines (nm)")
     exclusionMinRelativeIntensity = Field(
@@ -262,7 +262,13 @@ class ReadLineListTask(Task):
         return ReferenceLineSet.fromRows(keep)
 
     def flagNoIntensity(self, lines: ReferenceLineSet) -> None:
-        """Flag lines with non-positive or NaN intensity as ``NOT_VISIBLE``
+        """Flag lines measured to have no intensity as ``NOT_VISIBLE``
+
+        Lines with an intensity measured from PFS data (source
+        ``EMPIRICAL_INTENSITY``) that is non-positive or NaN weren't detected.
+        Catalogue intensities aren't a measure of visibility (many catalogue
+        lines have no intensity), so lines without a measured intensity are
+        left alone.
 
         This is performed in-place, and only if ``config.flagNoIntensity``.
 
@@ -273,10 +279,13 @@ class ReadLineListTask(Task):
         """
         if not self.config.flagNoIntensity:
             return
+        measured = (lines.source & ReferenceLineSource.EMPIRICAL_INTENSITY) != 0
         with np.errstate(invalid="ignore"):
-            noIntensity = ~(lines.intensity > 0)  # catches NaN
+            noIntensity = measured & ~(lines.intensity > 0)  # catches NaN
         lines.status[noIntensity] |= ReferenceLineStatus.NOT_VISIBLE
-        self.log.debug("Flagged %d/%d lines with no intensity as NOT_VISIBLE", noIntensity.sum(), len(lines))
+        self.log.debug(
+            "Flagged %d/%d lines with no measured intensity as NOT_VISIBLE", noIntensity.sum(), len(lines)
+        )
 
     def filterByIntensity(self, lines):
         """Filter the line list by intensity level
