@@ -422,6 +422,8 @@ def _measurePsfPeaks(
         modelBBox = model.getBBox()
         overlap = Box2I(modelBBox)
         overlap.clip(workingBBox)
+        if overlap.isEmpty():
+            continue  # Nothing to measure (and an empty subimage raises)
         croppedModel = model[overlap, PARENT] if overlap != modelBBox else model
 
         centroid = calculateCentroid(croppedModel)
@@ -457,8 +459,10 @@ def _measurePsfPeaks(
         )
         centroidAlgorithm.measure(source, exposure)
 
-        result.xLineBias[index] = source["centroid_x"] - centroid.x
-        result.yLineBias[index] = source["centroid_y"] - centroid.y
+        # On failure, SdssCentroid falls back to the peak pixel, which isn't a measurement of the bias
+        if not source["centroid_flag"]:
+            result.xLineBias[index] = source["centroid_x"] - centroid.x
+            result.yLineBias[index] = source["centroid_y"] - centroid.y
 
         if doTrace:
             xTrace = _measureTracePeak(
