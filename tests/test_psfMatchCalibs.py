@@ -23,6 +23,8 @@ from pfs.drp.stella.psfMatchCalibs import PsfMatchCheckError, PsfMatchChecks
 from pfs.drp.stella.psfMatchCalibs import addOpticsDistortion, convolveFiberProfile, selectReferenceVisit
 from pfs.drp.stella.synthetic import (
     SyntheticConfig,
+    addNoiseToImage,
+    makeSpectrumImage,
     makeSyntheticArc,
     makeSyntheticDetectorMap,
     makeSyntheticFlat,
@@ -423,6 +425,93 @@ class PsfMatchCalibsTestCase(lsst.utils.tests.TestCase):
             convolved[original.getBBox()].array, original.array, atol=1.0e-12
         )
         self.assertFloatsAlmostEqual(convolved.array.sum(), original.array.sum(), atol=1.0e-12)
+
+    def testRunMeasureKernel(self):
+        """Run end-to-end, measuring the kernel with the real PsfMatchTask
+
+        The target is the reference with a broader PSF, shifted by one pixel
+        in x, so the propagated detectorMap should move by one pixel in x,
+        and the kernel sum should be unity.
+        """
+        synth = SyntheticConfig()
+        synth.width = 256
+        synth.height = 256
+        synth.separation = 20.0
+        synth.fwhm = 3.0
+        synth.gain = 1.5
+        synth.readnoise = 3.0
+        detectorMap = makeSyntheticDetectorMap(synth, 650.0, 950.0)
+
+        numLines = 12
+        flux = 3.0e5
+        lineSigma = 1.5
+        rows = np.arange(synth.height, dtype=float)
+        lines = np.linspace(0, synth.height - 1, numLines + 2)[1:-1]
+        profiles = np.exp(-0.5 * ((rows[np.newaxis, :] - lines[:, np.newaxis]) / lineSigma) ** 2)
+        spectrum = (profiles.sum(axis=0) * flux / (lineSigma * np.sqrt(2 * np.pi))).astype(np.float32)
+        spectrum += 1000.0  # Continuum, for the traces
+
+        rng = np.random.RandomState(12345)
+        exposures = []
+        for visit, extraSigma, shift in ((100, 0.6, 0), (200, 1.3, 1)):
+            trueImage = makeSpectrumImage(
+                spectrum, synth.dims, synth.traceCenters, synth.traceOffset, synth.fwhm
+            )
+            image = afwImage.ImageF(trueImage.getBBox())
+            control = afwMath.ConvolutionControl()
+            control.setDoNormalize(True)
+            kernelSize = 2 * int(4 * extraSigma) + 1
+            afwMath.convolve(
+                image, trueImage, afwMath.AnalyticKernel(
+                    kernelSize, kernelSize, afwMath.GaussianFunction2D(extraSigma, extraSigma)
+                ), control
+            )
+            border = ~np.isfinite(image.array)
+            image.array[border] = 0.0
+            image.array[:] = np.roll(image.array, shift, axis=1)
+            addNoiseToImage(image, synth.gain, synth.readnoise, rng)
+            mask = afwImage.Mask(image.getBBox())
+            mask.set(0)
+            mask.array[np.roll(border, shift, axis=1)] = mask.getPlaneBitMask("EDGE")
+            variance = afwImage.ImageF(image.getBBox())
+            variance.array[:] = np.maximum(image.array, 0.0) / synth.gain + synth.readnoise**2 / synth.gain**2
+            exposure = afwImage.makeExposure(afwImage.makeMaskedImage(image, mask, variance))
+            exposure.info.setVisitInfo(afwImage.VisitInfo(id=visit, exposureTime=100.0))
+            exposures.append(exposure)
+
+        config = PsfMatchCalibsTask.ConfigClass()
+        config.referenceIsLater = True
+        config.numFibers = 5
+        config.numRows = 10
+        config.distortionOrder = 1
+        config.doAdjustReference = False
+        config.doWarp = False
+        config.doCheckTarget = False
+        config.psfMatch.kernel["DF"].kernelSize = 15
+        config.psfMatch.kernel["DF"].sizeCellX = 128
+        config.psfMatch.kernel["DF"].sizeCellY = 128
+        config.psfMatch.xStampSize = 48
+        config.psfMatch.yStampSize = 48
+        config.psfMatch.minPeakSignalToNoise = 5.0
+        config.psfMatch.doContinuumFilter = False
+        task = PsfMatchCalibsTask(config=config)
+
+        psf = GaussianPsf(17, 17, np.hypot(synth.fwhm / (2 * np.sqrt(2 * np.log(2))), 0.6))
+        sigma = synth.fwhm / (2 * np.sqrt(2 * np.log(2)))
+        profile = FiberProfile.makeGaussian(sigma, synth.height, 5, 10)
+        fiberProfiles = FiberProfileSet({ff: profile.copy() for ff in detectorMap.fiberId}, self.identity)
+        result = task.run(*exposures, psf, detectorMap, fiberProfiles, self.identity)
+
+        self.assertIsNotNone(result.psfMatch)
+        self.assertEqual(result.checks.flags, [])
+        wavelength = detectorMap.findWavelength(result.shifts.fiberId, result.shifts.row).astype(float)
+        diff = (
+            result.detectorMap.findPoint(result.shifts.fiberId, wavelength)
+            - detectorMap.findPoint(result.shifts.fiberId, wavelength)
+        )
+        self.assertFloatsAlmostEqual(diff[:, 0], 1.0, atol=0.05)
+        self.assertFloatsAlmostEqual(diff[:, 1], 0.0, atol=0.05)
+        self.assertFloatsAlmostEqual(result.checks.values["KERNEL_SUM"], 1.0, atol=0.05)
 
     def runWithKernel(self, kernel, referenceTime=np.nan, targetTime=np.nan):
         """Run with a provided kernel, without adjusting or checking

@@ -708,6 +708,86 @@ class OpticalModelDetectorMapTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(detMap.getSpatialOffsets(), 0.0, atol=1.0e-6)
         self.assertFloatsAlmostEqual(detMap.getSpectralOffsets(), 0.0, atol=1.0e-6)
 
+    @methodParameters(arm=("r", "n"))
+    def testFitSlopedWithYDistortion(self, arm):
+        """Fit sloped traces and lines that need a y distortion
+
+        The truth has a different wavelength solution (a stretch and shift in
+        y), but the same traces. With sloped traces, a y distortion moves the
+        lines along the traces, so mis-handling the coupling between x and y
+        would leave a trace x residual of about the slope times the y
+        distortion (here, up to about 0.05 * 7 = 0.35 pixels).
+
+        Parameters
+        ----------
+        arm : `str`
+            Spectrograph arm; affects behaviour of `FitDetectorMapTask` (``r``
+            uses a divided detector, ``n`` doesn't).
+        """
+        synthConfig = SyntheticConfig()
+        synthConfig.slope = 0.05
+        base = makeSyntheticDetectorMap(synthConfig, self.minWl, self.maxWl)
+        truth = makeSyntheticDetectorMap(synthConfig, self.minWl + 1.0, self.maxWl + 0.5)
+        bbox = base.bbox
+        rows = np.arange(bbox.getMinY() + 10, bbox.getMaxY() - 10, 5, dtype=float)
+        lineWavelengths = np.linspace(self.minWl + 10, self.maxWl - 10, 40)
+        columns = dict(fiberId=[], wavelength=[], x=[], y=[], description=[])
+        for ff in synthConfig.fiberId:
+            fiberId = np.full(rows.size, ff, dtype=np.int32)
+            columns["fiberId"].append(fiberId)
+            columns["wavelength"].append(truth.findWavelength(fiberId, rows))
+            columns["x"].append(truth.getXCenter(fiberId, rows))
+            columns["y"].append(rows)
+            columns["description"].append(np.full(rows.size, "Trace"))
+            fiberId = np.full(lineWavelengths.size, ff, dtype=np.int32)
+            points = truth.findPoint(fiberId, lineWavelengths)
+            columns["fiberId"].append(fiberId)
+            columns["wavelength"].append(lineWavelengths)
+            columns["x"].append(points[:, 0])
+            columns["y"].append(points[:, 1])
+            columns["description"].append(np.full(lineWavelengths.size, "Fake"))
+        columns = {key: np.concatenate(value) for key, value in columns.items()}
+        num = columns["fiberId"].size
+        lines = ArcLineSet.fromColumns(
+            **columns,
+            xErr=np.full(num, 0.01),
+            yErr=np.full(num, 0.01),
+            xx=np.full(num, np.nan),
+            yy=np.full(num, np.nan),
+            xy=np.full(num, np.nan),
+            flux=np.full(num, 1000.0),
+            fluxErr=np.full(num, 1.0),
+            fluxNorm=np.full(num, np.nan),
+            flag=np.zeros(num, dtype=bool),
+            status=np.full(num, int(ReferenceLineStatus.GOOD)),
+            transition=np.full(num, "UNKNOWN"),
+            source=np.full(num, int(ReferenceLineSource.NONE)),
+        )
+        # The y distortion is substantial, and the traces are sloped
+        isTrace = lines.description == "Trace"
+        isLine = ~isTrace
+        baseY = base.findPoint(lines.fiberId[isLine], lines.wavelength[isLine])[:, 1]
+        self.assertGreater(np.max(np.abs(lines.y[isLine] - baseY)), 5.0)
+
+        config = FitDetectorMapTask.ConfigClass()
+        config.order = 1
+        config.doSlitOffsets = False
+        config.doDetectorCorrection = False
+        config.exclusionRadius = 1.0
+        config.reserveFraction = 0.0
+        task = FitDetectorMapTask(name="fitDetectorMap", config=config)
+        dataId = dict(visit=12345, arm=arm, spectrograph=1)
+        detMap = task.run(dataId, bbox, lines, base.visitInfo, base=base).detectorMap
+
+        xTrace = detMap.getXCenter(lines.fiberId[isTrace], lines.y[isTrace].astype(float))
+        # A point exactly on the boundary between the CCDs of a divided detector has no position
+        finite = np.isfinite(xTrace)
+        self.assertGreater(finite.mean(), 0.99)
+        self.assertLess(np.max(np.abs(lines.x[isTrace][finite] - xTrace[finite])), 2.0e-3)
+        points = detMap.findPoint(lines.fiberId[isLine], lines.wavelength[isLine])
+        self.assertLess(np.max(np.abs(lines.x[isLine] - points[:, 0])), 2.0e-3)
+        self.assertLess(np.max(np.abs(lines.y[isLine] - points[:, 1])), 2.0e-3)
+
     def testOutOfRange(self):
         """Test that inputs that are out-of-range produce NaNs"""
         detMap = self.makeOpticalModelDetectorMap(True)
