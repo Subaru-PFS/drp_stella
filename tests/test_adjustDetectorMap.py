@@ -89,19 +89,34 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         self.metadata = 123456
         self.darkTime = 12345.6
         self.identity = CalibIdentity("2020-01-01", 5, "x", 12345)
+        self.distorted = self.makeDistorted(1)
 
+    def makeDistorted(self, order: int) -> OpticalModelDetectorMap:
+        """Make a detectorMap with an inaccuracy to correct
+
+        Parameters
+        ----------
+        order : `int`
+            Order of the inaccuracy, which we will correct with
+            `AdjustDetectorMapTask`: 0 for an offset, 1 for linear terms too.
+
+        Returns
+        -------
+        distorted : `pfs.drp.stella.OpticalModelDetectorMap`
+            DetectorMap with the inaccuracy.
+        """
         distortionOrder = 5
         numCoeffs = PolynomialDistortion.getNumDistortionForOrder(distortionOrder)
         xDistortion = np.zeros(numCoeffs, dtype=float)
         yDistortion = np.zeros(numCoeffs, dtype=float)
 
-        # Introduce a low-order inaccuracy that we will correct with AdjustDetectorMapTask
         xDistortion[0] = 0.123
-        xDistortion[1] = -0.123
-        xDistortion[2] = 0.123
         yDistortion[0] = -0.321
-        yDistortion[1] = 0.321
-        yDistortion[2] = -0.321
+        if order >= 1:
+            xDistortion[1] = -0.123
+            xDistortion[2] = 0.123
+            yDistortion[1] = 0.321
+            yDistortion[2] = -0.321
 
         distortion = PolynomialDistortion(
             distortionOrder, Box2D(self.base.bbox), np.concatenate((xDistortion, yDistortion))
@@ -111,7 +126,7 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         metadata = lsst.daf.base.PropertyList()
         metadata.set("METADATA", self.metadata)
 
-        self.distorted = OpticalModelDetectorMap(
+        return OpticalModelDetectorMap(
             SlitModel(self.base, [distortion]),
             OpticsModel(self.base),
             DetectorModel(self.base.bbox),
@@ -150,12 +165,15 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(detMap.getVisitInfo() is not None)
         self.assertEqual(detMap.visitInfo.getDarkTime(), self.darkTime)
 
-    @methodParameters(flatFlux=(10, 200000, 1000, 1000),
-                      numLines=(50, 0, 50, 50),
-                      traceTol=(0.05, 0.005, 0.07, 0.07),
-                      badLine=(False, False, False, True),
+    @methodParameters(flatFlux=(10, 200000, 1000, 1000, 1000),
+                      numLines=(50, 0, 50, 50, 50),
+                      traceTol=(0.05, 0.005, 0.07, 0.07, 0.07),
+                      badLine=(False, False, False, True, False),
+                      order=(1, 1, 1, 1, 0),
                       )
-    def testAdjustment(self, flatFlux=1000, numLines=0, arcFlux=10000, traceTol=1.0e-2, badLine=False):
+    def testAdjustment(
+        self, flatFlux=1000, numLines=0, arcFlux=10000, traceTol=1.0e-2, badLine=False, order=1
+    ):
         """Test adjustment of a detectorMap
 
         We construct a synthetic image with both trace and lines, and check that
@@ -174,7 +192,11 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         badLine : `bool`
             Corrupt the measurements of one line, as for a misidentified line
             with high signal-to-noise? It should be rejected as a bad line.
+        order : `int`
+            Order of the inaccuracy in the detectorMap, and of the adjustment.
+            For order 0, we use the default configuration.
         """
+        self.distorted = self.makeDistorted(order)
         rng = np.random.RandomState(12345)
         pfsConfig = makeSyntheticPfsConfig(self.synthConfig, 1234567890, 12345)
         image = makeSyntheticFlat(self.synthConfig, flux=flatFlux, addNoise=True, rng=rng)
@@ -239,7 +261,11 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         logger.addHandler(handler)
 
         config = AdjustDetectorMapTask.ConfigClass()
-        config.order = 1
+        if order == 0:
+            self.assertEqual(config.order, 0)  # Default
+            self.assertEqual(config.traceIterations, 1)  # Default
+        else:
+            config.order = order
         config.badLineMinNum = self.synthConfig.numFibers
         task = AdjustDetectorMapTask(log=logger, config=config)
 

@@ -26,7 +26,15 @@ class AdjustDetectorMapConfig(FitDetectorMapConfig):
     """Configuration for AdjustDetectorMapTask"""
     def setDefaults(self):
         self.exclusionRadius = 4.0
-        self.order = 0  # System is very stable when we don't accidentally change the focus
+        # The system is very stable when we don't accidentally change the focus. Higher orders aren't safe
+        # in the b arm: the few sky lines there cover only the red end, so the wavelength scale would be
+        # extrapolated over the blue end (PIPE2D-2075).
+        self.order = 0
+        # Trace residuals depend on the row, not the wavelength, so updating the trace wavelengths and
+        # refitting gives the same result.
+        self.traceIterations = 1
+        self.soften = 0.01  # pixels
+        self.doRejectBadLines = True  # Protects against reference wavelength errors (e.g., sky lines)
         self.doDetectorCorrection = False  # The detector correction comes from the input detectorMap
 
     def validate(self):
