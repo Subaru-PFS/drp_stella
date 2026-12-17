@@ -1264,6 +1264,9 @@ class OffsetTestCase(lsst.utils.tests.TestCase):
         task = PsfMatchTask(config=self.config)
         result = task.run(self.sourceExposure, self.targetExposure, seed=1)
         self.assertEqual(result.offset, self.offset)
+        self.assertEqual((task.metadata["offsetX"], task.metadata["offsetY"]), self.offset)
+        self.assertGreater(task.metadata["offsetPeak"], 0.5)
+        self.assertLessEqual(task.metadata["offsetPeak"], 1.0)
 
         dx, dy = self.offset
         xx = np.linspace(80, 432, 4)

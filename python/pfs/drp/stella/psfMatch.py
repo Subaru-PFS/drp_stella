@@ -553,7 +553,7 @@ class PsfMatchConfig(pexConfig.Config):
     )
     maxOffsetX = pexConfig.Field(
         dtype=int,
-        default=4,
+        default=3,
         check=lambda offset: offset >= 0,
         doc="Maximum integer offset (pixels) in x (the spatial dimension) to consider when doOffset. The "
         "comb of fibers makes the correlation nearly periodic in x, so this should be small compared to "
@@ -1067,6 +1067,7 @@ class PsfMatchTask(BasePsfMatchTask):
         self.metadata["offsetX"] = result.dx
         self.metadata["offsetY"] = result.dy
         self.metadata["offsetAliasRatio"] = result.aliasRatio
+        self.metadata["offsetPeak"] = result.peak
         return result.dx, result.dy
 
     def _makeOffsetWeights(
