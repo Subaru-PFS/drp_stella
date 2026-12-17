@@ -46,7 +46,7 @@ def assertFitMetadata(testCase, task, results, lines):
         Line measurements given to the task.
     """
     metadata = task.metadata
-    for prefix in ("fit", "reserved", "final"):
+    for prefix in ("fit", "reserved", "reservedAll", "final", "finalLines", "finalTraces"):
         for suffix in FIT_STATISTICS:
             testCase.assertIn(prefix + suffix, metadata)
     testCase.assertGreaterEqual(metadata["fitNumAvailable"], metadata["fitNumLines"])
@@ -58,6 +58,15 @@ def assertFitMetadata(testCase, task, results, lines):
     # Outliers are rejected from the reserved lines' statistics
     testCase.assertEqual(metadata["reservedNumAvailable"], reserved.sum())
     testCase.assertLessEqual(metadata["reservedNumLines"], metadata["reservedNumAvailable"])
+    # ... but not from reservedAll*
+    testCase.assertGreaterEqual(metadata["reservedAllNumLines"], metadata["reservedNumLines"])
+    testCase.assertLessEqual(metadata["reservedAllNumLines"], metadata["reservedNumAvailable"])
+    # Reserved lines are never used
+    testCase.assertFalse(np.any(used & reserved))
+    # Lines and traces separately
+    testCase.assertEqual(
+        metadata["finalLinesNumLines"] + metadata["finalTracesNumLines"], metadata["finalNumLines"]
+    )
 
     # The final statistics are those returned
     testCase.assertEqual(metadata["finalChi2"], results.chi2)

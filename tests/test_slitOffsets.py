@@ -347,6 +347,68 @@ class SlitOffsetsTestCase(lsst.utils.tests.TestCase):
 
         self.checkFitOffsets(fitOffsets, atol=0.005)
 
+    def testFixedReserve(self):
+        """Every fit in FitDetectorMapTask reserves the same lines
+
+        The fit is repeated for the trace iterations and the detector
+        correction. If the reserved lines were re-drawn for each fit, a change
+        in the set of good lines between fits (e.g., a point whose model
+        position falls off the detector) would change the reserved lines, so
+        lines reserved from one fit would be used in another. We flag one more
+        point before each fit to make that happen.
+        """
+        config = FitDetectorMapTask.ConfigClass()
+        config.order = 1
+        config.doSlitOffsets = True
+        config.exclusionRadius = 1.0
+        config.traceIterations = 3
+        task = FitDetectorMapTask(name="fitDetectorMap", config=config)
+        dataId = dict(visit=12345, arm="r", spectrograph=1)
+
+        reservedList = []
+        fitDistortion = task.fitDistortion
+
+        flagged = []
+
+        def recordReserved(bbox, lines, *args, **kwargs):
+            # Flag one more point: the first good point not yet flagged
+            index = int(np.nonzero(lines.flag == 0)[0][len(flagged)])
+            flagged.append(index)
+            lines.data.loc[lines.data.index[flagged], "flag"] = True
+            result = fitDistortion(bbox, lines, *args, **kwargs)
+            reservedList.append(result.reserved.copy())
+            return result
+
+        task.fitDistortion = recordReserved
+        truth = self.makeOpticalModelDetectorMap(1, 1, self.spatialOffsets, self.spectralOffsets)
+        start = self.makeOpticalModelDetectorMap(1, 1)
+        lines = self.makeLines(truth)
+        # Add traces, so that there are trace iterations
+        rows = np.arange(10, truth.bbox.getHeight() - 10, 50, dtype=float)
+        traces = []
+        for ff in truth.fiberId:
+            xCenter = truth.getXCenter(int(ff), rows)
+            wavelength = truth.findWavelength(int(ff), rows)
+            traces += [
+                ArcLine(
+                    int(ff), float(wl), float(xx), float(yy), 0.01, np.nan, np.nan, np.nan, np.nan,
+                    1000.0, 1.0, np.nan, False, ReferenceLineStatus.GOOD, "Trace", None,
+                    ReferenceLineSource.NONE,
+                )
+                for xx, yy, wl in zip(xCenter, rows, wavelength)
+            ]
+        lines.extend(ArcLineSet.fromRows(traces))
+        task.run(dataId, start.bbox, lines, self.visitInfo, base=start)
+
+        self.assertGreater(len(reservedList), 1)
+        first = reservedList[0]
+        self.assertGreater(first.sum(), 0)
+        for reserved in reservedList[1:]:
+            # Only the flagged points may drop out of the reserved lines
+            changed = reserved != first
+            self.assertFalse(np.any(reserved & ~first))
+            self.assertTrue(np.all(np.isin(np.nonzero(changed)[0], flagged)))
+
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
     pass
