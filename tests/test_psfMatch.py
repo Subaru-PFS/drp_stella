@@ -1336,6 +1336,21 @@ class CombOffsetTestCase(lsst.utils.tests.TestCase):
     """
 
     def setUp(self):
+        self.setUpComb()
+        self.config = PsfMatchTask.ConfigClass()
+        self.config.maxOffsetX = 8  # Includes aliases at dx +/- 6
+        self.task = PsfMatchTask(config=self.config)
+
+    def setUpComb(self, pitch=6.0, offset=(2, -5)):
+        """Make the comb of fibers, and source and target images
+
+        Parameters
+        ----------
+        pitch : `float`
+            Separation of the fibers (pixels).
+        offset : `tuple` of `int`
+            Offset (x, y) of the target relative to the source (pixels).
+        """
         synth = SyntheticConfig()
         synth.width = 384
         synth.height = 256
@@ -1344,12 +1359,12 @@ class CombOffsetTestCase(lsst.utils.tests.TestCase):
         synth.gain = 1.5
         synth.readnoise = 3.0
         self.synth = synth
-        self.offset = (2, -5)
+        self.offset = offset
 
         numFibers = 55
-        centers = 12.0 + 6.0 * np.arange(numFibers)
+        centers = 12.0 + pitch * np.arange(numFibers)
         fiberId = 1 + np.arange(numFibers, dtype=np.int32)
-        centers[45:] += 12.0  # Chip gap
+        centers[45:] += 2 * pitch  # Chip gap
         fiberId[45:] += 23
         self.broken = 10
         self.missing = 20  # Not in the detectorMap
@@ -1390,10 +1405,6 @@ class CombOffsetTestCase(lsst.utils.tests.TestCase):
         self.source = makeExposure(sourceImage, borderMask, synth.gain, synth.readnoise)
         self.target = makeExposure(targetImage, borderMask, synth.gain, synth.readnoise)
         self.centers = centers
-
-        self.config = PsfMatchTask.ConfigClass()
-        self.config.maxOffsetX = 8  # Includes aliases at dx +/- 6
-        self.task = PsfMatchTask(config=self.config)
 
     def tearDown(self):
         del self.source
@@ -1440,6 +1451,29 @@ class CombOffsetTestCase(lsst.utils.tests.TestCase):
         )
         self.assertEqual((dx, dy), self.offset)
         self.assertLess(self.task.metadata["offsetAliasRatio"], 0.65)
+
+    def testPfsPitch(self):
+        """The default configuration recovers offsets with the PFS fiber pitch
+
+        The PFS fiber pitch is about 6.2 pixels, so the default x search
+        (``maxOffsetX``) is within the unambiguous range of +/- 3.1 pixels.
+        """
+        config = PsfMatchTask.ConfigClass()
+        self.assertLess(config.maxOffsetX, 6.2 / 2)
+        task = PsfMatchTask(config=config)
+        for offset in ((2, -5), (-3, 4), (3, 0), (0, 0)):
+            with self.subTest(offset=offset):
+                self.setUpComb(pitch=6.2, offset=offset)
+                bbox = self.source.getBBox()
+                result = task._measureOffset(
+                    bbox,
+                    self.source.maskedImage,
+                    self.target.maskedImage,
+                    self.detectorMap,
+                    [self.pfsConfig],
+                    None,
+                )
+                self.assertEqual(result, offset)
 
 
 def makeLinearDetectorMap(dims, centers, fiberId, dx, dy):
