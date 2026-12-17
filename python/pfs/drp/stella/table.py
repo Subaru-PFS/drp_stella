@@ -128,8 +128,16 @@ class Table:
             and memory) round trip through a fixed-width string array.
             """
             if issubclass(dtype, str) and isinstance(values, np.ndarray):
+                # Fixed-width FITS string columns are read as np.char.chararray, which can't be
+                # converted to object, so convert to a plain array first, stripping trailing whitespace
+                # (as chararray does on access).
+                if isinstance(values, np.char.chararray):
+                    values = np.char.rstrip(np.asarray(values))
+                values = np.asarray(values)
                 if values.dtype == object:
                     return values.copy()
+                if values.dtype.kind == "S":
+                    values = np.char.decode(values, "ascii")
                 if values.dtype.kind == "U":
                     return values.astype(object)
             return np.array(values, dtype=dtype)
