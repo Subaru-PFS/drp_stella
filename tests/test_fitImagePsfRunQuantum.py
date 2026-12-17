@@ -71,7 +71,11 @@ class RunQuantumTestCase(lsst.utils.tests.TestCase):
             self.assertEqual(detectorMap, "detectorMap-1")  # From the first visit
             for exp, pfsConfig in zip(exposures, pfsConfigs):
                 self.assertEqual(exp.split("-")[1], pfsConfig.split("-")[1])
-            return Struct(psf="psf", adjustedDetectorMaps=[f"adjusted-{exp}" for exp in exposures])
+            return Struct(
+                psf="psf",
+                adjustedDetectorMaps=[f"adjusted-{exp}" for exp in exposures],
+                candidates="candidates",
+            )
 
         task.run = run
         inputRefs = types.SimpleNamespace(
@@ -82,15 +86,18 @@ class RunQuantumTestCase(lsst.utils.tests.TestCase):
         outputRefs = types.SimpleNamespace(
             psf=FakeRef("psf"),
             adjustedDetectorMaps=self.makeRefs("adjusted", [1, 3, 2]),
+            candidates=FakeRef("candidates"),
         )
         task.runQuantum(self.butler, inputRefs, outputRefs)
         for vv in self.visits:
             self.assertEqual(self.butler.written[("adjusted", vv)], f"adjusted-calexp-{vv}")
+        self.assertEqual(self.butler.written[("candidates", None)], "candidates")
 
     def testQa(self):
         task = FitImagePsfQaTask(config=FitImagePsfQaTask.ConfigClass())
 
-        def run(exposures, pfsConfigs, detectorMaps, psf, arm=None):
+        def run(exposures, pfsConfigs, detectorMaps, psf, arm=None, candidates=None):
+            self.assertEqual(candidates, "candidates-None")
             for exp, pfsConfig, detMap in zip(exposures, pfsConfigs, detectorMaps):
                 self.assertEqual(exp.split("-")[1], pfsConfig.split("-")[1])
                 self.assertEqual(exp.split("-")[1], detMap.split("-")[1])
@@ -106,6 +113,7 @@ class RunQuantumTestCase(lsst.utils.tests.TestCase):
             pfsConfigs=self.makeRefs("pfsConfig", [2, 3, 1]),
             detectorMaps=self.makeRefs("detectorMap", [1, 2, 3]),
             psf=FakeRef("psf"),
+            candidates=FakeRef("candidates"),
         )
         outputRefs = types.SimpleNamespace(
             qualityPlot=FakeRef("qualityPlot"),
