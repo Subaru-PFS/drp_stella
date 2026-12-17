@@ -4,6 +4,7 @@
 #include "ndarray.h"
 #include "ndarray/eigen.h"
 
+#include "lsst/log/Log.h"
 #include "lsst/pex/exceptions.h"
 #include "lsst/afw/math/LeastSquares.h"
 
@@ -18,7 +19,14 @@ namespace math {
 
 namespace {
 
+LOG_LOGGER _log = LOG_GET("pfs.drp.stella.math.solveLeastSquares");
+
+
 /// Solve the normal equations, with no forced parameters
+///
+/// Eigenvalues below ``threshold`` times the sum of the eigenvalues are
+/// truncated (the corresponding modes are set to zero), with a warning, since
+/// this silently changes the model being fit.
 ndarray::Array<double, 1, 1> solveUnforced(
     ndarray::Array<double, 2, 2> const& fisher,
     ndarray::Array<double, 1, 1> const& rhs,
@@ -33,8 +41,19 @@ ndarray::Array<double, 1, 1> solveUnforced(
     auto lsq = lsst::afw::math::LeastSquares::fromNormalEquations(fisher, rhs);
     auto const diag = lsq.getDiagnostic(lsst::afw::math::LeastSquares::NORMAL_EIGENSYSTEM);
     double const sum = asEigenArray(diag).sum();
-    lsq.setThreshold(threshold*sum/diag[0]);
-    return ndarray::copy(lsq.getSolution());  // solution is owned by lsq
+    double const cutoff = threshold*sum;
+    lsq.setThreshold(cutoff/diag[0]);
+    auto solution = ndarray::copy(lsq.getSolution());  // solution is owned by lsq
+    std::size_t const numParams = diag.size();
+    double const smallest = diag[numParams - 1];  // eigenvalues are sorted in decreasing order
+    if (static_cast<std::size_t>(lsq.getRank()) < numParams) {
+        LOGL_WARN(_log, "Least-squares solution truncated to rank %d of %ld parameters: "
+                  "smallest eigenvalue is %g of the cutoff", lsq.getRank(), numParams, smallest/cutoff);
+    } else {
+        LOGL_DEBUG(_log, "Least-squares solution has full rank (%ld parameters): "
+                   "smallest eigenvalue is %g times the cutoff", numParams, smallest/cutoff);
+    }
+    return solution;
 }
 
 
