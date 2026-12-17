@@ -136,6 +136,35 @@ class PsfBiasTestCase(lsst.utils.tests.TestCase):
             self.assertTrue(np.all(np.isnan(xBias)))
             self.assertTrue(np.all(np.isnan(yBias)))
 
+    def testOffImage(self):
+        """A position whose PSF doesn't overlap the working image gives NaN"""
+        psf = GaussianPsf(25, 25, 1.5)
+        x = np.array([-100.0, 100.0])
+        y = np.array([100.0, 100.0])
+        xBias, yBias = calculatePeakToCentroidBias(psf, x, y)
+        self.assertTrue(np.isnan(xBias[0]))
+        self.assertTrue(np.isnan(yBias[0]))
+        self.assertTrue(np.isfinite(xBias[1]))
+        self.assertTrue(np.isfinite(yBias[1]))
+
+    def testCentroidFailure(self):
+        """A failed centroid gives NaN, rather than the peak pixel
+
+        A kernel with two well-separated spikes makes a double-peaked image
+        with a minimum at the centroid, so SdssCentroid fails and falls back
+        to the peak pixel.
+        """
+        psf = GaussianPsf(25, 25, 1.5)
+        x = np.array([100.0])
+        y = np.array([100.0])
+        separation = 3
+        array = np.zeros((2 * separation + 1, 2 * separation + 1))
+        array[separation, 0] = 1.0
+        array[separation, -1] = 1.0
+        xBias, yBias = calculatePeakToCentroidBias(psf, x, y, kernel=self.makeKernel(array))
+        self.assertTrue(np.all(np.isnan(xBias)))
+        self.assertTrue(np.all(np.isnan(yBias)))
+
     def testErrors(self):
         """Invalid kernels raise, rather than returning a bogus bias"""
         psf = GaussianPsf(25, 25, 1.5)
