@@ -379,11 +379,20 @@ def stackResiduals(
     return mean
 
 
-def compareCandidateToModel(psf, candidate, badMask: int) -> Struct | None:
+def compareCandidateToModel(
+    psf, candidate, badMask: int, numCenterIterations: int = 2, maxShift: float = 1.0
+) -> Struct | None:
     """Compare a PSF candidate's stamp with the PSF model
 
     The model is scaled to the stamp (a free amplitude) using the pixels
     that are unmasked, with positive and finite variance.
+
+    The center of the model is also fit: the candidate's position comes from
+    the line measurement (the peak of the line), but the PSF model (e.g.,
+    piff's) may be centered differently (e.g., on the centroid), and the
+    difference would inflate the chi^2 of an asymmetric PSF. The shift is
+    measured by a linear fit with the derivatives of the model with respect
+    to its center, and the model is re-evaluated at the shifted center.
 
     Parameters
     ----------
@@ -393,31 +402,75 @@ def compareCandidateToModel(psf, candidate, badMask: int) -> Struct | None:
         PSF candidate; its cached (neighbor-masked) stamp is used.
     badMask : `int`
         Bitmask of mask planes to exclude.
+    numCenterIterations : `int`, optional
+        Number of iterations of fitting the center; zero to use the
+        candidate's position.
+    maxShift : `float`, optional
+        Maximum shift of the center in each dimension (pixels).
 
     Returns
     -------
     comparison : `lsst.pipe.base.Struct` or `None`
-        ``reducedChi2`` (`float`: chi^2 per degree of freedom, with one
-        degree of freedom for the amplitude), ``chi`` (`numpy.ndarray`:
-        the residual image in units of sigma, NaN where excluded) and
-        ``numGood`` (`int`: number of pixels used); or `None` if the
-        comparison isn't possible (e.g., fewer than 10 good pixels).
+        ``reducedChi2`` (`float`: chi^2 per degree of freedom, with
+        degrees of freedom for the amplitude and the center), ``chi``
+        (`numpy.ndarray`: the residual image in units of sigma, NaN where
+        excluded), ``numGood`` (`int`: number of pixels used), and
+        ``xShift``, ``yShift`` (`float`: shift of the model center from the
+        candidate's position, pixels); or `None` if the comparison isn't
+        possible (e.g., fewer than 10 good pixels).
     """
     xCenter, yCenter = candidate.getXCenter(), candidate.getYCenter()
     try:
         stamp = candidate.getMaskedImage()  # cached at the kernelSize, already neighbor-masked
-        model = psf.computeImage(geom.Point2D(xCenter, yCenter))[stamp.getBBox()].array.astype(float)
     except Exception:
         return None
+    stampBox = stamp.getBBox()
+
+    def evaluateModel(xx: float, yy: float) -> np.ndarray:
+        """Evaluate the model on the stamp, NaN where it doesn't reach"""
+        image = psf.computeImage(geom.Point2D(xx, yy))
+        model = np.full(stamp.image.array.shape, np.nan, dtype=float)
+        overlap = image.getBBox()
+        overlap.clip(stampBox)
+        if overlap.isEmpty():
+            return model
+        model[
+            overlap.getMinY() - stampBox.getMinY():overlap.getMaxY() - stampBox.getMinY() + 1,
+            overlap.getMinX() - stampBox.getMinX():overlap.getMaxX() - stampBox.getMinX() + 1,
+        ] = image[overlap].array
+        return model
+
     image = stamp.image.array.astype(float)
     variance = stamp.variance.array.astype(float)
-    good = (
-        ((stamp.mask.array & badMask) == 0)
-        & (variance > 0)
-        & np.isfinite(variance)
-        & np.isfinite(image)
-        & np.isfinite(model)
-    )
+    usable = ((stamp.mask.array & badMask) == 0) & (variance > 0) & np.isfinite(variance) & np.isfinite(image)
+    if usable.sum() < 10:
+        return None
+
+    xShift = yShift = 0.0
+    step = 0.1  # pixels, for numerical derivatives
+    try:
+        for _ in range(numCenterIterations):
+            xx = xCenter + xShift
+            yy = yCenter + yShift
+            model = evaluateModel(xx, yy)
+            dModelDx = (evaluateModel(xx + step, yy) - evaluateModel(xx - step, yy)) / (2 * step)
+            dModelDy = (evaluateModel(xx, yy + step) - evaluateModel(xx, yy - step)) / (2 * step)
+            good = usable & np.isfinite(model) & np.isfinite(dModelDx) & np.isfinite(dModelDy)
+            if good.sum() < 10:
+                break
+            weight = 1.0 / np.sqrt(variance[good])
+            design = np.array([model[good], dModelDx[good], dModelDy[good]]).T * weight[:, np.newaxis]
+            coeffs = np.linalg.lstsq(design, image[good] * weight, rcond=None)[0]
+            if coeffs[0] <= 0:
+                break
+            # image ~ amplitude*(model + dx*dModel/dx + dy*dModel/dy)
+            xShift = float(np.clip(xShift + coeffs[1] / coeffs[0], -maxShift, maxShift))
+            yShift = float(np.clip(yShift + coeffs[2] / coeffs[0], -maxShift, maxShift))
+        model = evaluateModel(xCenter + xShift, yCenter + yShift)
+    except Exception:
+        return None
+
+    good = usable & np.isfinite(model)
     numGood = int(good.sum())
     if numGood < 10:
         return None
@@ -428,8 +481,9 @@ def compareCandidateToModel(psf, candidate, badMask: int) -> Struct | None:
     with np.errstate(invalid="ignore", divide="ignore"):
         chi = (image - amplitude * model) / np.sqrt(variance)
     chi[~good] = np.nan
-    reducedChi2 = float(np.sum(chi[good] ** 2) / max(numGood - 1, 1))
-    return Struct(reducedChi2=reducedChi2, chi=chi, numGood=numGood)
+    numParameters = 3 if numCenterIterations > 0 else 1
+    reducedChi2 = float(np.sum(chi[good] ** 2) / max(numGood - numParameters, 1))
+    return Struct(reducedChi2=reducedChi2, chi=chi, numGood=numGood, xShift=xShift, yShift=yShift)
 
 
 def candidateFlux(candidate) -> float:
