@@ -1,4 +1,5 @@
 import warnings
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -9,7 +10,7 @@ import lsst.utils.tests
 from lsst.afw.cameraGeom.testUtils import DetectorWrapper
 from lsst.pex.exceptions import LengthError
 
-from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, findSlowProtons
+from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayConnections, CosmicRayTask, findSlowProtons
 from pfs.drp.stella.cosmicray import gaussianMinimumStatistics, leaveOneOutMedian, minimumTailFactor
 from pfs.drp.stella.cosmicray import nanMedian
 from pfs.drp.stella.tests import runTests
@@ -699,6 +700,63 @@ class InconsistentExposureTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(self.task.findCosmicRays(
             exposures[0].getMaskedImage(), psf, reference.image, clean.scales[0], 1.0, clip=reference.clip
         ))
+
+
+class VisitButler:
+    """The two lookups `CosmicRayConnections.groupingAuto` makes, from a table
+
+    Parameters
+    ----------
+    visits : `dict` [`int`, `tuple`]
+        For each visit: its pfsDesignId, visit0, lamps and observation type.
+    """
+
+    def __init__(self, visits: dict[int, tuple[int, int, str, str]]):
+        self.visits = visits
+
+    def get(self, datasetType: str, instrument: str, visit: int) -> SimpleNamespace:
+        """The visit's pfsConfig: only its design and visit0"""
+        assert datasetType == "pfsConfig"
+        pfsDesignId, visit0, _, _ = self.visits[visit]
+        return SimpleNamespace(pfsDesignId=pfsDesignId, visit0=visit0)
+
+    def query_dimension_records(self, element: str, instrument: str, visit: int) -> list[SimpleNamespace]:
+        """The visit's record: only its lamps and observation type"""
+        assert element == "visit"
+        _, _, lamps, observationType = self.visits[visit]
+        return [SimpleNamespace(lamps=lamps, observation_type=observationType)]
+
+
+class GroupingAutoTestCase(lsst.utils.tests.TestCase):
+    """Which visits the 'auto' grouping puts in one CR group.
+
+    Darks taken during a night carry the loaded field's pfsConfig and no
+    lamps, as the field's science exposures do. A dark's image is no model
+    of a science exposure's, so the two must not share a group.
+    """
+
+    def setUp(self):
+        self.connections = CosmicRayConnections(config=CosmicRayConfig())
+        design, visit0 = 0x4055344DB4F47F6A, 155795
+        self.butler = VisitButler({
+            155796: (design, visit0, "", "science"),
+            155797: (design, visit0, "", "science"),
+            155798: (design, visit0, "", "dark"),
+            155799: (design, visit0, "", "dark"),
+        })
+
+    def group(self) -> dict[int, int]:
+        """Group the table's visits with the 'auto' algorithm"""
+        return self.connections.groupingAuto("PFS", list(self.butler.visits), self.butler)
+
+    def testDarksAreNotGroupedWithScience(self):
+        groups = self.group()
+        self.assertNotEqual(groups[155796], groups[155798])
+
+    def testExposuresOfOneTypeAreGrouped(self):
+        groups = self.group()
+        self.assertEqual(groups[155796], groups[155797])
+        self.assertEqual(groups[155798], groups[155799])
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

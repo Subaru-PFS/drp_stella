@@ -424,7 +424,10 @@ class CosmicRayConnections(
         """Adjust the quanta using the 'auto' grouping algorithm.
 
         We group visits by their pfsDesignId and visit0, which are stored in the
-        pfsConfig.
+        pfsConfig, and by their lamps and observation type, from the visit
+        record. Darks taken while a field's pfsConfig is loaded carry its
+        design and visit0, but must not share a group with its science
+        exposures: a dark is no model of a science image.
 
         Parameters
         ----------
@@ -443,13 +446,15 @@ class CosmicRayConnections(
         pfsConfigList = {
             visit: butler.get("pfsConfig", instrument=instrument, visit=visit) for visit in visitList
         }
-        groupMapping = {
-            visit: (
+        groupMapping: dict[int, tuple[int, int, str, str]] = {}
+        for visit, pfsConfig in pfsConfigList.items():
+            record = butler.query_dimension_records("visit", instrument=instrument, visit=visit)[0]
+            groupMapping[visit] = (
                 pfsConfig.pfsDesignId,
                 pfsConfig.visit0,
-                butler.query_dimension_records("visit", instrument=instrument, visit=visit)[0].lamps
-            ) for visit, pfsConfig in pfsConfigList.items()
-        }
+                record.lamps,
+                record.observation_type,
+            )
         groups = set(groupMapping.values())
         groupIds = dict(zip(groups, range(len(groups))))
         return {dataId: groupIds[gg] for dataId, gg in groupMapping.items()}
@@ -603,7 +608,7 @@ class CosmicRayConfig(PipelineTaskConfig, pipelineConnections=CosmicRayConnectio
         dtype=str,
         default="auto",
         allowed=dict(
-            auto="Select groupings automatically, using pfsConfig",
+            auto="Select groupings automatically, by pfsConfig, lamps and observation type",
             separate="Visits are in separate groups",
             all="Use all visits in a group",
             manual="Specify the grouping manually",
