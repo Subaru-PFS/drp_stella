@@ -102,7 +102,8 @@ class CentroidTracesTask(Task):
         PSF's asymmetry in x varies with y. If ``config.doCorrectPsf`` and a
         ``psf`` is provided, we correct the trace centroids for the difference
         (see `pfs.drp.stella.centroidBias.calculatePsfPeakOffsets`), so they
-        can be combined with line measurements.
+        can be combined with line measurements. Whether the correction was
+        applied is recorded in the task metadata as ``psfCorrected``.
 
         Parameters
         ----------
@@ -134,6 +135,8 @@ class CentroidTracesTask(Task):
 
         lines = tracesToLines(detectorMap, traces, self.config.traceSpectralError)
         self.flagBadTraces(lines, detectorMap)
+        # Record which frame the traces are in: the trace peaks are not interchangeable with the line peaks
+        self.metadata["psfCorrected"] = False
         if self.config.doCorrectPsf:
             if psf is None:
                 self.log.warning("No PSF model provided: not correcting trace centroids to the line frame")
@@ -219,8 +222,11 @@ class CentroidTracesTask(Task):
             np.min(dx),
             np.max(dx),
         )
+        self.metadata["psfCorrected"] = True
         self.metadata["psfCorrectionMedian"] = float(np.median(dx))
         self.metadata["psfCorrectionRms"] = float(np.std(dx))
+        self.metadata["psfCorrectionNumInvalid"] = int(correction.numInvalid)
+        self.metadata["psfCorrectionNumGrid"] = int(correction.dx.size)
         return correction
 
     def convolveImage(self, exposure):
