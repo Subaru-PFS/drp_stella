@@ -6,6 +6,7 @@ import lsst.afw.image.testUtils
 from pfs.datamodel import CalibIdentity
 from pfs.drp.stella.synthetic import makeSyntheticFlat, SyntheticConfig, makeSyntheticDetectorMap
 from pfs.drp.stella.buildFiberProfiles import BuildFiberProfilesTask
+from pfs.drp.stella.fiberProfile import FiberProfile
 from pfs.drp.stella.fiberProfileSet import FiberProfileSet
 from pfs.drp.stella.tests import runTests
 
@@ -104,6 +105,40 @@ class ProfileNormTestCase(lsst.utils.tests.TestCase):
         spectra = fiberProfiles.makeFiberTracesFromDetectorMap(detMap).extractSpectra(image)
         for ss in spectra:
             self.assertFloatsAlmostEqual(ss.normFlux/flux, 1.0, atol=1.0e-2)
+
+    def testMaskedSwath(self):
+        """Test making a trace from a profile with a completely masked swath
+
+        A swath can be completely masked where the detector is bad (seen for
+        n3, at the edge of the detector). It should be ignored, rather than
+        causing an exception when fitting a spline to it.
+        """
+        synthConfig = SyntheticConfig()
+        synthConfig.height = 512
+        synthConfig.width = 128
+        synthConfig.separation = 15
+        detMap = makeSyntheticDetectorMap(synthConfig)
+        fiberId = detMap.fiberId[0]
+
+        gaussian = FiberProfile.makeGaussian(1.5, synthConfig.height, 5, 5)
+        numSwaths = 4
+        rows = np.linspace(0.1, 0.9, numSwaths)*synthConfig.height
+        profiles = np.ma.masked_array(np.repeat(gaussian.profiles.data[:1], numSwaths, axis=0))
+        profiles[0] = np.ma.masked  # completely masked
+        profiles[1, :-2] = np.ma.masked  # too few good samples for a spline
+        masked = FiberProfile(gaussian.radius, gaussian.oversample, rows, profiles)
+        remaining = FiberProfile(gaussian.radius, gaussian.oversample, rows[2:], profiles[2:].data)
+
+        expected = remaining.makeFiberTraceFromDetectorMap(detMap, fiberId).trace
+        trace = masked.makeFiberTraceFromDetectorMap(detMap, fiberId).trace
+        self.assertEqual(trace.getBBox(), expected.getBBox())
+        self.assertFloatsEqual(trace.image.array, expected.image.array)
+        self.assertGreater(trace.image.array[0].sum(), 0.0)  # rows of the masked swaths have a profile
+
+        profiles[:] = np.ma.masked
+        allMasked = FiberProfile(gaussian.radius, gaussian.oversample, rows, profiles)
+        with self.assertRaises(RuntimeError):
+            allMasked.makeFiberTraceFromDetectorMap(detMap, fiberId)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

@@ -338,6 +338,10 @@ class FiberProfile:
         """Make a FiberTrace object
 
         Helper function for makeFiberTrace/makeFiberTraceFromDetectorMap to get the numpy types right
+
+        Swaths with too few good samples to interpolate (e.g., where the
+        detector is masked) are dropped: their rows use the nearest swath
+        that remains.
         """
         if isinstance(self.profiles, np.ma.masked_array):
             data = self.profiles.data
@@ -346,7 +350,17 @@ class FiberProfile:
             good = np.ones_like(self.profiles, dtype=bool)
             data = self.profiles
 
-        return FiberTrace.fromProfile(fiberId, dimensions, self.radius, self.oversample, self.rows,
+        minGood = 3  # FiberTrace.fromProfile fits a spline to the good samples of each swath
+        use = good.sum(axis=1) >= minGood
+        if not np.any(use):
+            raise RuntimeError(f"No swath of the profile for fiberId={fiberId} has {minGood} good samples")
+        rows = self.rows
+        if not np.all(use):
+            rows = np.ascontiguousarray(np.asarray(rows, dtype=float)[use])
+            data = np.ascontiguousarray(data[use])
+            good = np.ascontiguousarray(good[use])
+
+        return FiberTrace.fromProfile(fiberId, dimensions, self.radius, self.oversample, rows,
                                       data, good, positions, self.norm)
 
     def makeFiberTraceFromDetectorMap(self, detectorMap, fiberId):
