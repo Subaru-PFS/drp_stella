@@ -1,6 +1,7 @@
 import logging
+from typing import Iterable, List
 
-__all__ = ("getLogger",)
+__all__ = ("getLogger", "formatFiberIds")
 
 
 class _ConsoleHandler(logging.StreamHandler):
@@ -44,3 +45,12 @@ def getLogger(name, level=logging.INFO):
     consoleHandler.setFormatter(formatter)
     logger.addHandler(consoleHandler)
     return logger
+
+
+def formatFiberIds(fiberIds: Iterable[int]) -> List[int]:
+    """Return sorted fiber identifiers as python `int`, for logging
+
+    Fiber identifiers from numpy arrays are numpy integers, which are printed
+    as, e.g., ``np.int32(651)`` in a list.
+    """
+    return sorted(int(ff) for ff in fiberIds)

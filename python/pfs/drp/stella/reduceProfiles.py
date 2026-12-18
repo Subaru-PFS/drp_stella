@@ -18,6 +18,7 @@ from pfs.datamodel import FiberStatus, TargetType, CalibIdentity, PfsConfig
 from .buildFiberProfiles import BuildFiberProfilesTask
 from .calibs import setCalibHeader
 from .images import getIndices
+from .utils.logging import formatFiberIds
 from . import DetectorMap
 from .pipelines.measureCentroids import (
     MeasureDetectorMapTask, MeasureDetectorMapConfig, MeasureDetectorMapConnections
@@ -360,7 +361,9 @@ class ReduceProfilesTask(PipelineTask):
         # consider their illuminated neighbors too close to another fiber.
         unlit = self.findUnlitFibers(brightFlux) & fibers
         if unlit:
-            self.log.warning("Fibers not illuminated in the bright exposures; not fitting: %s", sorted(unlit))
+            self.log.warning(
+                "Fibers not illuminated in the bright exposures; not fitting: %s", formatFiberIds(unlit)
+            )
             fibers.difference_update(unlit)
 
         fiberId = np.array(list(sorted(fibers)))

@@ -23,6 +23,7 @@ from .scatteredLight import ScatteredLightTask
 
 import lsstDebug
 from pfs.drp.stella.utils.psf import fwhmToSigma
+from pfs.drp.stella.utils.logging import formatFiberIds
 
 __all__ = ("BuildFiberProfilesConfig", "BuildFiberProfilesTask")
 
@@ -851,7 +852,7 @@ class BuildFiberProfilesTask(Task):
             indices = pfsConfig.selectByFiberStatus(FiberStatus.GOOD, detectorMap.fiberId)
             notFound = set(detectorMap.fiberId[indices]) - set(used.keys())
             if notFound:
-                self.log.warn("Failed to identify %d fiberIds: %s", len(notFound), sorted(notFound))
+                self.log.warn("Failed to identify %d fiberIds: %s", len(notFound), formatFiberIds(notFound))
 
         if self.debugInfo.identifyFibers:
             display = Display(frame=1)

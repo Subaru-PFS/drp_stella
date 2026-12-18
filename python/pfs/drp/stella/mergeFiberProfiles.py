@@ -14,6 +14,7 @@ from lsst.pipe.base.connections import InputQuantizedConnection, OutputQuantized
 from pfs.datamodel import TargetType, PfsConfig
 from .fiberProfileSet import FiberProfileSet
 from .reduceProfiles import getIlluminatedFibers
+from .utils.logging import formatFiberIds
 
 
 def lookupProfilesPfsConfig(
@@ -227,9 +228,9 @@ class MergeFiberProfilesTask(PipelineTask):
         anyBad = set().union(*bad)
         nearBad = set(ff + delta for ff in anyBad for delta in deltas) - anyBad
 
-        self.log.info("%d fibers alwaysBad: %s", len(alwaysBad), sorted(alwaysBad))
-        self.log.info("%d fibers tooCloseNormal: %s", len(tooCloseNormal), sorted(tooCloseNormal))
-        self.log.info("%d fibers near bad fibers: %s", len(nearBad), sorted(nearBad))
+        self.log.info("%d fibers alwaysBad: %s", len(alwaysBad), formatFiberIds(alwaysBad))
+        self.log.info("%d fibers tooCloseNormal: %s", len(tooCloseNormal), formatFiberIds(tooCloseNormal))
+        self.log.info("%d fibers near bad fibers: %s", len(nearBad), formatFiberIds(nearBad))
 
         good = set()  # Fibers for which we expect we have good profile measurements
         for ii, (pp, bb) in enumerate(zip(profiles, badWhenWanted)):
@@ -237,9 +238,9 @@ class MergeFiberProfilesTask(PipelineTask):
             for ff in pp:
                 if ff not in bb and ff not in tooCloseNormal:
                     thisGood.add(ff)
-            self.log.info("%d good fibers in set %d: %s", len(thisGood), ii, sorted(thisGood))
+            self.log.info("%d good fibers in set %d: %s", len(thisGood), ii, formatFiberIds(thisGood))
             good |= thisGood
-        self.log.info("%d good fibers: %s", len(good), sorted(good))
+        self.log.info("%d good fibers: %s", len(good), formatFiberIds(good))
 
         bad = alwaysBad | tooCloseNormal
 
@@ -272,7 +273,7 @@ class MergeFiberProfilesTask(PipelineTask):
 
         # Replace bad fibers with nearest good fibers
         bad |= set(badFibers) | missing
-        self.log.info("Replacing %d bad and missing fibers: %s", len(bad), sorted(bad))
+        self.log.info("Replacing %d bad and missing fibers: %s", len(bad), formatFiberIds(bad))
         merged.replaceFibers(bad, self.config.replaceNearest, excludeDonors=nearBad)
 
         # Propagate metadata
