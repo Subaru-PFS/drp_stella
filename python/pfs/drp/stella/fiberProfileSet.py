@@ -1,3 +1,4 @@
+import logging
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
 import numpy as np
@@ -14,6 +15,8 @@ if TYPE_CHECKING:
     import matplotlib
 
 __all__ = ("FiberProfileSet",)
+
+log = logging.getLogger(__name__)
 
 
 class FiberProfileSet:
@@ -103,6 +106,7 @@ class FiberProfileSet:
         maskPlanes: Optional[Iterable[str]] = None,
         visitInfo: Optional[VisitInfo] = None,
         metadata: Optional[PropertyList] = None,
+        minGoodFrac: float = 0.0,
     ) -> "FiberProfileSet":
         """Construct a `FiberProfileSet` from measuring images
 
@@ -144,6 +148,10 @@ class FiberProfileSet:
             Parameters characterising the visit.
         metadata : `lsst.daf.base.PropertyList`, optional
             Keyword-value metadata, used for the header.
+        minGoodFrac : `float`, optional
+            Minimum fraction of a fiber's pixels in a swath (summed over the
+            images) that must be usable for the profile of that swath to be
+            kept. The profile of a swath with fewer is masked.
 
         Returns
         -------
@@ -188,14 +196,42 @@ class FiberProfileSet:
         numSwaths = max(4, int(np.ceil(2*height/swathSize)))
         bounds = np.linspace(0, height - 1, numSwaths, dtype=int)
 
+        # Cumulative counts over rows of the usable and total pixels for each fiber, for the coverage
+        numUsable, numTotal = cls._countUsablePixels(imageList, centerList, radius, badBitmask)
+        numUsable = np.concatenate((np.zeros((numFibers, 1)), np.cumsum(numUsable, axis=1)), axis=1)
+        numTotal = np.concatenate((np.zeros((numFibers, 1)), np.cumsum(numTotal, axis=1)), axis=1)
+
         profileList = defaultdict(list)  # List of profiles as a function of fiberId
         yProfile = []  # List of mean row
+        numDiscarded = 0  # Number of fiber swath profiles discarded for too few usable pixels
         for yMin, yMax in zip(bounds[:-2], bounds[2:]):
             profiles, masks = fitSwathProfiles(imageList, centerList, normList, fiberId.astype(np.int32),
                                                yMin, yMax, badBitmask, oversample, radius, rejIter, rejThresh,
                                                matrixTol)
             yProfile.append(0.5*(yMin + yMax))  # XXX this doesn't account for masked rows
-            for ff, pp, mm in zip(fiberId, profiles, masks):
+
+            # A swath in which few of a fiber's pixels are usable (e.g., where the detector is mostly masked)
+            # has a profile fitted from a handful of pixels, which can be arbitrarily bad. Leave it empty,
+            # so it isn't used in the interpolation between swaths or the replacement of other fibers.
+            usable = numUsable[:, yMax] - numUsable[:, yMin]
+            total = numTotal[:, yMax] - numTotal[:, yMin]
+            with np.errstate(invalid="ignore", divide="ignore"):
+                coverage = np.where(total > 0, usable/total, 0.0)
+            empty = coverage < minGoodFrac
+            if np.any(empty):
+                log.debug(
+                    "Rows %d-%d: discarding profiles of %d fibers with too few usable pixels: %s",
+                    yMin,
+                    yMax,
+                    empty.sum(),
+                    fiberId[empty],
+                )
+                numDiscarded += empty.sum()
+
+            for ff, pp, mm, ee in zip(fiberId, profiles, masks, empty):
+                if ee:
+                    pp[:] = np.nan
+                    mm[:] = True
                 pp = np.ma.MaskedArray(pp, mm)
                 # Normalise by the integral over the whole profile, interpolating over masked nodes.
                 # Summing only the unmasked nodes would underestimate the integral when there are gaps
@@ -208,9 +244,74 @@ class FiberProfileSet:
                     norm = np.nan
                 profileList[ff].append(pp/norm*oversample)
 
+        if numDiscarded > 0:
+            log.info(
+                "Discarded %d of %d fiber swath profiles with fewer than %.0f%% of pixels usable",
+                numDiscarded,
+                numFibers*len(yProfile),
+                100*minGoodFrac,
+            )
+
         return cls({ff: FiberProfile(radius, oversample, np.array(yProfile),
                                      np.ma.masked_array(profileList[ff])) for
                     ff in fiberId}, identity, visitInfo, metadata)
+
+    @staticmethod
+    def _countUsablePixels(
+        imageList: Iterable[MaskedImageF],
+        centerList: Iterable[np.ndarray],
+        radius: int,
+        badBitmask: int,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Count the pixels in each row that contribute to each fiber's profile
+
+        The pixels are those that ``fitSwathProfiles`` considers for the
+        fiber: within ``radius + 1`` of the center.
+
+        Parameters
+        ----------
+        imageList : iterable of `lsst.afw.image.MaskedImageF`
+            Images from which the profiles are measured.
+        centerList : iterable of `numpy.ndarray` of `float`, shape ``(Nfibers, Nrows)``
+            Center of the trace as a function of row for each fiber in each
+            image.
+        radius : `int`
+            Distance either side of the center the profile is measured for.
+        badBitmask : `int`
+            Bitmask for pixels to ignore.
+
+        Returns
+        -------
+        numUsable : `numpy.ndarray` of `int`, shape ``(Nfibers, Nrows)``
+            Number of usable pixels (not masked, with finite value and
+            variance) for each fiber and row, summed over the images.
+        numTotal : `numpy.ndarray` of `int`, shape ``(Nfibers, Nrows)``
+            Number of pixels on the image for each fiber and row, summed over
+            the images.
+        """
+        numUsable = None
+        numTotal = None
+        for image, centers in zip(imageList, centerList):
+            width = image.getWidth()
+            good = (image.mask.array & badBitmask) == 0
+            good &= np.isfinite(image.image.array) & np.isfinite(image.variance.array)
+            cumulative = np.zeros((good.shape[0], width + 1), dtype=int)
+            np.cumsum(good, axis=1, out=cumulative[:, 1:])
+
+            # Same bounds as fitSwathProfiles; non-finite centers have no pixels
+            with np.errstate(invalid="ignore"):
+                lower = np.clip(np.ceil(centers - radius - 1), 0, width)
+                upper = np.clip(np.floor(centers + radius + 1) + 1, 0, width)
+            isFinite = np.isfinite(centers)
+            lower = np.where(isFinite, lower, 0).astype(int)
+            upper = np.where(isFinite, np.maximum(upper, lower), 0).astype(int)
+
+            rows = np.arange(centers.shape[1])[np.newaxis, :]
+            usable = cumulative[rows, upper] - cumulative[rows, lower]
+            total = upper - lower
+            numUsable = usable if numUsable is None else numUsable + usable
+            numTotal = total if numTotal is None else numTotal + total
+        return numUsable, numTotal
 
     @property
     def fiberId(self):

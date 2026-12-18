@@ -50,6 +50,11 @@ class BuildFiberProfilesConfig(Config):
     profileRejIter = Field(dtype=int, default=1, doc="Rejection iterations for profile")
     profileRejThresh = Field(dtype=float, default=3.0, doc="Rejection threshold (sigma) for profile")
     profileTol = Field(dtype=float, default=1.0e-4, doc="Tolerance for matrix inversion when fitting profile")
+    profileMinGoodFrac = Field(
+        dtype=float,
+        default=0.5,
+        doc="Minimum fraction of a fiber's pixels in a swath that must be usable to keep the profile",
+    )
     extractFwhm = Field(dtype=float, default=1.5, doc="FWHM for spectral extraction")
     extractIter = Field(dtype=int, default=3, doc="Number of iterations for spectral extraction loop")
     minFracMask = Field(dtype=float, default=0.1, doc="Minimum pixel fraction of profile to accumulate mask")
@@ -277,6 +282,7 @@ class BuildFiberProfilesTask(Task):
             self.config.mask,
             exposureList[0].getInfo().getVisitInfo(),
             exposureList[0].getMetadata(),
+            self.config.profileMinGoodFrac,
         )
 
         replaceBadFibers(fiberId, profiles, normList)
@@ -340,6 +346,7 @@ class BuildFiberProfilesTask(Task):
                 self.config.mask,
                 exposureList[0].getInfo().getVisitInfo(),
                 exposureList[0].getMetadata(),
+                self.config.profileMinGoodFrac,
             )
 
             replaceBadFibers(fiberId, profiles, normList)

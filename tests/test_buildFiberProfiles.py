@@ -14,7 +14,7 @@ import lsst.afw.image.testUtils  # noqa E402: import after code
 from pfs.datamodel import CalibIdentity  # noqa E402: import after code
 from pfs.drp.stella.synthetic import makeSpectrumImage, SyntheticConfig  # noqa E402: import after code
 from pfs.drp.stella.synthetic import makeSyntheticDetectorMap, makeSyntheticPfsConfig  # noqa E402
-from pfs.drp.stella.synthetic import addNoiseToImage  # noqa E402
+from pfs.drp.stella.synthetic import addNoiseToImage, makeSyntheticFlat  # noqa E402
 from pfs.drp.stella.buildFiberProfiles import BuildFiberProfilesTask  # noqa E402: import after code
 from pfs.drp.stella.fiberProfileSet import FiberProfileSet  # noqa E402: import after code
 from pfs.drp.stella.images import getIndices  # noqa E402: import after code
@@ -684,6 +684,157 @@ class FitSwathProfilesTestCase(lsst.utils.tests.TestCase):
             for swath in prof.profiles:
                 self.assertFloatsAlmostEqual(swath.data[onPixel]/swath.data[onPixel].sum(), expect,
                                              atol=1.0e-4)
+
+
+class SparseSwathTestCase(lsst.utils.tests.TestCase):
+    """Test profiles of swaths in which few of a fiber's pixels are usable
+
+    This models PIPE2D-2046: a mostly-masked patch at the edge of the
+    detector leaves a few scattered (and unreliable) pixels unmasked, from
+    which the profile was fit.
+    """
+    def setUp(self):
+        self.rng = np.random.RandomState(12345)
+        self.synth = SyntheticConfig()
+        self.synth.height = 1024
+        self.synth.width = 128
+        self.synth.separation = 12.0
+        self.synth.fwhm = 3.0
+        self.synth.slope = 0.01
+        self.flux = 1.0e4
+        self.radius = 5
+        self.oversample = 10
+        self.swathSize = 200
+        self.patchRows = (300, 700)
+        self.patchCols = 50  # Columns < patchCols are in the patch
+        self.patchGoodFrac = 0.03  # Fraction of pixels in the patch that are unmasked
+        self.patchBias = 1.4  # Factor by which unmasked pixels in the patch are wrong
+
+        self.detMap = makeSyntheticDetectorMap(self.synth)
+        self.fiberId = self.detMap.fiberId
+        rows = np.arange(self.synth.height, dtype=float)
+        self.centers = np.array([self.detMap.getXCenter(ff, rows) for ff in self.fiberId])
+        self.norm = np.full_like(self.centers, self.flux, dtype=np.float32)
+        self.identity = CalibIdentity("2020-01-01", 5, "x", 12345)
+
+        self.clean = makeSyntheticFlat(self.synth, flux=self.flux, addNoise=False, rng=self.rng)
+        self.clean = lsst.afw.image.makeMaskedImage(self.clean)
+        self.clean.mask.array[:] = 0
+        self.clean.variance.array[:] = self.synth.readnoise**2 + self.clean.image.array
+
+        self.image = self.clean.clone()
+        bad = self.image.mask.getPlaneBitMask("BAD")
+        yMin, yMax = self.patchRows
+        patch = (slice(yMin, yMax), slice(0, self.patchCols))
+        isGood = self.rng.uniform(size=(yMax - yMin, self.patchCols)) < self.patchGoodFrac
+        self.image.image.array[patch] = np.where(
+            isGood, self.image.image.array[patch]*self.patchBias, np.nan
+        )
+        self.image.mask.array[patch] = np.where(isGood, 0, bad)
+
+    def makeProfiles(self, minGoodFrac):
+        """Make profiles from the image with the patch"""
+        return FiberProfileSet.fromImages(
+            self.identity,
+            [self.image],
+            self.fiberId,
+            [self.centers],
+            [self.norm],
+            self.radius,
+            self.oversample,
+            self.swathSize,
+            maskPlanes=["BAD"],
+            minGoodFrac=minGoodFrac,
+        )
+
+    def testCountUsablePixels(self):
+        """Test that we count the pixels as fitSwathProfiles uses them"""
+        image = self.image.clone()
+        image.variance.array[10, 60] = np.nan  # Non-finite variance isn't usable
+        centers = self.centers.copy()
+        centers[0, :] -= 6.0  # Partly off the image
+        centers[1, 5] = np.nan
+        badBitmask = image.mask.getPlaneBitMask("BAD")
+        numUsable, numTotal = FiberProfileSet._countUsablePixels([image, image], [centers, centers],
+                                                                 self.radius, badBitmask)
+
+        good = ((image.mask.array & badBitmask) == 0)
+        good &= np.isfinite(image.image.array) & np.isfinite(image.variance.array)
+        width = image.getWidth()
+        for ii in range(len(self.fiberId)):
+            for yy in range(0, self.synth.height, 7):
+                center = centers[ii, yy]
+                if not np.isfinite(center):
+                    self.assertEqual(numUsable[ii, yy], 0)
+                    self.assertEqual(numTotal[ii, yy], 0)
+                    continue
+                lower = max(0, int(np.ceil(center - self.radius - 1)))
+                upper = min(width, int(np.floor(center + self.radius + 1)) + 1)
+                self.assertEqual(numTotal[ii, yy], 2*(upper - lower))
+                self.assertEqual(numUsable[ii, yy], 2*good[yy, lower:upper].sum())
+
+    def testSparseSwath(self):
+        """Test that swaths with few usable pixels are masked
+
+        Without masking, the profiles of those swaths are fit from a handful of
+        unreliable pixels, and spoil the extraction of rows outside the patch.
+        """
+        inPatch = self.centers[:, self.synth.height//2] < self.patchCols - self.radius - 1
+        outPatch = self.centers[:, self.synth.height//2] > self.patchCols + self.radius + 1
+        self.assertGreater(inPatch.sum(), 0)
+        self.assertGreater(outPatch.sum(), 0)
+
+        old = self.makeProfiles(0.0)
+        new = self.makeProfiles(0.5)
+
+        rows = new[self.fiberId[0]].rows
+        yMin, yMax = self.patchRows
+        swathHalf = rows[1] - rows[0]  # Swaths are interleaved by half
+        isCovered = (rows - swathHalf >= yMin) & (rows + swathHalf <= yMax)  # Entirely in the patch
+        isClear = (rows + swathHalf <= yMin) | (rows - swathHalf >= yMax)  # Entirely outside the patch
+        self.assertGreater(isCovered.sum(), 0)
+
+        for ff in self.fiberId[inPatch]:
+            # Without the fix, these swaths are fit: there's a profile
+            self.assertFalse(np.all(np.ma.getmaskarray(old[ff].profiles[isCovered])))
+            mask = np.ma.getmaskarray(new[ff].profiles)
+            self.assertTrue(np.all(mask[isCovered]))
+            self.assertTrue(np.all(np.isnan(new[ff].profiles.data[isCovered])))
+            self.assertFalse(np.any(mask[isClear]))
+        for ff in self.fiberId[outPatch]:
+            self.assertFalse(np.any(np.ma.getmaskarray(new[ff].profiles)))
+            self.assertFloatsEqual(new[ff].profiles.data, old[ff].profiles.data)
+
+        # Extraction of the rows outside the patch is good with the fix, and bad without
+        def getFluxError(profiles):
+            spectra = profiles.makeFiberTracesFromDetectorMap(self.detMap).extractSpectra(self.clean)
+            select = np.ones(self.synth.height, dtype=bool)
+            select[yMin:yMax] = False
+            error = {ss.fiberId: np.max(np.abs(ss.flux[select]/self.flux - 1)) for ss in spectra}
+            return np.array([error[ff] for ff in self.fiberId])
+
+        oldError = getFluxError(old)
+        newError = getFluxError(new)
+        self.assertGreater(np.max(oldError[inPatch]), 0.05)
+        self.assertLess(np.max(newError), 0.01)
+
+    def testBuild(self):
+        """Test that the full build copes with masked swaths"""
+        config = BuildFiberProfilesTask.ConfigClass()
+        config.doBlindFind = False
+        config.pruneMinLength = self.synth.height//2
+        config.profileSwath = self.swathSize
+        config.mask = ["BAD"]
+        config.doScatteredLight = False
+        task = BuildFiberProfilesTask(name="buildFiberProfiles", config=config)
+        exposure = lsst.afw.image.makeExposure(self.image)
+        with self.assertLogs("pfs.drp.stella.fiberProfileSet", level="INFO") as logs:
+            profiles = task.runMultiple([exposure], self.identity, [self.detMap]).profiles
+        self.assertTrue(any("Discarded" in msg for msg in logs.output))
+        self.assertEqual(set(profiles.fiberId), set(self.fiberId))
+        spectra = profiles.makeFiberTracesFromDetectorMap(self.detMap).extractSpectra(self.clean)
+        for ss in spectra:
+            self.assertTrue(np.all(np.isfinite(ss.flux)))
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
