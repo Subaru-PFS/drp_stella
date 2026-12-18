@@ -16,10 +16,12 @@ from lsst.obs.pfs.utils import getLamps
 
 from pfs.datamodel import TargetType
 from pfs.datamodel.masks import MaskHelper
+from pfs.datamodel.normCorrections import HEADER_PREFIX as NORM_CORRECTION_PREFIX
+from pfs.datamodel.normCorrections import ARM_SLOTS, NORM_CORRECTION_COLUMNS
 from pfs.datamodel.utils import createHash
 from pfs.drp.stella.gen3 import DatasetRefList, zipDatasetRefs
 from pfs.drp.stella.selectFibers import SelectFibersTask
-from .combineSpectra import combineSpectraSets
+from .combineSpectra import calculateInputFractions, combineSpectraSets
 from .datamodel import PfsConfig, PfsArm, PfsMerged
 from pfs.datamodel import Identity
 from .fitFocalPlane import FitBlockedOversampledSplineTask
@@ -247,6 +249,7 @@ class MergeArmsTask(PipelineTask):
         spectrographs = [self.mergeSpectra(ss, wavelength, sc) for ss, sc in zip(spectra, scales)]
         metadata = allSpectra[0].metadata.copy()
         metadata.update(getPfsVersions())
+        metadata.update(self.getNormCorrectionMetadata(allSpectra))
         # Merge across spectrographs
         merged = PfsMerged.fromMerge([sp.pfsMerged for sp in spectrographs], metadata=metadata)
 
@@ -452,6 +455,9 @@ class MergeArmsTask(PipelineTask):
         notes = PfsMerged.NotesClass.empty(len(archetype))
         for name in self.config.notesCopyFirst:
             getattr(notes, name)[:] = getattr(archetype.notes, name)
+        for ss in spectraList:  # The norm corrections depend on the arm
+            for name in NORM_CORRECTION_COLUMNS:
+                getattr(notes, f"{name}_{ss.identity.arm}")[:] = getattr(ss.notes, name)
 
         fiberProfilesHashes = {
             (ss.identity.spectrograph, ss.identity.arm): ss.metadata["PFS.HASH.FIBERPROFILES"]
@@ -459,10 +465,48 @@ class MergeArmsTask(PipelineTask):
         }  # Hashes, indexed by spectrograph,arm to define the order
         metadata["PFS.HASH.FIBERPROFILES"] = createHash(fiberProfilesHashes.values())  # Hash of hashes
 
+        # Record which arms each pixel came from, so the norm corrections can be removed (NormCorrections)
+        fractions = calculateInputFractions(combination.weights)
+        armCoord = sum(ff*ARM_SLOTS[ss.identity.arm] for ff, ss in zip(fractions, spectraList))
+        armCoord[sum(fractions) == 0] = np.nan
+
         pfsMerged = PfsMerged(identity, fiberId, combination.wavelength, combination.flux, combination.mask,
                               combination.sky, combination.norm, combination.covar, flags, metadata,
-                              notes)
+                              notes, armCoord=armCoord)
         return Struct(pfsMerged=pfsMerged, weights=combination.weights)
+
+    def getNormCorrectionMetadata(self, spectraList):
+        """Return the header keywords describing each arm's norm corrections
+
+        The keywords (``PFS.NORMCORR.*``;  see `pfs.datamodel.NormCorrections`)
+        are recorded with the arm appended (e.g. ``PFS.NORMCORR.VERSION.R``).
+
+        Parameters
+        ----------
+        spectraList : iterable of `pfs.datamodel.PfsArm`
+            Spectra from all arms and spectrographs.
+
+        Returns
+        -------
+        metadata : `dict` (`str`: POD)
+            Keywords for each arm.
+
+        Raises
+        ------
+        RuntimeError
+            If the spectrographs disagree about an arm's keywords.
+        """
+        metadata = {}
+        for ss in spectraList:
+            arm = ss.identity.arm
+            for key, value in ss.metadata.items():
+                if not key.startswith(NORM_CORRECTION_PREFIX + "."):
+                    continue
+                armKey = f"{key}.{arm.upper()}"
+                if armKey in metadata and metadata[armKey] != value:
+                    raise RuntimeError(f"Inconsistent {key} for arm {arm}: {metadata[armKey]} vs {value}")
+                metadata[armKey] = value
+        return metadata
 
     def mergeLsfs(self, lsfList, spectraList, wavelength: np.ndarray, weights: Struct):
         """Merge LSFs for different arms within a spectrograph

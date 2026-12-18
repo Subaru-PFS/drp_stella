@@ -5,7 +5,8 @@ import numpy as np
 from lsst.pipe.base import Struct
 from pfs.datamodel import PfsFiberArraySet, MaskHelper
 
-__all__ = ("combineSpectraSets", "calculateCombineWeights", "calculateCoaddWeights", "accumulateWeighted")
+__all__ = ("combineSpectraSets", "calculateCombineWeights", "calculateInputFractions",
+           "calculateCoaddWeights", "accumulateWeighted")
 
 
 def accumulateWeighted(
@@ -174,6 +175,29 @@ def calculateCombineWeights(
 
     return Struct(weights=weights, variances=variances, selects=selects, sumWeights=sumWeights,
                   calculate=useGood | useSuspect | useBad, mask=mask)
+
+
+def calculateInputFractions(weights: Struct) -> List[np.ndarray]:
+    """The share of each input in each pixel of a combination
+
+    Parameters
+    ----------
+    weights : `lsst.pipe.base.Struct`
+        The weights of the combination (from `calculateCombineWeights`).
+
+    Returns
+    -------
+    fractions : `list` of `numpy.ndarray` of `float`
+        Each input's weight as a fraction of the total, for each pixel: zero
+        where the input wasn't used, and the fractions of the inputs sum to
+        unity in each pixel that was calculated (they're zero elsewhere).
+    """
+    fractions = []
+    for weight, select in zip(weights.weights, weights.selects):
+        with np.errstate(invalid="ignore", divide="ignore"):
+            fraction = weight/weights.sumWeights
+        fractions.append(np.where(select & weights.calculate & (weights.sumWeights > 0), fraction, 0.0))
+    return fractions
 
 
 def combineSpectraSets(

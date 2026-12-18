@@ -121,6 +121,28 @@ class RemovePfiCorrectionTestCase(lsst.utils.tests.TestCase):
         self.assertFalse(np.any(removeBlackSpotCorrection(self.pfsArm)))
         self.assertFloatsAlmostEqual(self.pfsArm.norm[1:], norm[1:], rtol=rtol)
 
+    def testRemoveVersion1(self):
+        """Version 1 norm corrections:  the theta/phi terms are the PFI correction"""
+        norm = self.pfsArm.norm.copy()
+        corrections = self.pfsArm.normCorrections
+        corrections.version = 1
+        factors = {name: 1 + self.rng.normal(0, 0.01, size=self.numFibers) for name in corrections.names}
+        for name, factor in factors.items():
+            corrections.apply(name, factor, source=f"calib-{name}")
+        corrections.validate()
+
+        rtol = 1.0e-6  # the notes are float32
+        removed = removePfiCorrection(self.pfsArm)
+        self.assertTrue(np.all(removed))
+        self.assertFloatsAlmostEqual(self.pfsArm.norm, norm*factors["blackSpot"][:, None], rtol=rtol)
+        self.assertTrue(np.all(np.isnan(self.pfsArm.notes.corrThetaPhi)))
+        corrections.validate()
+
+        removed = removeBlackSpotCorrection(self.pfsArm)
+        self.assertTrue(np.all(removed))
+        self.assertFloatsAlmostEqual(self.pfsArm.norm, norm, rtol=rtol)
+        self.assertTrue(np.all(np.isnan(self.pfsArm.notes.pfiCorrection)))
+
     def testConfig(self):
         """The default is to remove the corrections"""
         config = MeasureSkyNormsTask.ConfigClass()
