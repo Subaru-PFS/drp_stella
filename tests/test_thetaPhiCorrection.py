@@ -8,6 +8,7 @@ import lsst.utils.tests
 from pfs.datamodel import Identity, MaskHelper
 from pfs.datamodel.pfsConfig import CobraCommand, FiberStatus, PfsConfig, TargetType
 from pfs.datamodel.pfsThetaPhiFine import PfsThetaPhiFine
+from pfs.datamodel.pfsThetaPhiHome import PfsThetaPhiHome
 from pfs.datamodel.pfsThetaPhiModel import PfsThetaPhiModel, makeThetaPhiBasis
 from pfs.drp.stella.datamodel.drp import PfsArm
 from pfs.drp.stella.PfiCorrection import PfiCorrectionTask
@@ -65,9 +66,12 @@ class ThetaPhiCorrectionTestCase(lsst.utils.tests.TestCase):
         self.model = PfsThetaPhiModel(
             self.fiberId, basis, self.rng.normal(0, 0.005, size=(num, len(basis))), self.homeTheta,
             np.zeros(num), np.zeros(num, dtype=int), np.full(num, 300), np.zeros(num), np.full(num, 180.0),
-            np.ones(num), np.full(num, 0.002), np.zeros(num), ["Run 30 (2026-09)"], ["2026-09-01"],
-            self.rng.normal(0, 0.006, size=(num, 1)), dict(r=0.93, b=0.95), {},
+            np.ones(num), np.full(num, 0.002), np.zeros(num), dict(r=0.93, b=0.95), {},
             dict(ORDER=3, PURE_HARMONICS=2),
+        )
+        self.home = PfsThetaPhiHome(
+            self.fiberId, self.rng.normal(0, 0.006, size=num), np.full(num, 6), "Run 30 (2026-09)",
+            self.model.modelId,
         )
         numPoints = np.full(num, 20)
         total = numPoints.sum()
@@ -87,9 +91,9 @@ class ThetaPhiCorrectionTestCase(lsst.utils.tests.TestCase):
     def testCorrection(self):
         """The factors, and their application and recording by PfiCorrectionTask"""
         task = ThetaPhiCorrectionTask()
-        result = task.run(self.pfsArm, self.pfsConfig, self.model, self.fine, "r", "2026-11-19")
+        result = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, self.fine, "r")
         isHome = result.isCobraHome
-        smooth = self.model.getCorrection(self.fiberId, self.theta, self.phi, "r", "2026-11-19", isHome)
+        smooth = self.model.getCorrection(self.fiberId, self.theta, self.phi, "r", isHome, self.home)
         fine = self.fine.getCorrection(self.fiberId, self.theta, self.phi, isHome)
         self.assertFloatsAlmostEqual(result.factor, smooth*fine, rtol=1e-6)
         self.assertFloatsEqual(result.factor[:3], 1.0)
@@ -102,15 +106,18 @@ class ThetaPhiCorrectionTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(1 + self.pfsArm.notes.pfiCorrection, result.factor, rtol=1e-6)
 
     def testChecks(self):
-        """A fine layer for another arm, or another smooth model, is refused"""
+        """A fine layer for another arm, or a fine layer or delta for another smooth model, is refused"""
         task = ThetaPhiCorrectionTask()
         with self.assertRaises(RuntimeError):
-            task.run(self.pfsArm, self.pfsConfig, self.model, self.fine, "b", "2026-11-19")
+            task.run(self.pfsArm, self.pfsConfig, self.model, self.home, self.fine, "b")
         self.fine.metadata["SMOOTH_ID"] = "another model"
         with self.assertRaises(RuntimeError):
-            task.run(self.pfsArm, self.pfsConfig, self.model, self.fine, "r", "2026-11-19")
-        result = task.run(self.pfsArm, self.pfsConfig, self.model, None, "r", "2026-11-19")   # no fine layer
+            task.run(self.pfsArm, self.pfsConfig, self.model, self.home, self.fine, "r")
+        result = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, None, "r")   # no fine layer
         self.assertFloatsEqual(result.corrFine, 1.0)
+        self.home.smoothId = "another model"                       # delta measured against another model
+        with self.assertRaises(RuntimeError):
+            task.run(self.pfsArm, self.pfsConfig, self.model, self.home, None, "r")
 
     def testPfiCorrectionTerms(self):
         """The edge and per-fiber terms are off by default"""
