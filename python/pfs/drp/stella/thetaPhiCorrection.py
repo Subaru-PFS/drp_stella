@@ -10,7 +10,7 @@ from lsst.pipe.base import Struct, Task
 from pfs.datamodel.pfsConfig import CobraCommand
 
 if TYPE_CHECKING:
-    from pfs.datamodel import PfsConfig, PfsThetaPhiFine, PfsThetaPhiModel
+    from pfs.datamodel import PfsConfig, PfsThetaPhiFine, PfsThetaPhiHome, PfsThetaPhiModel
     from .datamodel.drp import PfsArm
 
 __all__ = ("ThetaPhiCorrectionConfig", "ThetaPhiCorrectionTask", "isCobraHome")
@@ -67,7 +67,8 @@ class ThetaPhiCorrectionTask(Task):
     """Correct each fiber's throughput for the position of its cobra
 
     The fiberNorms are measured with the cobras at home, so a fiber anywhere else is corrected by
-    ``corrThetaPhi`` (the smooth model, `pfs.datamodel.PfsThetaPhiModel`) times ``corrFine`` (each fiber's
+    ``corrThetaPhi`` (the smooth model, `pfs.datamodel.PfsThetaPhiModel`, with the run's cobraHome offset,
+    `pfs.datamodel.PfsThetaPhiHome`) times ``corrFine`` (each fiber's
     fine structure, `pfs.datamodel.PfsThetaPhiFine`);  both are 1 in the cobraHome state.  This task
     calculates the factors;  `PfiCorrectionTask` applies them along with its own terms, and records the
     total.
@@ -83,9 +84,9 @@ class ThetaPhiCorrectionTask(Task):
         pfsArm: PfsArm,
         pfsConfig: PfsConfig,
         thetaPhiModel: PfsThetaPhiModel,
+        thetaPhiHome: PfsThetaPhiHome,
         thetaPhiFine: PfsThetaPhiFine | None,
         arm: str,
-        date: str,
     ) -> Struct:
         """Calculate the corrections for the fibers of a pfsArm
 
@@ -97,18 +98,19 @@ class ThetaPhiCorrectionTask(Task):
             Configuration of the fibers on the focal plane.
         thetaPhiModel : `pfs.datamodel.PfsThetaPhiModel`
             The smooth model.
+        thetaPhiHome : `pfs.datamodel.PfsThetaPhiHome`
+            The cobraHome offset (delta) for the run of the observation;  must have been measured against
+            ``thetaPhiModel``.
         thetaPhiFine : `pfs.datamodel.PfsThetaPhiFine`, optional
             Each fiber's fine structure, for this arm;  must have been fitted against ``thetaPhiModel``.
         arm : `str`
             Arm of the spectra (selects alpha).
-        date : `str`
-            Date of the observation, ISO-8601 (selects delta).
 
         Returns
         -------
         factor : `numpy.ndarray` of `float`
             The product of the factors for each fiber of ``pfsArm``;  NaN where there's no usable smooth
-            model.
+            model or no delta.
         corrThetaPhi, corrFine : `numpy.ndarray` of `float`
             The two factors.
         isCobraHome : `numpy.ndarray` of `bool`
@@ -121,7 +123,7 @@ class ThetaPhiCorrectionTask(Task):
 
         theta = np.asarray(pfsConfig.cobraTheta, dtype=float)
         phi = np.asarray(pfsConfig.cobraPhi, dtype=float)
-        corrThetaPhi = thetaPhiModel.getCorrection(fiberId, theta, phi, arm, date, isHome)
+        corrThetaPhi = thetaPhiModel.getCorrection(fiberId, theta, phi, arm, isHome, thetaPhiHome)
         corrFine = np.ones(len(fiberId))
         if self.config.doFine and thetaPhiFine is not None:
             thetaPhiFine.checkSmoothModel(thetaPhiModel)
