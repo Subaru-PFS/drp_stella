@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from lsst.pex.config import Config, Field
+from lsst.pex.config import Config, DictField, Field
 from lsst.pipe.base import Struct, Task
 
 from pfs.datamodel.pfsConfig import CobraCommand
@@ -24,7 +24,8 @@ def isCobraHome(
     The state is recognised by what the FPS did (the pfsConfig's ``cobraCommand``), not by the angles
     alone:  in the cobraHome state the fiber sits 60-70 microns off where its angles would put it.
     ``HOME_BOTH`` (DAMD-200) says so directly;  ``HOME`` doesn't say which arm went home, so for it we also
-    require theta and phi to be at their home angles.
+    require theta and phi to be at their home angles.  A pfsConfig written before DAMD_VER 6 has
+    ``NOT_SET`` for every cobra;  for those we can only go by the angles.
 
     Parameters
     ----------
@@ -33,7 +34,7 @@ def isCobraHome(
     homeTheta, homePhi : `numpy.ndarray` of `float`
         Each fiber's home angles (degrees), in the same order.
     tolerance : `float`, optional
-        How close (degrees) the angles must be to home for ``HOME``.
+        How close (degrees) the angles must be to home for ``HOME`` and ``NOT_SET``.
 
     Returns
     -------
@@ -48,7 +49,8 @@ def isCobraHome(
     with np.errstate(invalid="ignore"):
         dTheta = np.abs((np.asarray(pfsConfig.cobraTheta) - homeTheta + 180) % 360 - 180)
         dPhi = np.abs(np.asarray(pfsConfig.cobraPhi) - homePhi)
-        isHome |= (command == CobraCommand.HOME) & (dTheta < tolerance) & (dPhi < tolerance)
+        atHome = (dTheta < tolerance) & (dPhi < tolerance)
+        isHome |= ((command == CobraCommand.HOME) | (command == CobraCommand.NOT_SET)) & atHome
     return isHome
 
 
@@ -58,7 +60,14 @@ class ThetaPhiCorrectionConfig(Config):
     homeTolerance = Field(
         dtype=float,
         default=0.5,
-        doc="How close (degrees) a cobra commanded HOME must be to its home angles to be cobraHome",
+        doc="How close (degrees) a cobra commanded HOME (or NOT_SET) must be to its home angles to be "
+            "cobraHome",
+    )
+    armAlias = DictField(
+        keytype=str,
+        itemtype=str,
+        default={"m": "r"},
+        doc="Arm whose alpha to use for an arm that has none of its own",
     )
     doFine = Field(dtype=bool, default=True, doc="Apply the fine layer (if provided)?")
 
@@ -104,22 +113,40 @@ class ThetaPhiCorrectionTask(Task):
         thetaPhiFine : `pfs.datamodel.PfsThetaPhiFine`, optional
             Each fiber's fine structure, for this arm;  must have been fitted against ``thetaPhiModel``.
         arm : `str`
-            Arm of the spectra (selects alpha).
+            Arm of the spectra (selects alpha;  see ``armAlias``).
 
         Returns
         -------
         factor : `numpy.ndarray` of `float`
-            The product of the factors for each fiber of ``pfsArm``;  NaN where there's no usable smooth
-            model or no delta.
+            The product of the factors for each fiber of ``pfsArm``;  1 where it can't be calculated (no
+            usable smooth model, no delta, or no angles), so that the fiber keeps its other corrections.
         corrThetaPhi, corrFine : `numpy.ndarray` of `float`
-            The two factors.
+            The two factors;  NaN where they can't be calculated.
         isCobraHome : `numpy.ndarray` of `bool`
             Was each fiber's cobra in the cobraHome state?
+        noCorrection : `numpy.ndarray` of `bool`
+            Fibers for which the factor couldn't be calculated (and is set to 1).
         """
         pfsConfig = pfsConfig.select(fiberId=pfsArm.fiberId)
         fiberId = pfsConfig.fiberId
         homeTheta, homePhi = thetaPhiModel.getHomeAngles(fiberId)
         isHome = isCobraHome(pfsConfig, homeTheta, homePhi, self.config.homeTolerance)
+        self.metadata["numCobraHome"] = int(isHome.sum())
+
+        if arm not in thetaPhiModel.alpha and arm in self.config.armAlias:
+            self.log.info("Using arm %s's theta/phi model for arm %s", self.config.armAlias[arm], arm)
+            arm = self.config.armAlias[arm]
+        if arm not in thetaPhiModel.alpha:
+            self.log.warning(
+                "No theta/phi model for arm %s (only %s);  not correcting", arm, sorted(thetaPhiModel.alpha)
+            )
+            ones = np.ones(len(fiberId))
+            nans = np.full(len(fiberId), np.nan)
+            self.metadata["numNoCorrection"] = len(fiberId)
+            return Struct(
+                factor=ones, corrThetaPhi=nans, corrFine=nans.copy(), isCobraHome=isHome,
+                noCorrection=np.ones(len(fiberId), dtype=bool),
+            )
 
         theta = np.asarray(pfsConfig.cobraTheta, dtype=float)
         phi = np.asarray(pfsConfig.cobraPhi, dtype=float)
@@ -132,8 +159,14 @@ class ThetaPhiCorrectionTask(Task):
             corrFine = thetaPhiFine.getCorrection(fiberId, theta, phi, isHome)
 
         factor = corrThetaPhi*corrFine
+        noCorrection = ~np.isfinite(factor)
         self.log.info(
-            "theta/phi correction: %.4f +/- %.4f (%d fibers;  %d cobraHome;  %d without a model)",
-            np.nanmean(factor), np.nanstd(factor), len(factor), isHome.sum(), np.sum(~np.isfinite(factor)),
+            "theta/phi correction: %.4f +/- %.4f (%d fibers;  %d cobraHome;  %d not corrected)",
+            np.nanmean(factor), np.nanstd(factor), len(factor), isHome.sum(), noCorrection.sum(),
         )
-        return Struct(factor=factor, corrThetaPhi=corrThetaPhi, corrFine=corrFine, isCobraHome=isHome)
+        self.metadata["numNoCorrection"] = int(noCorrection.sum())
+        factor[noCorrection] = 1.0
+        return Struct(
+            factor=factor, corrThetaPhi=corrThetaPhi, corrFine=corrFine, isCobraHome=isHome,
+            noCorrection=noCorrection,
+        )

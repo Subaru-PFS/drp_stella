@@ -235,14 +235,16 @@ class PfiCorrectionConfig(Config):
     )
     doEdge = Field(
         dtype=bool,
-        default=False,
-        doc="Apply the edge vignetting term?  Superseded by the theta/phi throughput calibrations",
+        default=True,
+        doc="Apply the edge vignetting term?  Superseded by the theta/phi throughput calibrations, so turn "
+            "it off with doApplyThetaPhi",
     )
     doBlob = Field(dtype=bool, default=True, doc="Apply the blob vignetting term?")
     doFibers = Field(
         dtype=bool,
-        default=False,
-        doc="Apply the per-fiber throughput term?  Superseded by the theta/phi throughput calibrations",
+        default=True,
+        doc="Apply the per-fiber throughput term?  Superseded by the theta/phi throughput calibrations, so "
+            "turn it off with doApplyThetaPhi",
     )
 
 
@@ -344,7 +346,8 @@ class PfiCorrectionTask(Task):
             Sky normalization corrections to apply (if any).
         thetaPhiFactor : `numpy.ndarray` of `float`, optional
             Factor for each fiber of ``pfsArm`` correcting its throughput for its cobra's position (from
-            `ThetaPhiCorrectionTask`);  NaN where it can't be calculated.
+            `ThetaPhiCorrectionTask`);  a non-finite value is treated as 1, so that the fiber keeps its
+            other corrections.
 
         Returns
         -------
@@ -383,6 +386,7 @@ class PfiCorrectionTask(Task):
             result.correction += result.skyNorms
 
         if thetaPhiFactor is not None:
+            thetaPhiFactor = np.where(np.isfinite(thetaPhiFactor), thetaPhiFactor, 1.0)
             result.correction = (1.0 + result.correction)*thetaPhiFactor - 1.0
 
         good = np.isfinite(result.correction)

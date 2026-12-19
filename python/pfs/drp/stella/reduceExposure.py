@@ -256,8 +256,9 @@ class ReduceExposureConfig(PipelineTaskConfig, pipelineConnections=ReduceExposur
     doCheckFiberNormsHashes = Field(dtype=bool, default=True, doc="Check hashes in fiberNorms?")
     doApplySkyNorms = Field(
         dtype=bool,
-        default=False,
-        doc="Apply sky norms (skyNorms_calib) to extracted spectra?  Superseded by doApplyThetaPhi",
+        default=True,
+        doc="Apply sky norms (skyNorms_calib) to extracted spectra?  Superseded by doApplyThetaPhi, so turn "
+            "it off (and pfiCorrection.doEdge, pfiCorrection.doFibers) with doApplyThetaPhi",
     )
     doScatteredLight = Field(dtype=bool, default=True, doc="Apply scattered light correction?")
     scatteredLight = ConfigurableField(target=ScatteredLightTask, doc="Scattered light correction")
