@@ -100,7 +100,7 @@ class ThetaPhiCorrectionTestCase(lsst.utils.tests.TestCase):
         self.assertNotEqual(result.factor[3], 1.0)                 # phi home only:  corrected
 
         config = PfiCorrectionTask.ConfigClass()
-        config.doBlob = False                                      # only the theta/phi factor
+        config.doBlob = config.doEdge = config.doFibers = False    # only the theta/phi factor
         PfiCorrectionTask(config=config).run(self.pfsArm, self.pfsConfig, None, result.factor)
         self.assertFloatsAlmostEqual(self.pfsArm.norm, self.norm*result.factor[:, None], rtol=1e-6)
         self.assertFloatsAlmostEqual(1 + self.pfsArm.notes.pfiCorrection, result.factor, rtol=1e-6)
@@ -119,12 +119,48 @@ class ThetaPhiCorrectionTestCase(lsst.utils.tests.TestCase):
         with self.assertRaises(RuntimeError):
             task.run(self.pfsArm, self.pfsConfig, self.model, self.home, None, "r")
 
-    def testPfiCorrectionTerms(self):
-        """The edge and per-fiber terms are off by default"""
+    def testIsCobraHomeNotSet(self):
+        """A pre-DAMD_VER-6 pfsConfig (every cobra NOT_SET) is judged by the angles alone"""
+        self.pfsConfig.cobraCommand[:] = CobraCommand.NOT_SET
+        isHome = isCobraHome(self.pfsConfig, self.homeTheta, np.zeros(self.numFibers))
+        np.testing.assert_array_equal(np.where(isHome)[0], [0, 1, 2])
+
+    def testArms(self):
+        """m uses r's alpha;  an arm with no alpha at all isn't corrected, and doesn't fail"""
+        task = ThetaPhiCorrectionTask()
+        rr = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, None, "r")
+        mm = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, None, "m")
+        self.assertFloatsEqual(mm.factor, rr.factor)
+        nn = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, None, "n")
+        self.assertFloatsEqual(nn.factor, 1.0)
+        self.assertTrue(np.all(nn.noCorrection))
+        self.assertEqual(task.metadata["numNoCorrection"], self.numFibers)
+
+    def testNoModel(self):
+        """A fiber without a usable model keeps its other corrections"""
+        self.pfsConfig.cobraTheta[5] = np.nan                     # e.g. a broken cobra
+        task = ThetaPhiCorrectionTask()
+        result = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, self.fine, "r")
+        self.assertEqual(result.factor[5], 1.0)
+        np.testing.assert_array_equal(np.where(result.noCorrection)[0], [5])
+
         config = PfiCorrectionTask.ConfigClass()
-        self.assertFalse(config.doEdge)
-        self.assertFalse(config.doFibers)
+        config.doEdge = config.doFibers = False
+        task = PfiCorrectionTask(config=config)
+        blob = task.calculate(self.fiberId, self.pfsConfig.pfiCenter[:, 0], self.pfsConfig.pfiCenter[:, 1])
+        factor = result.factor.copy()
+        factor[5] = np.nan                                         # also safe if given a NaN directly
+        task.run(self.pfsArm, self.pfsConfig, None, factor)
+        self.assertFloatsAlmostEqual(self.pfsArm.notes.pfiCorrection[5], blob.correction[5], rtol=1e-6)
+        self.assertEqual(task.metadata["numBad"], 0)
+
+    def testPfiCorrectionTerms(self):
+        """The edge and per-fiber terms are on by default, and can be turned off"""
+        config = PfiCorrectionTask.ConfigClass()
+        self.assertTrue(config.doEdge)
+        self.assertTrue(config.doFibers)
         self.assertTrue(config.doBlob)
+        config.doEdge = config.doFibers = False
         result = PfiCorrectionTask(config=config).calculate(
             self.fiberId, self.pfsConfig.pfiCenter[:, 0], self.pfsConfig.pfiCenter[:, 1]
         )
