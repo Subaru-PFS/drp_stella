@@ -1,4 +1,3 @@
-import itertools
 import numpy as np
 from scipy.interpolate import interp1d
 
@@ -145,12 +144,12 @@ class PhotometerLinesTask(Task):
                                  "provided; performing forced photometry instead")
             xx, yy = detectorMap.findPoint(fiberId.copy(), wavelength.copy()).T  # copy required for pybind
             nan = np.full_like(wavelength, np.nan)
-            flags = itertools.repeat(False)
+            flags = np.zeros_like(wavelength, dtype=bool)
             lookup = {rl.wavelength: rl for rl in lines}
             status = [lookup[wl].status for wl in wavelength]
             description = [lookup[wl].description for wl in wavelength]
             transition = [lookup[wl].transition for wl in wavelength]
-            source = [lookup[wl].status for wl in wavelength]
+            source = [lookup[wl].source for wl in wavelength]
 
             lines = ArcLineSet.fromColumns(fiberId=fiberId, wavelength=wavelength, x=xx, y=yy,
                                            xErr=nan, yErr=nan, flux=nan, fluxErr=nan, fluxNorm=nan,
@@ -174,11 +173,14 @@ class PhotometerLinesTask(Task):
         lines.flux[select] = catalog["flux"]
         lines.fluxErr[select] = catalog["fluxErr"]
         lines.flag[~select] = True
-        lines.flag[select] = catalog["flag"] & np.isfinite(catalog["flux"]) & np.isfinite(catalog["fluxErr"])
+        lines.flag[select] |= catalog["flag"]
 
         apCorr = None
         if self.config.doApertureCorrection:
             apCorr = self.apertureCorrection.run(exposure, pfsConfig, detectorMap, lines)
+
+        # Flag non-finite measurements, including those from a failed aperture correction
+        lines.flag[:] |= ~np.isfinite(lines.flux) | ~np.isfinite(lines.fluxErr)
 
         if self.config.doSubtractLines:
             self.subtractLines(exposure, lines, apCorr, pfsConfig, detectorMap)

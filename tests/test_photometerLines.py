@@ -1,3 +1,5 @@
+import unittest.mock
+
 import numpy as np
 
 import lsst.utils.tests
@@ -166,6 +168,72 @@ class PhotometerLinesTestCase(lsst.utils.tests.TestCase):
         remaining = np.sum(np.abs(exposure.image.array) > 0.5*peak)
         self.assertGreater(remaining, 0)
         self.assertLess(remaining, numBright/5)
+
+    def testFlagNonFinite(self):
+        """Test that lines with non-finite measurements are flagged
+
+        Flags set before photometry should be preserved.
+        """
+        flux = 123456.789
+        fwhm = 3.21
+        synthConfig = pfs.drp.stella.synthetic.SyntheticConfig()
+        synthConfig.fwhm = fwhm
+        synthConfig.height = 432
+        rng = np.random.RandomState(12345)
+        arc = pfs.drp.stella.synthetic.makeSyntheticArc(synthConfig, numLines=10, fwhm=fwhm, flux=flux,
+                                                        rng=rng, addNoise=False)
+        detMap = pfs.drp.stella.synthetic.makeSyntheticDetectorMap(synthConfig)
+        pfsConfig = pfs.drp.stella.synthetic.makeSyntheticPfsConfig(synthConfig, 12345, 67890, rng)
+        fiberId = detMap.fiberId[detMap.getNumFibers()//2]
+        wavelengths = [detMap.getWavelength(fiberId, yy) for yy in arc.lines]
+        wavelengths.append(1.0e4)  # Off the detector, so the measurement isn't finite
+        referenceLines = ReferenceLineSet.fromRows([
+            ReferenceLine(
+                description="Simulated",
+                wavelength=wl,
+                intensity=flux,
+                status=ReferenceLineStatus.GOOD,
+                transition="UNKNOWN",
+                source=ReferenceLineSource.NIST,
+            ) for wl in wavelengths
+        ])
+
+        exposure = lsst.afw.image.makeExposure(lsst.afw.image.makeMaskedImage(arc.image))
+        exposure.mask.set(0)
+        exposure.variance.set(synthConfig.readnoise)
+
+        config = PhotometerLinesConfig()
+        config.fwhm = fwhm
+        config.doSubtractContinuum = False
+        config.doApertureCorrection = False
+        config.doSubtractLines = False
+        task = PhotometerLinesTask(name="photometer", config=config)
+        lines = task.run(exposure, referenceLines, detMap, pfsConfig).lines
+        np.testing.assert_array_equal(lines.source, ReferenceLineSource.NIST)
+        offDetector = lines.wavelength == 1.0e4
+        self.assertTrue(np.any(offDetector))
+        self.assertFalse(np.any(np.isfinite(lines.flux[offDetector])))
+        self.assertTrue(np.all(lines.flag[offDetector]))
+        self.assertFalse(np.any(lines.flag[~offDetector]))
+
+        # Flags set before photometry are preserved
+        lines.flag[:] = False
+        lines.flag[0] = True
+        lines = task.run(exposure, lines, detMap, pfsConfig).lines
+        self.assertTrue(lines.flag[0])
+        self.assertTrue(np.all(lines.flag[offDetector]))
+        self.assertFalse(np.any(lines.flag[1:][~offDetector[1:]]))
+
+        # A failed aperture correction sets all fluxes to NaN, so all lines are flagged
+        config.doApertureCorrection = True
+        task = PhotometerLinesTask(name="photometer", config=config)
+        with unittest.mock.patch.object(
+            task.apertureCorrection.fit, "run", side_effect=RuntimeError("Deliberate failure")
+        ):
+            phot = task.run(exposure, referenceLines, detMap, pfsConfig)
+        self.assertIsNone(phot.apCorr)
+        self.assertFalse(np.any(np.isfinite(phot.lines.flux)))
+        self.assertTrue(np.all(phot.lines.flag))
 
     def testPhotometerRequiresDetectorMap(self):
         """Test that photometer requires a detectorMap if there are no positions"""
