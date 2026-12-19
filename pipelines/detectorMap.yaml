@@ -6,6 +6,8 @@ parameters:
 tasks:
   isr:
     class: lsst.obs.pfs.isrTask.PfsIsrTask
+    config:
+      h4.maskCR: True  # As reduceExposure.yaml: flag CR pixels BAD (persistence biases the measurement)
   cosmicray:
     class: pfs.drp.stella.cosmicray.CosmicRayTask
     config:
