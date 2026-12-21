@@ -109,6 +109,10 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
     ndarray::Array<double, 1, 1> model2Used = ndarray::allocate(num);
     ndarray::Array<double, 1, 1> model2Total = ndarray::allocate(num);
 
+    // Largest unmasked model value, and largest |data| + 5 sigma over the unmasked pixels, for each trace
+    ndarray::Array<double, 1, 1> maxModel = ndarray::allocate(num);
+    ndarray::Array<double, 1, 1> maxData = ndarray::allocate(num);
+
     auto const& dataImage = *image.getImage();
     auto const& dataMask = *image.getMask();
     auto const& dataVariance = *image.getVariance();
@@ -160,6 +164,8 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
         noInformation.deep() = false;
         model2Used.deep() = 0.0;
         model2Total.deep() = 0.0;
+        maxModel.deep() = 0.0;
+        maxData.deep() = 0.0;
 
         for (std::size_t ii = 0; ii < num; ++ii) {
             if (!useTrace[ii]) {
@@ -223,6 +229,8 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
                 model2Variance += m2*varianceValue;
                 modelData += modelValue*imageValue;
                 sumModel += modelValue;
+                maxModel[ii] = std::max(maxModel[ii], modelValue);
+                maxData[ii] = std::max(maxData[ii], std::abs(imageValue) + 5.0*std::sqrt(varianceValue));
             }
             maskBadResult[ii] |= maskCore;
 
@@ -347,6 +355,14 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
                 continue;
             }
             variances[ii] *= std::max(1.0, inverseDiagonal*model2Used[ii]);
+
+            // Even when the error looks acceptable, a fit that is nearly degenerate amplifies any mismatch
+            // between the profiles and the light under the mask (e.g., a neighbour that is NO_DATA but stays
+            // in the fit). A flux that predicts far more light in this trace's unmasked pixels than any of
+            // them holds is nonsense.
+            if (std::abs(solution[ii])*maxModel[ii] > maxErrorFactor*maxData[ii]) {
+                noInformation[ii] = true;
+            }
         }
 
         for (std::size_t ii = 0; ii < num; ++ii) {
