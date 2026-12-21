@@ -42,7 +42,7 @@ class CentroidTracesConfig(Config):
         dtype=bool,
         default=True,
         doc="Correct the trace centroids to the frame of the arc line peaks (which the detectorMap uses), "
-        "using the PSF model? Requires a PSF model to be provided.",
+        "using the PSF model? If set, a PSF model is required, and failure to correct is an error.",
     )
     psfNumFibers = Field(
         dtype=int, default=30, doc="Number of fibers in the grid for calculating the PSF correction"
@@ -107,11 +107,12 @@ class CentroidTracesTask(Task):
         continuum (i.e., the PSF summed over y), while the arc line centroider
         (`CentroidLinesTask`), whose measurements define the detectorMap,
         measures the peak of the 2D image of a line. These differ where the
-        PSF's asymmetry in x varies with y. If ``config.doCorrectPsf`` and a
-        ``psf`` is provided, we correct the trace centroids for the difference
-        (see `pfs.drp.stella.centroidBias.calculatePsfPeakOffsets`), so they
-        can be combined with line measurements. Whether the correction was
-        applied is recorded in the task metadata as ``psfCorrected``.
+        PSF's asymmetry in x varies with y. If ``config.doCorrectPsf`` (the
+        default), we correct the trace centroids for the difference (see
+        `pfs.drp.stella.centroidBias.calculatePsfPeakOffsets`), so they can be
+        combined with line measurements; the ``psf`` is then required. Whether
+        the correction was applied is recorded in the task metadata as
+        ``psfCorrected``.
 
         Parameters
         ----------
@@ -123,7 +124,8 @@ class CentroidTracesTask(Task):
             Top-end fiber configuration.
         psf : `lsst.afw.detection.Psf`, optional
             Model of the PSF of the exposure, for correcting the trace
-            centroids to the frame of the line peaks.
+            centroids to the frame of the line peaks. Required if
+            ``config.doCorrectPsf``.
         lineConfig : `CentroidLinesConfig`, optional
             Configuration of the line centroider, for calculating the
             correction. Defaults to the default configuration.
@@ -132,6 +134,12 @@ class CentroidTracesTask(Task):
         -------
         lines : `ArcLinesSet`
             Measurements of the traces, formatted as a list of lines.
+
+        Raises
+        ------
+        RuntimeError
+            If ``config.doCorrectPsf`` and no ``psf`` is provided, or the
+            correction can't be calculated from it.
         """
         convolved = self.convolveImage(exposure)
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -147,9 +155,11 @@ class CentroidTracesTask(Task):
         self.metadata["psfCorrected"] = False
         if self.config.doCorrectPsf:
             if psf is None:
-                self.log.warning("No PSF model provided: not correcting trace centroids to the line frame")
-            else:
-                self.correctPsf(lines, psf, detectorMap, lineConfig)
+                raise RuntimeError(
+                    "No PSF model provided for correcting trace centroids to the line frame; "
+                    "certify an imagePsf, or set centroidTraces.doCorrectPsf=False"
+                )
+            self.correctPsf(lines, psf, detectorMap, lineConfig)
 
         return lines
 
@@ -180,8 +190,13 @@ class CentroidTracesTask(Task):
         Returns
         -------
         correction : `pfs.drp.stella.centroidBias.TracePeakCorrection`
-            Correction that was applied, or `None` if there are no traces or
-            the PSF model is nowhere reliable.
+            Correction that was applied, or `None` if there are no traces.
+
+        Raises
+        ------
+        RuntimeError
+            If the correction can't be calculated (e.g., the PSF model is
+            nowhere reliable).
         """
         if len(lines) == 0:
             return None
@@ -209,8 +224,7 @@ class CentroidTracesTask(Task):
                 traceFwhm=self.config.fwhmCol,
             )
         except RuntimeError as exc:
-            self.log.warning("Not correcting trace centroids to the line frame: %s", exc)
-            return None
+            raise RuntimeError(f"Unable to correct trace centroids to the line frame: {exc}") from exc
         if correction.numInvalid > 0:
             self.log.info(
                 "PSF correction: replaced %d/%d grid points where the PSF model is unreliable "

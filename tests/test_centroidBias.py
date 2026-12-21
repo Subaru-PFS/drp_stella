@@ -254,9 +254,13 @@ class PsfPeakOffsetsTestCase(lsst.utils.tests.TestCase):
         maskedImage = MaskedImageF(image)
         maskedImage.variance.array[:] = np.maximum(image.array, 1.0)
         task = CentroidTracesTask()
+        # The correction is on by default, so the PSF is required
+        with self.assertRaises(RuntimeError):
+            task.run(makeExposure(maskedImage), detMap)
+        task.config.doCorrectPsf = False
         lines = task.run(makeExposure(maskedImage), detMap)
         self.assertGreater(len(lines), 50)
-        self.assertFalse(task.metadata["psfCorrected"])  # No PSF
+        self.assertFalse(task.metadata["psfCorrected"])
         measured = np.median(lines.x)
 
         xx = detMap.getXCenter(fiberId, 50.0)
@@ -284,6 +288,7 @@ class PsfPeakOffsetsTestCase(lsst.utils.tests.TestCase):
             centroidPsf=makeGaussianPsf(lineConfig.fwhm, lineConfig.kernelSize),
             peakSearch=lineConfig.peakSearch,
         )
+        task.config.doCorrectPsf = True
         task.config.psfNumRows = 5
         corrected = task.run(makeExposure(maskedImage), detMap, psf=psf)
         self.assertEqual(len(corrected), len(lines))

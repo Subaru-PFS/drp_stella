@@ -243,6 +243,7 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         centroidLines.config.doSubtractContinuum = False  # Can bias the measurements if we're off by a lot
         centroidTraces.config.fwhmCol = self.synthConfig.fwhm
         centroidTraces.config.fwhmRow = 0  # Don't smooth rows: the slope is too large
+        centroidTraces.config.doCorrectPsf = False  # No PSF model for the synthetic image
         centroidTraces.config.threshold = 20  # The traceTol values were set using this
         centroidTraces.config.searchRadius = 5  # Our distorted detectorMap can be a bit off
         if numLines > 0:
@@ -557,6 +558,7 @@ class AdjustDetectorMapQuartzTestCase(lsst.utils.tests.TestCase):
         centroidTraces = CentroidTracesTask()
         centroidTraces.config.fwhmCol = self.synthConfig.fwhm
         centroidTraces.config.searchRadius = 13  # We've made a fairly large distortion
+        centroidTraces.config.doCorrectPsf = False  # No PSF model for the synthetic image
         lines = ArcLineSet.empty()
         traces = centroidTraces.run(exposure, self.distorted, self.pfsConfig)
         self.assertEqual(np.unique(traces.fiberId).size, self.synthConfig.numFibers)

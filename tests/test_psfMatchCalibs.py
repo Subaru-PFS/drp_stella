@@ -813,6 +813,7 @@ class PsfMatchCalibsTestCase(lsst.utils.tests.TestCase):
         config.referenceIsLater = True
         config.centroidLines.doSubtractContinuum = False
         config.centroidLines.fwhm = SyntheticConfig().fwhm
+        config.centroidTraces.doCorrectPsf = False  # No PSF model for the synthetic image
         task = PsfMatchCalibsTask(config=config)
         task.readLineList.run = unittest.mock.Mock(return_value=referenceLines)
 
@@ -855,6 +856,7 @@ class PsfMatchCalibsTestCase(lsst.utils.tests.TestCase):
         config.referenceIsLater = True
         config.centroidLines.doSubtractContinuum = False
         config.centroidLines.fwhm = SyntheticConfig().fwhm
+        config.centroidTraces.doCorrectPsf = False  # No PSF model for the synthetic image
         config.targetMinSignalToNoise = 0.0
         task = PsfMatchCalibsTask(config=config)
         task.readLineList.run = unittest.mock.Mock(return_value=referenceLines)

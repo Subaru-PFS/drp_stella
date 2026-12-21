@@ -210,8 +210,6 @@ class ConvolveFiberProfilesConnections(
         storageClass="Psf",
         dimensions=("instrument", "arm", "spectrograph"),
         isCalibration=True,
-        multiple=True,  # So it can be optional
-        minimum=0,
     )
     kernel = OutputConnection(
         name="profileKernel",  # Kernel applied to the profile
@@ -288,10 +286,8 @@ class ConvolveFiberProfilesTask(CalibCombineTask):
         detectorMap = butler.get(inputRefs.detectorMap[0])
         fiberProfiles = butler.get(inputRefs.profiles[0])
         pfsConfig = butler.get(inputRefs.pfsConfig[0])
-        psfRefs = getattr(inputRefs, "psf", None) or []
-        if len(psfRefs) > 1:
-            raise RuntimeError(f"Expected at most one PSF model; got {len(psfRefs)}")
-        psf = butler.get(psfRefs[0]) if psfRefs else None
+        psfRef = getattr(inputRefs, "psf", None)  # Absent if not config.centroidTraces.doCorrectPsf
+        psf = butler.get(psfRef) if psfRef is not None else None
         outputs = self.run(
             inputExpHandles, detectorMap, fiberProfiles, pfsConfig, identity, dataIdList, psf=psf
         )

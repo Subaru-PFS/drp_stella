@@ -58,8 +58,6 @@ class MeasureCentroidsConnections(
         storageClass="Psf",
         dimensions=("instrument", "arm", "spectrograph"),
         isCalibration=True,
-        multiple=True,  # So it can be optional
-        minimum=0,
     )
 
     centroids = OutputConnection(
@@ -78,27 +76,6 @@ class MeasureCentroidsConnections(
             self.prerequisiteInputs.remove("crMask")
         if not self.config.centroidTraces.doCorrectPsf:
             self.prerequisiteInputs.remove("psf")
-
-
-def getOptionalPsf(inputs: dict) -> Psf | None:
-    """Get the optional PSF model from the inputs
-
-    The ``psf`` connection is ``multiple`` so that it can be optional.
-
-    Parameters
-    ----------
-    inputs : `dict`
-        Inputs read from the butler; modified in-place.
-
-    Returns
-    -------
-    psf : `lsst.afw.detection.Psf` or `None`
-        PSF model, or `None` if not available.
-    """
-    psfs = inputs.pop("psf", None) or []
-    if len(psfs) > 1:
-        raise RuntimeError(f"Expected at most one PSF model; got {len(psfs)}")
-    return psfs[0] if psfs else None
 
 
 class MeasureCentroidsConfig(PipelineTaskConfig, pipelineConnections=MeasureCentroidsConnections):
@@ -134,7 +111,6 @@ class MeasureCentroidsTask(PipelineTask):
     ):
         inputs = butler.get(inputRefs)
         inputs["detectorMap"] = inputs.pop("calibDetectorMap")
-        inputs["psf"] = getOptionalPsf(inputs)
 
         arm = inputRefs.exposure.dataId.arm.name
         assert arm in ("b", "r", "n", "m")
@@ -229,7 +205,6 @@ class MeasureDetectorMapTask(MeasureCentroidsTask):
     ):
         inputs = butler.get(inputRefs)
         inputs["detectorMap"] = inputs.pop("calibDetectorMap")
-        inputs["psf"] = getOptionalPsf(inputs)
 
         arm = inputRefs.exposure.dataId.arm.name
         assert arm in ("b", "r", "n", "m")

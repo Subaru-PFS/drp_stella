@@ -56,7 +56,6 @@ from .fiberProfileSet import FiberProfileSet
 from .screen import ScreenResponseTask
 from .barycentricCorrection import calculateBarycentricCorrection
 from .pipelines.lookups import lookupFiberNorms
-from .pipelines.measureCentroids import getOptionalPsf
 from .applyFluxCal import applyFiberNorms
 from .fitDetectorMap import FittingError
 from .scatteredLight import ScatteredLightTask
@@ -129,8 +128,6 @@ class ReduceExposureConnections(
         storageClass="Psf",
         dimensions=("instrument", "arm", "spectrograph"),
         isCalibration=True,
-        multiple=True,  # So it can be optional
-        minimum=0,
     )
 
     outputExposure = OutputConnection(
@@ -326,7 +323,6 @@ class ReduceExposureTask(PipelineTask):
             inputs["skyNorms"] = None
         if not self.config.doArmLsf:
             inputs["armLsf"] = None
-        inputs["psf"] = getOptionalPsf(inputs)
         outputs = self.run(**inputs, dataId=dataId)
         if outputs.apCorr is None:  # e.g., for a quartz
             del outputRefs.apCorr
