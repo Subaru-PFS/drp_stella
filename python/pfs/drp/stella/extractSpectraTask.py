@@ -35,8 +35,9 @@ class ExtractSpectraConfig(pexConfig.Config):
             "that of an unmasked extraction for a measurement at all; beyond this (e.g., a cosmic ray "
             "masking the core of the profile, or masks that leave two adjacent fibres degenerate) the row "
             "is NO_DATA, as we have no useful estimate. The error includes the covariances with the "
-            "neighbouring fibres. Below it, a measurement from too little of the profile (minFracImage) "
-            "is SUSPECT"
+            "neighbouring fibres. A masked row is also NO_DATA if its flux predicts more than this factor "
+            "times the light in its unmasked pixels. Below it, a measurement from too little of the profile "
+            "(minFracImage) is SUSPECT"
         ),
     )
     doCrosstalk = pexConfig.Field(dtype=bool, default=False, doc="Correct for optical crosstalk?")

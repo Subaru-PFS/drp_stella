@@ -138,7 +138,9 @@ class FiberTraceSet {
      *                         the least-squares matrix A of the unmasked pixels (exactly so for uniform
      *                         pixel variances). Including the neighbouring traces through A^-1 catches
      *                         adjacent traces left degenerate by the mask; for an isolated trace the ratio
-     *                         is sqrt(sum(m^2)/sum(m^2 unmasked)).
+     *                         is sqrt(sum(m^2)/sum(m^2 unmasked)). For traces with masked pixels (and
+     *                         their neighbours), a row is also NO_DATA if its flux predicts more than
+     *                         maxErrorFactor times the largest |data| + 5 sigma among its unmasked pixels.
      * @return extracted spectra.
      */
     SpectrumSet extractSpectra(
