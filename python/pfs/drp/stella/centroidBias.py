@@ -682,6 +682,7 @@ class TracePeakCorrection:
         numPhases: int = 4,
         rowRange: Optional[Tuple[float, float]] = None,
         maxCoreNegativity: Optional[float] = None,
+        maxCorrection: Optional[float] = None,
         **kwargs,
     ) -> "TracePeakCorrection":
         """Calculate the correction from a PSF model
@@ -719,6 +720,11 @@ class TracePeakCorrection:
             relative to its peak (see `measurePsfCoreNegativity`). Grid points
             where the PSF model has more negative pixels are unreliable, and
             are replaced by interpolating between the reliable values.
+        maxCorrection : `float`, optional
+            Maximum absolute correction (pixels). Grid points with a larger
+            correction come from a broken PSF model (real corrections are a
+            few hundredths of a pixel), and are replaced by interpolating
+            between the reliable values.
         **kwargs
             Additional parameters for `calculatePsfPeakOffsets`.
 
@@ -749,6 +755,9 @@ class TracePeakCorrection:
             negativity = np.full(grid.xx.shape, np.nan)
             negativity[valid] = measurePsfCoreNegativity(psf, grid.xx[valid], rowGrid[valid])
             valid &= negativity >= -maxCoreNegativity
+        if maxCorrection is not None:
+            with np.errstate(invalid="ignore"):
+                valid &= ~(np.abs(mean) > maxCorrection)
         numInvalid = int(np.sum(np.isfinite(grid.xx) & ~valid))
         if not np.any(valid & np.isfinite(mean)):
             raise RuntimeError("No grid points with a reliable PSF model for the trace peak correction")

@@ -74,6 +74,14 @@ class CentroidTracesConfig(Config):
         "correction; where the PSF model is more negative, it is unreliable and the correction is "
         "interpolated from elsewhere. None means no limit.",
     )
+    psfMaxCorrection = Field(
+        dtype=float,
+        default=0.2,
+        optional=True,
+        doc="Maximum absolute PSF correction (pixels); where the correction is larger, the PSF model is "
+        "broken (real corrections are a few hundredths of a pixel) and the correction is interpolated from "
+        "elsewhere. None means no limit.",
+    )
 
 
 class CentroidTracesTask(Task):
@@ -192,6 +200,7 @@ class CentroidTracesTask(Task):
                 numPhases=self.config.psfNumPhases,
                 rowRange=rowRange,
                 maxCoreNegativity=self.config.psfMaxCoreNegativity,
+                maxCorrection=self.config.psfMaxCorrection,
                 footprintHeight=lineConfig.footprintHeight,
                 footprintWidth=lineConfig.footprintWidth,
                 centroidControl=lineConfig.centroider.makeControl(),

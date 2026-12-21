@@ -432,6 +432,33 @@ class TracePeakCorrectionTestCase(lsst.utils.tests.TestCase):
         correction = TracePeakCorrection.fromPsf(psf, detMap, **kwargs)
         self.assertEqual(correction.numInvalid, 0)
 
+    def testFromPsfMaxCorrection(self):
+        """Grid points with an excessive correction are interpolated"""
+        psf = PositionDependentPsf()
+        config = SyntheticConfig()
+        config.width = 300
+        config.height = 200
+        detMap = makeSyntheticDetectorMap(config)
+        kwargs = dict(numFibers=3, numRows=8, margin=20, numPhases=1)
+        full = TracePeakCorrection.fromPsf(psf, detMap, **kwargs)
+        self.assertEqual(full.numInvalid, 0)
+        # A limit between the smallest and largest corrections rejects the large ones
+        magnitude = np.abs(full.dx)
+        limit = 0.5 * (magnitude.min() + magnitude.max())
+        bad = magnitude > limit
+        self.assertTrue(np.any(bad) and not np.all(bad))
+        limited = TracePeakCorrection.fromPsf(psf, detMap, maxCorrection=limit, **kwargs)
+        self.assertEqual(limited.numInvalid, np.sum(bad))
+        self.assertTrue(np.all(np.isnan(limited.dx[bad])))
+        self.assertFloatsAlmostEqual(limited.dx[~bad], full.dx[~bad], atol=1.0e-12)
+        # The filled values come from the reliable ones, so are within their range
+        values = limited(full.fiberId[:, np.newaxis], full.rows[np.newaxis, :])
+        self.assertLessEqual(np.max(np.abs(values)), np.max(magnitude[~bad]) + 1.0e-12)
+
+        # A generous limit rejects nothing
+        limited = TracePeakCorrection.fromPsf(psf, detMap, maxCorrection=10.0, **kwargs)
+        self.assertEqual(limited.numInvalid, 0)
+
 
 class PositionDependentPsf(ImagePsf):
     """PSF whose x asymmetry varies with row
