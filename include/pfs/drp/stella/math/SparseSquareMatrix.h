@@ -1,6 +1,8 @@
 #ifndef PFS_DRP_STELLA_MATH_SparseSquareMatrix_H
 #define PFS_DRP_STELLA_MATH_SparseSquareMatrix_H
 
+#include <limits>
+#include <utility>
 #include <vector>
 
 #include "ndarray_fwd.h"
@@ -327,6 +329,48 @@ class SparseSquareMatrix {
         }
     }
     //@}
+
+    /// Solve the matrix equation, and also return selected diagonal elements of the inverse
+    ///
+    /// The matrix is decomposed once, and used for both.
+    ///
+    /// @param rhs : Right-hand side of the matrix equation
+    /// @param indices : Indices of the diagonal elements of the inverse to compute
+    /// @return solution, and the diagonal elements of the inverse (same order as indices)
+    template <class Solver=DefaultSolver>
+    std::pair<ndarray::Array<ElemT, 1, 1>, ndarray::Array<ElemT, 1, 1>> solveWithInverseDiagonal(
+        ndarray::Array<ElemT, 1, 1> const& rhs,
+        std::vector<IndexT> const& indices
+    ) const {
+        utils::checkSize(rhs.size(), std::size_t(_num), "rhs");
+        Matrix matrix{_num, _num};
+        matrix.setFromTriplets(_triplets.begin(), _triplets.end());
+        matrix.makeCompressed();
+        Solver solver;
+        _compute(solver, matrix);
+        if (solver.info() != Eigen::Success) {
+            std::ostringstream os;
+            os << "Sparse matrix decomposition failed: " << solver.info();
+            throw LSST_EXCEPT(lsst::pex::exceptions::RuntimeError, os.str());
+        }
+        ndarray::Array<ElemT, 1, 1> solution = ndarray::allocate(_num);
+        ndarray::asEigenMatrix(solution) = solver.solve(ndarray::asEigenMatrix(rhs));
+        if (solver.info() != Eigen::Success) {
+            std::ostringstream os;
+            os << "Sparse matrix solving failed: " << solver.info();
+            throw LSST_EXCEPT(lsst::pex::exceptions::RuntimeError, os.str());
+        }
+        ndarray::Array<ElemT, 1, 1> inverseDiagonal = ndarray::allocate(indices.size());
+        Eigen::VectorXd unit = Eigen::VectorXd::Zero(_num);
+        for (std::size_t ii = 0; ii < indices.size(); ++ii) {
+            unit[indices[ii]] = 1.0;
+            Eigen::VectorXd const column = solver.solve(unit);
+            unit[indices[ii]] = 0.0;
+            inverseDiagonal[ii] = (solver.info() == Eigen::Success) ? column[indices[ii]] :
+                std::numeric_limits<ElemT>::quiet_NaN();
+        }
+        return std::make_pair(solution, inverseDiagonal);
+    }
 
     void solveNonnegative(
         ndarray::Array<ElemT, 1, 1> & solution,

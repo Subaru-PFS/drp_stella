@@ -134,8 +134,11 @@ class FiberTraceSet {
      *                         unmasked pixels to that of an unmasked extraction for there to be a
      *                         measurement at all; otherwise (e.g., a cosmic ray masking the core of the
      *                         profile) the row is treated as having no data (NO_DATA, with zero flux and
-     *                         variance). The ratio is sqrt(sum(m^2)/sum(m^2 unmasked)), for the profile
-     *                         m (exactly so for uniform pixel variances).
+     *                         variance). The ratio is sqrt((A^-1)_ii*sum(m^2)), for the profile m and
+     *                         the least-squares matrix A of the unmasked pixels (exactly so for uniform
+     *                         pixel variances). Including the neighbouring traces through A^-1 catches
+     *                         adjacent traces left degenerate by the mask; for an isolated trace the ratio
+     *                         is sqrt(sum(m^2)/sum(m^2 unmasked)).
      * @return extracted spectra.
      */
     SpectrumSet extractSpectra(
