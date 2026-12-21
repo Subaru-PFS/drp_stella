@@ -96,13 +96,18 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
     ndarray::Array<MaskT, 1, 1> maskBadResult = ndarray::allocate(num);  // mask value if trace is bad
     ndarray::Array<double, 1, 1> vector = ndarray::allocate(num);  // least-squares: model dot data
 
-    // Variance of the flux for each trace. We use only the diagonal of the
-    // least-squares problem, neglecting covariances between traces.
+    // Variance of the flux for each trace. We use the diagonal of the
+    // least-squares problem, corrected for the covariances with neighbouring
+    // traces where pixels are masked (see below).
     ndarray::Array<double, 1, 1> variances = ndarray::allocate(num);
 
     // Too little of the profile unmasked for a measurement? The trace stays in the least-squares fit (so its
     // flux isn't attributed to its neighbours), but its row is reported as having no data.
     ndarray::Array<bool, 1, 1> noInformation = ndarray::allocate(num);
+
+    // sum(model^2) over the unmasked pixels (the matrix diagonal) and over all pixels, for each trace
+    ndarray::Array<double, 1, 1> model2Used = ndarray::allocate(num);
+    ndarray::Array<double, 1, 1> model2Total = ndarray::allocate(num);
 
     auto const& dataImage = *image.getImage();
     auto const& dataMask = *image.getMask();
@@ -153,6 +158,8 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
         vector.deep() = 0.0;
         variances.deep() = 0.0;
         noInformation.deep() = false;
+        model2Used.deep() = 0.0;
+        model2Total.deep() = 0.0;
 
         for (std::size_t ii = 0; ii < num; ++ii) {
             if (!useTrace[ii]) {
@@ -245,6 +252,8 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
             matrix.add(ii, ii, model2);
             variances[ii] = model2Variance/std::pow(model2, 2);
             vector[ii] = modelData;
+            model2Used[ii] = model2;
+            model2Total[ii] = model2All;
 
             if (ii >= num - 1) {
                 continue;
@@ -307,8 +316,39 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
             }
         }
 
+        // Masked pixels can leave neighbouring traces nearly degenerate: e.g., two adjacent fibres whose
+        // only unmasked pixels lie between them. Their joint solution is then meaningless (we have seen
+        // 1e18), although each trace on its own looks well determined. For traces with masked pixels, and
+        // their neighbours, use the diagonal of the inverse of the least-squares matrix, (A^-1)_ii, which
+        // includes the covariances with the neighbours, rather than 1/A_ii:
+        // * the noInformation test compares (A^-1)_ii with the 1/sum(model^2) of an unmasked extraction;
+        // * the variance is scaled by (A^-1)_ii*A_ii (exact for uniform pixel variances).
+        // For a trace without overlapping neighbours (A^-1)_ii = 1/A_ii, so neither changes.
+        auto const isMasked = [&](std::size_t jj) {
+            return useTrace[jj] && model2Used[jj] < model2Total[jj];
+        };
+        std::vector<std::ptrdiff_t> check;  // traces for which we need (A^-1)_ii
+        for (std::size_t ii = 0; ii < num; ++ii) {
+            if (!useTrace[ii] || noInformation[ii]) continue;
+            if (isMasked(ii) || (ii > 0 && isMasked(ii - 1)) || (ii + 1 < num && isMasked(ii + 1))) {
+                check.push_back(ii);
+            }
+        }
+
         // Solve least-squares and set results
-        ndarray::Array<double, 1, 1> solution = matrix.solve(vector);
+        auto const solved = matrix.solveWithInverseDiagonal(vector, check);
+        ndarray::Array<double, 1, 1> const& solution = solved.first;
+        for (std::size_t kk = 0; kk < check.size(); ++kk) {
+            std::size_t const ii = check[kk];
+            double const inverseDiagonal = solved.second[kk];
+            if (!std::isfinite(inverseDiagonal) || inverseDiagonal <= 0 ||
+                inverseDiagonal*model2Total[ii] > std::pow(maxErrorFactor, 2)) {
+                noInformation[ii] = true;
+                continue;
+            }
+            variances[ii] *= std::max(1.0, inverseDiagonal*model2Used[ii]);
+        }
+
         for (std::size_t ii = 0; ii < num; ++ii) {
             auto value = solution[ii];
             auto variance = variances[ii];

@@ -8,6 +8,8 @@ from lsst.geom import Box2I, Point2I, Extent2I
 from pfs.datamodel import CalibIdentity
 from pfs.drp.stella.synthetic import makeSyntheticFlat, SyntheticConfig, makeSyntheticDetectorMap
 from pfs.drp.stella.buildFiberProfiles import BuildFiberProfilesTask
+from pfs.drp.stella.fiberProfile import FiberProfile
+from pfs.drp.stella.fiberProfileSet import FiberProfileSet
 from pfs.drp.stella.tests import runTests
 
 display = None
@@ -312,6 +314,95 @@ class ExtractSpectraTestCase(lsst.utils.tests.TestCase):
             self.assertLess(spectrum.variance[row], maxErrorFactor**2*np.median(spectrum.variance))
             self.assertFloatsAlmostEqual(spectrum.flux[row], self.flux, rtol=rtol)
             self.assertEqual(spectrum.fiberId, fiberId)
+
+    def testMaxErrorFactorNeighbours(self):
+        """Claude: adjacent fibers left degenerate by a mask are NO_DATA
+
+        With closely spaced, overlapping profiles (6.2 pixels apart, FWHM 4,
+        as in the b arm), a mask can leave two adjacent fibers with only a
+        few pixels that both of them see. Each fiber on its own then looks
+        well determined (an error under maxErrorFactor times that of an
+        unmasked extraction), but their joint solution isn't: a small change
+        in the data moves their fluxes a lot (we have seen 1e18 in arcs
+        whose line cores were masked as cosmic rays). The test of
+        maxErrorFactor includes the covariance with the neighbours, so both
+        rows are NO_DATA; nothing else changes.
+        """
+        synthConfig = SyntheticConfig()
+        synthConfig.height = 256
+        synthConfig.width = 128
+        synthConfig.fwhm = 4.0
+        synthConfig.separation = 6.2
+        synthConfig.slope = 0.01
+        detMap = makeSyntheticDetectorMap(synthConfig)
+        image = lsst.afw.image.makeMaskedImage(
+            makeSyntheticFlat(synthConfig, flux=self.flux, addNoise=False, rng=self.rng)
+        )
+        image.mask.array[:] = 0x0
+        image.variance.array[:] = synthConfig.readnoise**2
+        profiles = FiberProfileSet.makeEmpty(self.identity)
+        sigma = synthConfig.fwhm/(2*np.sqrt(2*np.log(2)))
+        for fiberId in synthConfig.fiberId:
+            profiles[fiberId] = FiberProfile.makeGaussian(sigma, synthConfig.height, 8, 5)
+            profiles[fiberId].norm = np.full(synthConfig.height, self.flux, dtype=np.float32)
+        fiberTraces = profiles.makeFiberTracesFromDetectorMap(detMap)
+        maxErrorFactor = 20.0
+        cr = image.mask.getPlaneBitMask("CR")
+        noData = image.mask.getPlaneBitMask("NO_DATA")
+
+        index = synthConfig.numFibers//2
+        row = synthConfig.height//2
+        xLeft = detMap.getXCenter(synthConfig.fiberId[index], row)
+        xRight = detMap.getXCenter(synthConfig.fiberId[index + 1], row)
+        keep = (59, 66)  # one pixel on the far side of the left fiber, one between the two
+        self.assertTrue(xLeft - 5 < keep[0] < xLeft < keep[1] < xRight)
+        for xx in range(int(xLeft) - 8, int(xRight) + 9):
+            if xx not in keep:
+                image.mask.array[row, xx] |= cr
+
+        # Each fiber on its own is within the threshold, so the old test would keep both
+        def model(ii):
+            trace = fiberTraces[ii].trace
+            yy = row - trace.getY0()
+            select = (trace.mask.array[yy] & trace.mask.getPlaneBitMask("FIBERTRACE")) != 0
+            result = np.zeros(synthConfig.width)
+            result[trace.getX0():trace.getX0() + trace.getWidth()] = np.where(
+                select, trace.image.array[yy], 0.0
+            )
+            return result/result.sum()
+
+        models = np.array([model(ii) for ii in range(synthConfig.numFibers)])
+        unmasked = image.mask.array[row] == 0
+        matrix = models[:, unmasked] @ models[:, unmasked].T  # the least-squares matrix
+        information = np.sum(models**2, axis=1)
+        errorFactor2 = np.diag(np.linalg.inv(matrix))*information  # square of the error factor
+        for ii in (index, index + 1):
+            self.assertLess(information[ii]/matrix[ii, ii], maxErrorFactor**2)
+            # ... but jointly the error is more than maxErrorFactor times that of an unmasked extraction
+            self.assertGreater(errorFactor2[ii], maxErrorFactor**2)
+        for ii in (index - 1, index + 2):
+            self.assertLess(errorFactor2[ii], maxErrorFactor**2)
+
+        # Without the threshold, both fibers are measured (and noiseless data give the right answer)
+        spectra = fiberTraces.extractSpectra(image, cr, 0.2, 0.4, np.inf)
+        for ii in (index, index + 1):
+            self.assertFalse(spectra[ii].mask.array[0, row] & noData, msg=f"fiber {spectra[ii].fiberId}")
+            self.assertFloatsAlmostEqual(spectra[ii].flux[row], self.flux, rtol=1.0e-3)
+
+        # With it, both fibers are NO_DATA on that row, and nothing else changes
+        spectra = fiberTraces.extractSpectra(image, cr, 0.2, 0.4, maxErrorFactor)
+        reference = fiberTraces.extractSpectra(image, cr, 0.2, 0.4, np.inf)
+        for ii in (index, index + 1):
+            self.assertTrue(spectra[ii].mask.array[0, row] & noData, msg=f"fiber {spectra[ii].fiberId}")
+            self.assertEqual(spectra[ii].flux[row], 0.0)
+            self.assertEqual(spectra[ii].variance[row], 0.0)
+        others = np.ones(synthConfig.height, dtype=bool)
+        others[row] = False
+        for ii, (ss, rr) in enumerate(zip(spectra, reference)):
+            self.assertFloatsAlmostEqual(ss.flux[others], self.flux, rtol=1.0e-3, msg=f"fiber {ss.fiberId}")
+            self.assertFloatsEqual(ss.variance[others], rr.variance[others])
+            if ii not in (index, index + 1):
+                self.assertFalse(ss.mask.array[0, row] & noData, msg=f"fiber {ss.fiberId}")
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):
