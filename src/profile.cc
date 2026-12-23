@@ -88,7 +88,9 @@ class SplineBasis {
   public:
     static constexpr int HALF_WINDOW = 7;  // nodes kept beyond each end of the interval
     static constexpr int MAX_WINDOW = 2*HALF_WINDOW + 2;  // maximum number of nodes in the window
-    static constexpr int MIN_NODES = 3;  // minimum number of nodes for math::Spline
+    // Minimum number of nodes: math::Spline's not-a-knot conditions are degenerate for 3 nodes
+    // (the weights come out NaN), and it rejects fewer.
+    static constexpr int MIN_NODES = 4;
 
     // Constructor
     //
@@ -789,6 +791,7 @@ class SwathProfileBuilder {
     // Convert the accumulated moments to the least-squares equations
     void buildEquations(math::NonsymmetricSparseSquareMatrix & matrix) {
         prepare();
+        _vector.deep() = 0.0;  // built here from the moments, so solve() can be called repeatedly
         std::size_t const maxNodes = _profileSize;
         Eigen::MatrixXd block(maxNodes, maxNodes);
         Eigen::Matrix<double, SplineBasis::MAX_WINDOW, 4> weighted;

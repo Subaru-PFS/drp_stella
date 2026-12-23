@@ -215,6 +215,9 @@ class SpectrumSet:  # noqa: F811 (redefinition)
     def makeImage(self, box, fiberTraces):
         """Make a 2D image of the spectra
 
+        The fluxes are in the units of the extraction: each row of the model
+        for a fiber is ``flux*trace/sum(trace)``.
+
         Parameters
         ----------
         box : `lsst.geom.Box2I`
