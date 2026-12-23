@@ -23,7 +23,6 @@ from pfs.datamodel import CalibIdentity, Identity, MaskHelper, Observations, Tar
 from pfs.datamodel.pfsFocalPlaneFunction import PfsOversampledSpline
 from pfs.datamodel.tests import assertObjectsEqual, assertPickleRoundTrip
 from pfs.drp.stella import DetectorMap, FiberProfile, FiberProfileSet, FiberTraceSet
-from pfs.drp.stella.FiberKernelContinued import FiberKernel
 from pfs.drp.stella.arcLine import ArcLineSet
 from pfs.drp.stella.datamodel import PfsArm, PfsConfig, PfsFiberNorms, PfsMerged, PfsObject, PfsReference
 from pfs.drp.stella.datamodel import PfsSingle
@@ -307,23 +306,6 @@ class PickleTestCase(lsst.utils.tests.TestCase):
         detMap.setVisitInfo(self.makeVisitInfo())
         detMap.metadata.set("KEY", "VALUE")
         self.checkPickle(detMap, self.assertDetectorMapEqual)
-
-    def testFiberKernel(self):
-        """Test pickling of FiberKernel"""
-        halfWidth = 3
-        xNumBlocks = 2
-        yNumBlocks = 4
-        values = self.rng.uniform(size=2 * halfWidth * xNumBlocks * yNumBlocks)
-        kernel = FiberKernel(lsst.geom.Extent2I(4096, 4176), halfWidth, xNumBlocks, yNumBlocks, values)
-
-        def compare(left: FiberKernel, right: FiberKernel):
-            self.assertEqual(left.dims, right.dims)
-            self.assertEqual(left.halfWidth, right.halfWidth)
-            self.assertEqual(left.xNumBlocks, right.xNumBlocks)
-            self.assertEqual(left.yNumBlocks, right.yNumBlocks)
-            self.assertFloatsEqual(left.values, right.values)
-
-        self.checkPickle(kernel, compare)
 
     def testFocalPlaneFunctions(self):
         """Test pickling of the various FocalPlaneFunction classes"""

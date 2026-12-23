@@ -17,7 +17,7 @@ def main():
     parser.add_argument(
         "--instrument", default="PFS", help="Instrument name or fully-qualified instrument class"
     )
-    parser.add_argument("--datasetType", default="fiberProfiles_convolved", help="Dataset type to certify")
+    parser.add_argument("--datasetType", default="fiberProfiles_candidate", help="Dataset type to certify")
     parser.add_argument("--begin-date", help="ISO-8601 date (TAI) this calibration should start being used.")
     parser.add_argument("--end-date", help="ISO-8601 date (TAI) this calibration should stop being used.")
     parser.add_argument(
