@@ -82,12 +82,28 @@ void FiberTrace<ImageT, MaskT, VarianceT>::constructImage(
     auto spec = flux.begin() + box.getMinY();
     for (std::ptrdiff_t y = box.getMinY(), row = box.getMinY() - _trace.getY0();
          y <= box.getMaxY(); ++y, ++row, ++spec) {
+        // The extracted flux is the amplitude of the trace normalised to unit sum over the row
+        // (FiberTraceSet::extractSpectra), so we must apply the same normalisation here.
+        double rowSum = 0.0;
+        {
+            auto profileIter = _trace.getImage()->row_begin(row);
+            auto maskIter = _trace.getMask()->row_begin(row);
+            for (int x = 0; x < _trace.getWidth(); ++x, ++profileIter, ++maskIter) {
+                if (*maskIter & maskVal) {
+                    rowSum += *profileIter;
+                }
+            }
+        }
+        if (rowSum == 0.0 || !std::isfinite(rowSum)) {
+            continue;  // extraction can't measure a flux for this row
+        }
+
         std::ptrdiff_t const xStart = box.getMinX() - _trace.getX0();
         auto profileIter = _trace.getImage()->row_begin(row) + xStart;
         auto maskIter = _trace.getMask()->row_begin(row) + xStart;
         auto imageIter = image.row_begin(y - image.getY0()) + box.getMinX() - image.getX0();
 
-        float const specValue = *spec;
+        double const specValue = *spec/rowSum;
         for (std::ptrdiff_t x = box.getMinX(); x <= box.getMaxX();
              ++x, ++profileIter, ++maskIter, ++imageIter) {
             if (*maskIter & maskVal) {
