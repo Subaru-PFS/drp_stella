@@ -813,9 +813,12 @@ class CosmicRayTask(PipelineTask):
             saturation = amp.getSaturation()
             if not np.isfinite(saturation):
                 continue
+            # Clip to the exposure: a negative slice start would wrap around
+            box = amp.getBBox().clippedTo(exposure.getBBox())
+            if box.isEmpty():
+                continue
             key = f"PFS AMP{amp.getName()} GAIN ORIG"
             gain = metadata.getScalar(key) if metadata.exists(key) else amp.getGain()
-            box = amp.getBBox()
             level[box.getMinY() - y0:box.getMaxY() + 1 - y0, box.getMinX() - x0:box.getMaxX() + 1 - x0] = (
                 saturation*gain
             )

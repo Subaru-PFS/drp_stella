@@ -417,6 +417,26 @@ class SaturationLevelTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(np.all(np.isfinite(expected)))
         np.testing.assert_allclose(self.getSaturationLevel(exposure), expected)
 
+    def testSubimage(self):
+        """The level of a subimage, whose amplifiers extend beyond it"""
+        exposure, expected = self.makeExposure((1000.0, 1100.0, 1200.0, 1300.0))
+        for corner, extent in (((3, 2), (4, 5)), ((4, 0), (4, 8)), ((0, 0), (1, 1))):
+            with self.subTest(corner=corner, extent=extent):
+                box = lsst.geom.Box2I(lsst.geom.Point2I(*corner), lsst.geom.Extent2I(*extent))
+                level = self.getSaturationLevel(afwImage.ExposureF(exposure, box))
+                yy = slice(box.getMinY(), box.getMaxY() + 1)
+                xx = slice(box.getMinX(), box.getMaxX() + 1)
+                self.assertTrue(np.all(np.isfinite(expected[yy, xx])))
+                np.testing.assert_allclose(level, expected[yy, xx])
+
+    def testNanSaturation(self):
+        """An amplifier without a saturation level has an unknown level"""
+        exposure, expected = self.makeExposure((1000.0, np.nan, 1200.0, 1300.0))
+        level = self.getSaturationLevel(exposure)
+        self.assertTrue(np.all(np.isnan(level[:, 2:4])))
+        self.assertTrue(np.all(np.isfinite(np.delete(level, [2, 3], axis=1))))
+        np.testing.assert_allclose(level, expected)
+
     def testNoDetector(self):
         """Without a detector, the level is unknown"""
         level = CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").getSaturationLevel(
