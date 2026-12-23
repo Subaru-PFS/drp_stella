@@ -171,33 +171,60 @@ FiberTrace<ImageT, MaskT, VarianceT> FiberTrace<ImageT, MaskT, VarianceT>::fromP
 #else
     using Interpolator = math::LinearInterpolator<double, 1, 1>;
 #endif
-    std::vector<Interpolator> interpolators;
-    interpolators.reserve(numSwaths);
-    ndarray::Array<double, 1, 1> xLow = ndarray::allocate(numSwaths);
-    ndarray::Array<double, 1, 1> xHigh = ndarray::allocate(numSwaths);
+    // Swaths with too few good nodes (e.g., mostly masked) can't be interpolated: skip them, and
+    // interpolate between the remaining swaths. math::Spline needs at least 3 nodes, and its
+    // not-a-knot conditions are degenerate for exactly 3, so we require 4.
+    std::size_t const minGoodNodes = 4;
+    std::vector<std::size_t> useSwaths;
+    useSwaths.reserve(numSwaths);
     for (std::size_t ii = 0; ii < numSwaths; ++ii) {
-        ndarray::Array<double, 1, 1> const xProf = utils::arraySelect(xProfile, good[ii].shallow());
-        ndarray::Array<double, 1, 1> const yProf = utils::arraySelect(profiles[ii].shallow(), good[ii].shallow());
+        std::size_t numGood = 0;
+        for (std::size_t jj = 0; jj < profileSize; ++jj) {
+            if (good[ii][jj] && std::isfinite(profiles[ii][jj])) ++numGood;
+        }
+        if (numGood >= minGoodNodes) {
+            useSwaths.push_back(ii);
+        }
+    }
+    std::size_t const numUse = useSwaths.size();
+    if (numUse == 0) {
+        throw LSST_EXCEPT(lsst::pex::exceptions::RuntimeError, "No swath has enough good profile nodes");
+    }
+
+    std::vector<Interpolator> interpolators;
+    interpolators.reserve(numUse);
+    ndarray::Array<double, 1, 1> swathRows = ndarray::allocate(numUse);
+    ndarray::Array<double, 1, 1> xLow = ndarray::allocate(numUse);
+    ndarray::Array<double, 1, 1> xHigh = ndarray::allocate(numUse);
+    for (std::size_t ii = 0; ii < numUse; ++ii) {
+        std::size_t const swath = useSwaths[ii];
+        ndarray::Array<bool, 1, 1> select = ndarray::allocate(profileSize);
+        for (std::size_t jj = 0; jj < profileSize; ++jj) {
+            select[jj] = good[swath][jj] && std::isfinite(profiles[swath][jj]);
+        }
+        ndarray::Array<double, 1, 1> const xProf = utils::arraySelect(xProfile, select);
+        ndarray::Array<double, 1, 1> const yProf = utils::arraySelect(profiles[swath].shallow(), select);
 #ifdef USE_SPLINE
         interpolators.emplace_back(xProf, yProf);
 #else
         interpolators.emplace_back(xProf, yProf, 0.0, 0.0);
 #endif
+        swathRows[ii] = rows[swath];
         xLow[ii] = xProf[0];
         xHigh[ii] = xProf[xProf.size() - 1];
     }
 
     // Calculate trace image
-    std::ptrdiff_t const last = numSwaths - 1;
+    std::ptrdiff_t const last = numUse - 1;
     std::ptrdiff_t nextIndex = 0;
     std::ptrdiff_t prevIndex = 0;
     for (std::size_t yy = 0; yy < height; ++yy) {
-        if (yy <= rows[0]) {
+        if (yy <= swathRows[0]) {
             prevIndex = nextIndex = 0;
-        } else if (yy >= rows[last]) {
+        } else if (yy >= swathRows[last]) {
             prevIndex = nextIndex = last;
         } else {
-            while (rows[nextIndex] < yy && nextIndex < last) {
+            while (swathRows[nextIndex] < yy && nextIndex < last) {
                 ++nextIndex;
             }
             prevIndex = std::max(0L, nextIndex - 1);
@@ -210,8 +237,8 @@ FiberTrace<ImageT, MaskT, VarianceT> FiberTrace<ImageT, MaskT, VarianceT>::fromP
         }
         image.getImage()->getArray()[yy] = 0.0;
 
-        double const yPrev = rows[prevIndex];
-        double const yNext = rows[nextIndex];
+        double const yPrev = swathRows[prevIndex];
+        double const yNext = swathRows[nextIndex];
         double const prevLow = xLow[prevIndex];
         double const prevHigh = xHigh[prevIndex];
         double const nextLow = xLow[nextIndex];
