@@ -19,6 +19,8 @@ tasks:
     class: pfs.drp.stella.reduceExposure.ReduceExposureTask
     config:
       requireAdjustDetectorMap: True
+  inferPersistence1D:
+    class: pfs.drp.stella.inferPersistence1D.InferPersistence1DTask
   mergeArms:
     class: pfs.drp.stella.mergeArms.MergeArmsTask
   skyNorms:  # Exposures of the sky only;  measured after removing the PFI and black spot corrections
