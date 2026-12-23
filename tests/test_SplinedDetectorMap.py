@@ -237,6 +237,10 @@ class SplinedDetectorMapTestCase(lsst.utils.tests.TestCase):
                                wavelengthKnots[:short], wavelengthValues[:short],
                                detMap.getSpatialOffsets(), detMap.getSpectralOffsets())
 
+        # No fibers
+        with self.assertRaises(lsst.pex.exceptions.LengthError):
+            SplinedDetectorMap(self.bbox, np.array([], dtype=np.int32), [], [], [], [])
+
     def testHoldByValue(self):
         """Test that we hold arrays by value
 

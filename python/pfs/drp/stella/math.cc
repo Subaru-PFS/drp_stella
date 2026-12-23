@@ -379,6 +379,17 @@ void declareInterpolate(py::module & mod) {
 }
 
 
+void declareNormalEquationsAccumulator(py::module & mod) {
+    py::class_<NormalEquationsAccumulator> cls(mod, "NormalEquationsAccumulator");
+    cls.def(py::init<std::size_t, std::size_t>(), "numParams"_a, "blockSize"_a=1024);
+    cls.def("add", &NormalEquationsAccumulator::add, "terms"_a, "meas"_a, "err"_a);
+    cls.def("getNumParameters", &NormalEquationsAccumulator::getNumParameters);
+    cls.def("getNumMeasurements", &NormalEquationsAccumulator::getNumMeasurements);
+    cls.def("solve", &NormalEquationsAccumulator::solve, "threshold"_a=1.0e-6, "forced"_a=nullptr,
+            "params"_a=nullptr);
+}
+
+
 PYBIND11_MODULE(math, mod) {
     py::module::import("lsst.geom");
     py::module::import("lsst.afw.math");
@@ -402,6 +413,9 @@ PYBIND11_MODULE(math, mod) {
     mod.def("evaluateAffineTransform", &evaluateAffineTransform<double, 1, 1>, "transform"_a, "x"_a, "y"_a);
     mod.def("solveLeastSquaresDesign", &solveLeastSquaresDesign, "design"_a, "meas"_a,
             "err"_a, "threshold"_a=1.0e-6, "forced"_a=nullptr, "params"_a=nullptr);
+    mod.def("solveNormalEquations", &solveNormalEquations, "fisher"_a, "rhs"_a,
+            "threshold"_a=1.0e-6, "forced"_a=nullptr, "params"_a=nullptr);
+    declareNormalEquationsAccumulator(mod);
     declareMatrixTriplets(mod);
     declareSparseSquareMatrix<false>(mod, "NonsymmetricSparseSquareMatrix");
     declareSparseSquareMatrix<true>(mod, "SymmetricSparseSquareMatrix");

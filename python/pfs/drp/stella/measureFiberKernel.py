@@ -1,9 +1,10 @@
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 
 from lsst.pex.config import Config, ConfigurableField, Field, ListField
 
+from lsst.afw.detection import Psf
 from lsst.afw.image import MaskedImage, VisitInfo
 from lsst.cp.pipe.cpCombine import CalibCombineConfig, CalibCombineConnections, CalibCombineTask
 from lsst.daf.base import PropertyList
@@ -203,6 +204,13 @@ class ConvolveFiberProfilesConnections(
         multiple=True,
         isCalibration=True,
     )
+    psf = PrerequisiteConnection(
+        name="imagePsf",
+        doc="PSF model, for correcting trace centroids to the frame of the line peaks",
+        storageClass="Psf",
+        dimensions=("instrument", "arm", "spectrograph"),
+        isCalibration=True,
+    )
     kernel = OutputConnection(
         name="profileKernel",  # Kernel applied to the profile
         doc="Measured convolution kernel",
@@ -216,6 +224,11 @@ class ConvolveFiberProfilesConnections(
         dimensions=("instrument", "arm", "spectrograph"),
         isCalibration=True,
     )
+
+    def __init__(self, *, config=None):
+        super().__init__(config=config)
+        if config is not None and not config.centroidTraces.doCorrectPsf:
+            self.prerequisiteInputs.remove("psf")
 
 
 class ConvolveFiberProfilesConfig(
@@ -273,7 +286,11 @@ class ConvolveFiberProfilesTask(CalibCombineTask):
         detectorMap = butler.get(inputRefs.detectorMap[0])
         fiberProfiles = butler.get(inputRefs.profiles[0])
         pfsConfig = butler.get(inputRefs.pfsConfig[0])
-        outputs = self.run(inputExpHandles, detectorMap, fiberProfiles, pfsConfig, identity, dataIdList)
+        psfRef = getattr(inputRefs, "psf", None)  # Absent if not config.centroidTraces.doCorrectPsf
+        psf = butler.get(psfRef) if psfRef is not None else None
+        outputs = self.run(
+            inputExpHandles, detectorMap, fiberProfiles, pfsConfig, identity, dataIdList, psf=psf
+        )
         butler.put(outputs, outputRefs)
 
     def run(
@@ -284,6 +301,7 @@ class ConvolveFiberProfilesTask(CalibCombineTask):
         pfsConfig: PfsConfig,
         identity: CalibIdentity,
         inputDims: List[Dict[str, Any]],
+        psf: Optional[Psf] = None,
     ) -> Struct:
         """Combine exposures and measure fiber profiles for a single detector
 
@@ -309,6 +327,9 @@ class ConvolveFiberProfilesTask(CalibCombineTask):
                 spectrograph arm (`str`)
             ``"spectrograph"``
                 spectrograph number (`int`)
+        psf : `lsst.afw.detection.Psf`, optional
+            PSF model, for correcting trace centroids to the frame of the line
+            peaks when adjusting the detectorMap.
 
         Returns
         -------
@@ -327,7 +348,7 @@ class ConvolveFiberProfilesTask(CalibCombineTask):
             min((handle.get(component="visitInfo") for handle in inputExpHandles), key=lambda vi: vi.id)
         )
 
-        traces = self.centroidTraces.run(combined, detectorMap, pfsConfig)
+        traces = self.centroidTraces.run(combined, detectorMap, pfsConfig, psf=psf)
         detectorMap = self.adjustDetectorMap.run(
             detectorMap,
             traces,

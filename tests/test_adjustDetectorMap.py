@@ -1,9 +1,11 @@
 import logging
+from types import SimpleNamespace
 import lsst.log
 
 import numpy as np
 
 import lsst.utils.tests
+from lsst.pipe.base import Struct
 from lsst.geom import Box2D
 import lsst.afw.image
 from lsst.afw.display import Display
@@ -44,7 +46,7 @@ def assertFitMetadata(testCase, task, results, lines):
         Line measurements given to the task.
     """
     metadata = task.metadata
-    for prefix in ("fit", "reserved", "final"):
+    for prefix in ("fit", "reserved", "reservedAll", "final", "finalLines", "finalTraces"):
         for suffix in FIT_STATISTICS:
             testCase.assertIn(prefix + suffix, metadata)
     testCase.assertGreaterEqual(metadata["fitNumAvailable"], metadata["fitNumLines"])
@@ -53,7 +55,18 @@ def assertFitMetadata(testCase, task, results, lines):
     used = (lines.status & ReferenceLineStatus.DETECTORMAP_USED) != 0
     reserved = (lines.status & ReferenceLineStatus.DETECTORMAP_RESERVED) != 0
     testCase.assertEqual(metadata["fitNumLines"], used.sum())
-    testCase.assertEqual(metadata["reservedNumLines"], reserved.sum())
+    # Outliers are rejected from the reserved lines' statistics
+    testCase.assertEqual(metadata["reservedNumAvailable"], reserved.sum())
+    testCase.assertLessEqual(metadata["reservedNumLines"], metadata["reservedNumAvailable"])
+    # ... but not from reservedAll*
+    testCase.assertGreaterEqual(metadata["reservedAllNumLines"], metadata["reservedNumLines"])
+    testCase.assertLessEqual(metadata["reservedAllNumLines"], metadata["reservedNumAvailable"])
+    # Reserved lines are never used
+    testCase.assertFalse(np.any(used & reserved))
+    # Lines and traces separately
+    testCase.assertEqual(
+        metadata["finalLinesNumLines"] + metadata["finalTracesNumLines"], metadata["finalNumLines"]
+    )
 
     # The final statistics are those returned
     testCase.assertEqual(metadata["finalChi2"], results.chi2)
@@ -85,19 +98,34 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         self.metadata = 123456
         self.darkTime = 12345.6
         self.identity = CalibIdentity("2020-01-01", 5, "x", 12345)
+        self.distorted = self.makeDistorted(1)
 
+    def makeDistorted(self, order: int) -> OpticalModelDetectorMap:
+        """Make a detectorMap with an inaccuracy to correct
+
+        Parameters
+        ----------
+        order : `int`
+            Order of the inaccuracy, which we will correct with
+            `AdjustDetectorMapTask`: 0 for an offset, 1 for linear terms too.
+
+        Returns
+        -------
+        distorted : `pfs.drp.stella.OpticalModelDetectorMap`
+            DetectorMap with the inaccuracy.
+        """
         distortionOrder = 5
         numCoeffs = PolynomialDistortion.getNumDistortionForOrder(distortionOrder)
         xDistortion = np.zeros(numCoeffs, dtype=float)
         yDistortion = np.zeros(numCoeffs, dtype=float)
 
-        # Introduce a low-order inaccuracy that we will correct with AdjustDetectorMapTask
         xDistortion[0] = 0.123
-        xDistortion[1] = -0.123
-        xDistortion[2] = 0.123
         yDistortion[0] = -0.321
-        yDistortion[1] = 0.321
-        yDistortion[2] = -0.321
+        if order >= 1:
+            xDistortion[1] = -0.123
+            xDistortion[2] = 0.123
+            yDistortion[1] = 0.321
+            yDistortion[2] = -0.321
 
         distortion = PolynomialDistortion(
             distortionOrder, Box2D(self.base.bbox), np.concatenate((xDistortion, yDistortion))
@@ -107,7 +135,7 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         metadata = lsst.daf.base.PropertyList()
         metadata.set("METADATA", self.metadata)
 
-        self.distorted = OpticalModelDetectorMap(
+        return OpticalModelDetectorMap(
             SlitModel(self.base, [distortion]),
             OpticsModel(self.base),
             DetectorModel(self.base.bbox),
@@ -146,11 +174,15 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         self.assertTrue(detMap.getVisitInfo() is not None)
         self.assertEqual(detMap.visitInfo.getDarkTime(), self.darkTime)
 
-    @methodParameters(flatFlux=(10, 200000, 1000),
-                      numLines=(50, 0, 50),
-                      traceTol=(0.05, 0.005, 0.07),
+    @methodParameters(flatFlux=(10, 200000, 1000, 1000, 1000),
+                      numLines=(50, 0, 50, 50, 50),
+                      traceTol=(0.05, 0.005, 0.07, 0.07, 0.07),
+                      badLine=(False, False, False, True, False),
+                      order=(1, 1, 1, 1, 0),
                       )
-    def testAdjustment(self, flatFlux=1000, numLines=0, arcFlux=10000, traceTol=1.0e-2):
+    def testAdjustment(
+        self, flatFlux=1000, numLines=0, arcFlux=10000, traceTol=1.0e-2, badLine=False, order=1
+    ):
         """Test adjustment of a detectorMap
 
         We construct a synthetic image with both trace and lines, and check that
@@ -164,7 +196,16 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
             Number of lines per fiber.
         arcFlux : `float`
             Flux in each line.
+        traceTol : `float`
+            Tolerance for the trace centroids (pixels).
+        badLine : `bool`
+            Corrupt the measurements of one line, as for a misidentified line
+            with high signal-to-noise? It should be rejected as a bad line.
+        order : `int`
+            Order of the inaccuracy in the detectorMap, and of the adjustment.
+            For order 0, we use the default configuration.
         """
+        self.distorted = self.makeDistorted(order)
         rng = np.random.RandomState(12345)
         pfsConfig = makeSyntheticPfsConfig(self.synthConfig, 1234567890, 12345)
         image = makeSyntheticFlat(self.synthConfig, flux=flatFlux, addNoise=True, rng=rng)
@@ -202,12 +243,20 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         centroidLines.config.doSubtractContinuum = False  # Can bias the measurements if we're off by a lot
         centroidTraces.config.fwhmCol = self.synthConfig.fwhm
         centroidTraces.config.fwhmRow = 0  # Don't smooth rows: the slope is too large
+        centroidTraces.config.doCorrectPsf = False  # No PSF model for the synthetic image
         centroidTraces.config.threshold = 20  # The traceTol values were set using this
         centroidTraces.config.searchRadius = 5  # Our distorted detectorMap can be a bit off
         if numLines > 0:
             lines = centroidLines.run(exposure, refLines, self.distorted, pfsConfig, fiberTraces)
         else:
             lines = ArcLineSet.empty()
+        if badLine:
+            # Offset one line by several pixels and make it the most precise measurement, so that it
+            # would dominate the fit if it weren't rejected.
+            badWavelength = np.unique(lines.wavelength)[numLines//2]
+            isBad = lines.wavelength == badWavelength
+            lines.data.loc[isBad, "y"] += 3.0
+            lines.data.loc[isBad, "yErr"] = 0.1*np.nanmin(lines.yErr)
         traces = centroidTraces.run(exposure, self.distorted, pfsConfig)
         for ff in np.unique(traces.fiberId):
             select = traces.fiberId == ff
@@ -222,7 +271,12 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
         logger.addHandler(handler)
 
         config = AdjustDetectorMapTask.ConfigClass()
-        config.order = 1
+        if order == 0:
+            self.assertEqual(config.order, 0)  # Default
+            self.assertEqual(config.traceIterations, 1)  # Default
+        else:
+            config.order = order
+        config.badLineMinNum = self.synthConfig.numFibers
         task = AdjustDetectorMapTask(log=logger, config=config)
 
         if display is not None:
@@ -250,6 +304,156 @@ class AdjustDetectorMapTestCase(lsst.utils.tests.TestCase):
 
         self.assertExpected(adjusted.detectorMap, checkWavelengths=(numLines > 0))
         assertFitMetadata(self, task, adjusted, lines)
+        if badLine:
+            isBad = lines.wavelength == badWavelength
+            used = (lines.status & ReferenceLineStatus.DETECTORMAP_USED) != 0
+            self.assertFalse(np.any(used[isBad]))
+            self.assertTrue(np.any(used[~isBad & (lines.description != "Trace")]))
+
+
+class FakeLines(SimpleNamespace):
+    """Minimal stand-in for an `ArcLineSet`, as used by ``rejectBadLines``"""
+    def __len__(self):
+        return len(self.wavelength)
+
+
+class ExclusionZoneTestCase(lsst.utils.tests.TestCase):
+    """Test the exclusion zone in the selection of good lines"""
+
+    def makeLines(self, fluxes):
+        """Make line measurements of three lines for several fibers
+
+        The first two lines are close together; the third is isolated.
+
+        Parameters
+        ----------
+        fluxes : `list` of `float`
+            Flux of each of the three lines.
+        """
+        wavelengths = [600.0, 600.1, 650.0]
+        numFibers = 5
+        fiberId = np.repeat(np.arange(1, numFibers + 1), len(wavelengths)).astype(np.int32)
+        wavelength = np.tile(wavelengths, numFibers)
+        flux = np.tile(fluxes, numFibers).astype(float)
+        num = len(fiberId)
+        return ArcLineSet.fromColumns(
+            fiberId=fiberId,
+            wavelength=wavelength,
+            x=np.full(num, 100.0),
+            y=np.full(num, 100.0),
+            xErr=np.full(num, 0.01),
+            yErr=np.full(num, 0.01),
+            xx=np.full(num, np.nan),
+            yy=np.full(num, np.nan),
+            xy=np.full(num, np.nan),
+            flux=flux,
+            fluxErr=np.full(num, 1.0),
+            fluxNorm=np.full(num, np.nan),
+            flag=np.zeros(num, dtype=bool),
+            status=np.full(num, int(ReferenceLineStatus.GOOD), dtype=np.int32),
+            description=["Fake"] * num,
+            transition=["UNKNOWN"] * num,
+            source=np.full(num, int(ReferenceLineSource.NONE), dtype=np.int32),
+        )
+
+    def getGood(self, lines, minRelativeIntensity):
+        """Return which wavelengths are good"""
+        config = AdjustDetectorMapTask.ConfigClass()
+        config.exclusionRadius = 1.0  # pixels
+        config.exclusionMinRelativeIntensity = minRelativeIntensity
+        task = AdjustDetectorMapTask(config=config)
+        good = task.getGoodLines(lines, dispersion=0.2)  # Exclusion radius of 0.2 nm
+        return [bool(np.all(good[lines.wavelength == wl])) for wl in (600.0, 600.1, 650.0)]
+
+    def testComparable(self):
+        """Lines of comparable flux exclude each other"""
+        lines = self.makeLines([1000.0, 500.0, 1000.0])
+        self.assertEqual(self.getGood(lines, 0.05), [False, False, True])
+
+    def testFainter(self):
+        """A much fainter neighbor doesn't exclude a bright line"""
+        lines = self.makeLines([1000.0, 10.0, 1000.0])
+        self.assertEqual(self.getGood(lines, 0.05), [True, False, True])
+        # Disabled
+        self.assertEqual(self.getGood(lines, 0.0), [False, False, True])
+
+
+class RejectBadLinesTestCase(lsst.utils.tests.TestCase):
+    """Test FitDetectorMapTask.rejectBadLines"""
+    def setUp(self):
+        self.rng = np.random.RandomState(12345)
+        self.numWavelengths = 20
+        self.numFibers = 50
+        self.wavelength = np.repeat(np.linspace(650, 950, self.numWavelengths), self.numFibers)
+        self.numLines = self.wavelength.size
+        self.yResid = self.rng.normal(0.0, 0.02, self.numLines)
+        self.task = AdjustDetectorMapTask()
+
+    def rejectBadLines(self, yResid, isTrace=None, selection=None):
+        """Run ``rejectBadLines`` on the residuals
+
+        Parameters
+        ----------
+        yResid : `np.ndarray` of `float`
+            Spectral residuals (pixels).
+        isTrace : `np.ndarray` of `bool`, optional
+            Which measurements are traces; defaults to none of them.
+        selection : `np.ndarray` of `bool`, optional
+            Which measurements were used in the fit; defaults to all of them.
+
+        Returns
+        -------
+        keep : `np.ndarray` of `bool`
+            Which measurements to keep.
+        """
+        if isTrace is None:
+            isTrace = np.zeros(self.numLines, dtype=bool)
+        if selection is None:
+            selection = np.ones(self.numLines, dtype=bool)
+        lines = FakeLines(wavelength=self.wavelength)
+        stats = Struct(
+            xResid=np.zeros(self.numLines),
+            yResid=yResid,
+            isTrace=isTrace,
+            selection=selection,
+        )
+        return self.task.rejectBadLines(stats, lines)
+
+    def testNoBadLines(self):
+        """Nothing is rejected if all lines are good"""
+        self.assertTrue(np.all(self.rejectBadLines(self.yResid)))
+
+    def testBadLines(self):
+        """Bad lines are rejected, even if they bias the fit"""
+        bias = 0.3  # The fit has been dragged by the bad lines
+        yResid = self.yResid + bias
+        badIndices = [3, 11, 17]
+        isBad = np.isin(self.wavelength, np.unique(self.wavelength)[badIndices])
+        yResid[isBad] -= 3.0
+        keep = self.rejectBadLines(yResid)
+        np.testing.assert_array_equal(keep, ~isBad)
+
+    def testThreshold(self):
+        """Departures smaller than badLineMinThreshold are not rejected"""
+        yResid = self.yResid.copy()
+        isSmall = self.wavelength == np.unique(self.wavelength)[5]
+        isLarge = self.wavelength == np.unique(self.wavelength)[6]
+        yResid[isSmall] += 0.5*self.task.config.badLineMinThreshold
+        yResid[isLarge] += 2.0*self.task.config.badLineMinThreshold
+        keep = self.rejectBadLines(yResid)
+        np.testing.assert_array_equal(keep, ~isLarge)
+
+    def testSparseLines(self):
+        """Lines with too few measurements aren't tested, nor are traces"""
+        yResid = self.yResid.copy()
+        isBad = self.wavelength == np.unique(self.wavelength)[7]
+        yResid[isBad] += 3.0
+        selection = np.ones(self.numLines, dtype=bool)
+        selection[np.flatnonzero(isBad)[self.task.config.badLineMinNum - 1:]] = False
+        self.assertTrue(np.all(self.rejectBadLines(yResid, selection=selection)))
+
+        isTrace = isBad.copy()
+        self.assertTrue(np.all(self.rejectBadLines(yResid, isTrace=isTrace)))
 
 
 class AdjustDetectorMapQuartzTestCase(lsst.utils.tests.TestCase):
@@ -354,6 +558,7 @@ class AdjustDetectorMapQuartzTestCase(lsst.utils.tests.TestCase):
         centroidTraces = CentroidTracesTask()
         centroidTraces.config.fwhmCol = self.synthConfig.fwhm
         centroidTraces.config.searchRadius = 13  # We've made a fairly large distortion
+        centroidTraces.config.doCorrectPsf = False  # No PSF model for the synthetic image
         lines = ArcLineSet.empty()
         traces = centroidTraces.run(exposure, self.distorted, self.pfsConfig)
         self.assertEqual(np.unique(traces.fiberId).size, self.synthConfig.numFibers)
