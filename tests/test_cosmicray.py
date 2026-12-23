@@ -1,17 +1,61 @@
+from collections.abc import Sequence
+
 import numpy as np
 
 import lsst.afw.image as afwImage
+import lsst.geom
 import lsst.utils.tests
+from lsst.afw.cameraGeom import Detector
 from lsst.afw.cameraGeom.testUtils import DetectorWrapper
 
 from pfs.drp.stella.cosmicray import CosmicRayConfig, CosmicRayTask, findSlowProtons
 from pfs.drp.stella.tests import runTests
 
 
+def makeDetector(
+    bbox: lsst.geom.Box2I,
+    name: str = "b1",
+    saturations: Sequence[float] = (65000.0, 65000.0, 65000.0, 65000.0),
+    gain: float = 1.0,
+) -> Detector:
+    """Build a detector whose amplifiers are vertical strips tiling ``bbox``
+
+    The amplifiers of `DetectorWrapper` itself all share a bbox that hangs
+    off the image, with zero saturation.
+
+    Parameters
+    ----------
+    bbox : `lsst.geom.Box2I`
+        Bounding box of the detector.
+    name : `str`
+        Name of the detector.
+    saturations : sequence of `float`
+        Saturation level (ADU) of each amplifier; also sets the number of
+        amplifiers, which must divide the width of ``bbox``.
+    gain : `float`
+        Gain of all amplifiers.
+
+    Returns
+    -------
+    detector : `lsst.afw.cameraGeom.Detector`
+        The detector.
+    """
+    numAmps = len(saturations)
+    width = bbox.getWidth()//numAmps
+    assert width*numAmps == bbox.getWidth()
+    builder = DetectorWrapper(name=name, id=1, numAmps=numAmps, bbox=bbox).detector.rebuild()
+    for ii, (ampBuilder, saturation) in enumerate(zip(builder.getAmplifiers(), saturations)):
+        corner = lsst.geom.Point2I(bbox.getMinX() + ii*width, bbox.getMinY())
+        ampBuilder.setBBox(lsst.geom.Box2I(corner, lsst.geom.Extent2I(width, bbox.getHeight())))
+        ampBuilder.setSaturation(saturation)
+        ampBuilder.setGain(gain)
+    return builder.finish()
+
+
 def makeExposure(detectorName: str) -> afwImage.ExposureF:
     """Build a tiny exposure on a named detector, with no metadata"""
     exposure = afwImage.ExposureF(8, 8)
-    exposure.setDetector(DetectorWrapper(name=detectorName, id=1).detector)
+    exposure.setDetector(makeDetector(exposure.getBBox(), name=detectorName))
     return exposure
 
 
@@ -225,16 +269,67 @@ class SlowProtonTestCase(lsst.utils.tests.TestCase):
 class VarianceTestCase(lsst.utils.tests.TestCase):
     """Finding CRs in multiple exposures"""
 
-    def testVarianceUnchanged(self):
-        """Finding CRs doesn't modify the variance of the exposures"""
+    def makeExposures(
+        self, background: float = 1000.0, saturations: Sequence[float] = (65000.0,)*4
+    ) -> list[afwImage.ExposureF]:
+        """Make a pair of flat exposures with Poisson-like noise
+
+        Parameters
+        ----------
+        background : `float`
+            Background level (electrons).
+        saturations : sequence of `float`
+            Saturation level (ADU) of each amplifier; the gain is unity.
+
+        Returns
+        -------
+        exposures : `list` of `lsst.afw.image.ExposureF`
+            The exposures.
+        """
         rng = np.random.default_rng(12345)
         exposures = []
         for _ in range(2):
             exposure = afwImage.ExposureF(100, 100)
-            exposure.setDetector(DetectorWrapper(name="b1", id=1).detector)
-            exposure.image.array[:] = 1000.0 + rng.normal(0.0, np.sqrt(1000.0), (100, 100))
-            exposure.variance.array[:] = 1000.0
+            exposure.setDetector(makeDetector(exposure.getBBox(), saturations=saturations))
+            exposure.image.array[:] = background + rng.normal(0.0, np.sqrt(background), (100, 100))
+            exposure.variance.array[:] = background
             exposures.append(exposure)
+        return exposures
+
+    def addSaturatedEvent(
+        self, exposure: afwImage.ExposureF, background: float, sigma: float = 1.0
+    ) -> np.ndarray:
+        """Add an event whose saturated core ISR has interpolated
+
+        Like the event at (3967, 52) in b1 of visit 156279 (for ``sigma=1``):
+        the saturated core is interpolated to the background, leaving
+        unsaturated pixels below the core threshold.
+
+        Parameters
+        ----------
+        exposure : `lsst.afw.image.ExposureF`
+            Exposure to which to add the event; modified.
+        background : `float`
+            Background level (electrons), to which the core is interpolated.
+        sigma : `float`
+            Gaussian width of the event (pixels).
+
+        Returns
+        -------
+        blob : `numpy.ndarray`
+            The flux added for the event, before interpolating the core.
+        """
+        yy, xx = np.indices(exposure.image.array.shape)
+        blob = 15000.0*np.exp(-0.5*((xx - 40)**2 + (yy - 50)**2)/sigma**2)
+        saturated = blob > 9000.0  # For sigma=1, a cross of five pixels
+        exposure.image.array[:] += blob
+        exposure.image.array[saturated] = background  # Interpolated by ISR
+        exposure.mask.array[saturated] |= exposure.mask.getPlaneBitMask("SAT")
+        return blob
+
+    def testVarianceUnchanged(self):
+        """Finding CRs doesn't modify the variance of the exposures"""
+        exposures = self.makeExposures()
         exposures[1].image.array[50:53, 40] += 5000.0
         variances = [exp.variance.array.copy() for exp in exposures]
         CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").run(exposures)
@@ -244,25 +339,9 @@ class VarianceTestCase(lsst.utils.tests.TestCase):
 
     def testSaturatedEvent(self):
         """Pixels saturated in only one exposure can seed a slow proton"""
-        rng = np.random.default_rng(12345)
-        exposures = []
-        for _ in range(2):
-            exposure = afwImage.ExposureF(100, 100)
-            exposure.setDetector(DetectorWrapper(name="b1", id=1).detector)
-            exposure.image.array[:] = 1000.0 + rng.normal(0.0, np.sqrt(1000.0), (100, 100))
-            exposure.variance.array[:] = 1000.0
-            exposures.append(exposure)
-        # Like the event at (3967, 52) in b1 of visit 156279: a narrow event, whose saturated core
-        # ISR has interpolated to the background, leaving unsaturated pixels below the core threshold
-        yy, xx = np.indices((100, 100))
-        blob = 15000.0*np.exp(-0.5*((xx - 40)**2 + (yy - 50)**2))
-        saturated = np.zeros((100, 100), dtype=bool)
-        saturated[49:52, 40] = True
-        saturated[50, 39:42] = True
-        exposures[1].image.array[:] += blob
-        exposures[1].image.array[saturated] = 1000.0  # Interpolated by ISR
+        exposures = self.makeExposures()
+        blob = self.addSaturatedEvent(exposures[1], 1000.0)
         satBit = exposures[1].mask.getPlaneBitMask("SAT")
-        exposures[1].mask.array[saturated] |= satBit
         for exp in exposures:
             exp.mask.array[0:5, 0:5] |= satBit  # Saturated in all exposures: not a CR
         CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").run(exposures)
@@ -271,16 +350,54 @@ class VarianceTestCase(lsst.utils.tests.TestCase):
         for exp in exposures:
             self.assertFalse(np.any(exp.mask.array[0:5, 0:5] & crBit))
 
+    def testSaturationLevel(self):
+        """The detector's saturation level lets a saturated event stand out
+
+        On a bright background, the core threshold alone doesn't exceed the
+        minimum contrast, so the event is only found if the saturated pixels
+        are taken to be at the saturation level. The event is wide enough that
+        the morphological CR finder doesn't flag any of it (which would make it
+        a seed regardless).
+        """
+        background = 3000.0
+        config = CosmicRayConfig()
+        self.assertLess(config.slowProtonCoreThreshold, config.slowProtonMinContrast*background)
+        self.assertGreater(65000.0, 2*config.slowProtonMinContrast*background)
+        for saturation, expectFound in ((65000.0, True), (np.nan, False)):
+            with self.subTest(saturation=saturation):
+                exposures = self.makeExposures(background, (saturation,)*4)
+                blob = self.addSaturatedEvent(exposures[1], background, sigma=4.0)
+                CosmicRayTask(config=config, name="cosmicray").run(exposures)
+                crBit = exposures[1].mask.getPlaneBitMask("CR")
+                found = (exposures[1].mask.array[blob > 1000.0] & crBit) != 0
+                self.assertEqual(np.all(found), expectFound)
+                self.assertEqual(np.any(found), expectFound)
+
 
 class SaturationLevelTestCase(lsst.utils.tests.TestCase):
     """The saturation level of each pixel, in electrons"""
 
-    def testOriginalGain(self):
-        """The level uses the gains recorded by ISR, not the reset gains in the detector"""
+    def makeExposure(self, saturations: Sequence[float]) -> tuple[afwImage.ExposureF, np.ndarray]:
+        """Make an 8x8 exposure with original gains recorded by ISR
+
+        The detector gain (unity) differs from the original gains.
+
+        Parameters
+        ----------
+        saturations : sequence of `float`
+            Saturation level (ADU) of each amplifier.
+
+        Returns
+        -------
+        exposure : `lsst.afw.image.ExposureF`
+            The exposure.
+        expected : `numpy.ndarray`
+            Expected saturation level of each pixel (electrons).
+        """
         exposure = afwImage.ExposureF(8, 8)
-        exposure.setDetector(DetectorWrapper(name="b1", id=1).detector)
+        exposure.setDetector(makeDetector(exposure.getBBox(), saturations=saturations))
         metadata = exposure.getMetadata()
-        expected = np.empty((8, 8))
+        expected = np.full((8, 8), np.nan)
         for ii, amp in enumerate(exposure.getDetector()):
             gain = 1.1 + 0.01*ii
             metadata[f"PFS AMP{amp.getName()} GAIN ORIG"] = gain
@@ -288,7 +405,36 @@ class SaturationLevelTestCase(lsst.utils.tests.TestCase):
             yy = slice(box.getMinY(), box.getMaxY() + 1)
             xx = slice(box.getMinX(), box.getMaxX() + 1)
             expected[yy, xx] = amp.getSaturation()*gain
-        level = CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").getSaturationLevel(exposure)
+        return exposure, expected
+
+    def getSaturationLevel(self, exposure: afwImage.ExposureF) -> np.ndarray:
+        """Return the saturation level of each pixel"""
+        return CosmicRayTask(config=CosmicRayConfig(), name="cosmicray").getSaturationLevel(exposure)
+
+    def testOriginalGain(self):
+        """The level uses the gains recorded by ISR, not the reset gains in the detector"""
+        exposure, expected = self.makeExposure((1000.0, 1100.0, 1200.0, 1300.0))
+        self.assertTrue(np.all(np.isfinite(expected)))
+        np.testing.assert_allclose(self.getSaturationLevel(exposure), expected)
+
+    def testSubimage(self):
+        """The level of a subimage, whose amplifiers extend beyond it"""
+        exposure, expected = self.makeExposure((1000.0, 1100.0, 1200.0, 1300.0))
+        for corner, extent in (((3, 2), (4, 5)), ((4, 0), (4, 8)), ((0, 0), (1, 1))):
+            with self.subTest(corner=corner, extent=extent):
+                box = lsst.geom.Box2I(lsst.geom.Point2I(*corner), lsst.geom.Extent2I(*extent))
+                level = self.getSaturationLevel(afwImage.ExposureF(exposure, box))
+                yy = slice(box.getMinY(), box.getMaxY() + 1)
+                xx = slice(box.getMinX(), box.getMaxX() + 1)
+                self.assertTrue(np.all(np.isfinite(expected[yy, xx])))
+                np.testing.assert_allclose(level, expected[yy, xx])
+
+    def testNanSaturation(self):
+        """An amplifier without a saturation level has an unknown level"""
+        exposure, expected = self.makeExposure((1000.0, np.nan, 1200.0, 1300.0))
+        level = self.getSaturationLevel(exposure)
+        self.assertTrue(np.all(np.isnan(level[:, 2:4])))
+        self.assertTrue(np.all(np.isfinite(np.delete(level, [2, 3], axis=1))))
         np.testing.assert_allclose(level, expected)
 
     def testNoDetector(self):
