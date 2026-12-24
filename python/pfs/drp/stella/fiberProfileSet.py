@@ -103,9 +103,6 @@ class FiberProfileSet:
         maskPlanes: Optional[Iterable[str]] = None,
         visitInfo: Optional[VisitInfo] = None,
         metadata: Optional[PropertyList] = None,
-        edgeMinWeight: Optional[float] = None,
-        edgeMinRowFlux: float = 0.1,
-        edgeMinLength: int = 20,
     ) -> "FiberProfileSet":
         """Construct a `FiberProfileSet` from measuring images
 
@@ -147,21 +144,6 @@ class FiberProfileSet:
             Parameters characterising the visit.
         metadata : `lsst.daf.base.PropertyList`, optional
             Keyword-value metadata, used for the header.
-        edgeMinWeight : `float`, optional
-            If set, add shorter swaths within the first and last half-swath of
-            the detector, so the profile is measured closer to the edges. Each
-            has at least this fraction of the weight (sum of the fibers' flux)
-            of the median regular swath, so their profiles' noise is at most
-            about ``edgeMinWeight**-0.5`` times that of the regular swaths.
-            These swaths are also interleaved by half. If ``None``, no
-            additional swaths are used.
-        edgeMinRowFlux : `float`, optional
-            The additional swaths stop, going towards the edge, at the first
-            row whose weight is less than this fraction of the median row's:
-            where the fibers are faint, errors in the background would be fit
-            into the profiles.
-        edgeMinLength : `int`, optional
-            Minimum length of the additional swaths, in rows.
 
         Returns
         -------
@@ -205,24 +187,14 @@ class FiberProfileSet:
         # Minimum of four bounds produces two swaths, so we can interpolate.
         numSwaths = max(4, int(np.ceil(2*height/swathSize)))
         bounds = np.linspace(0, height - 1, numSwaths, dtype=int)
-        swaths = list(zip(bounds[:-2], bounds[2:]))
-
-        # Weight of each row in the swath fits. Each swath's profile is assigned to the mean row of the data
-        # that actually went into it, rather than the middle of the swath (the edges of the detector are often
-        # faint, or masked), and the additional edge swaths are chosen by weight.
-        rowWeight = calculateRowWeights(imageList, centerList, normList, badBitmask)
-        if edgeMinWeight is not None:
-            lowEdge, highEdge = calculateEdgeSwaths(rowWeight, bounds, edgeMinWeight, edgeMinRowFlux,
-                                                    edgeMinLength)
-            swaths = lowEdge + swaths + highEdge
 
         profileList = defaultdict(list)  # List of profiles as a function of fiberId
         yProfile = []  # List of mean row
-        for yMin, yMax in swaths:
+        for yMin, yMax in zip(bounds[:-2], bounds[2:]):
             profiles, masks = fitSwathProfiles(imageList, centerList, normList, fiberId.astype(np.int32),
                                                yMin, yMax, badBitmask, oversample, radius, rejIter, rejThresh,
                                                matrixTol)
-            yProfile.append(meanRow(rowWeight, yMin, yMax))
+            yProfile.append(0.5*(yMin + yMax))  # XXX this doesn't account for masked rows
             for ff, pp, mm in zip(fiberId, profiles, masks):
                 pp = np.ma.MaskedArray(pp, mm)
                 # Normalise by the integral over the whole profile, interpolating over masked nodes.
@@ -236,11 +208,8 @@ class FiberProfileSet:
                     norm = np.nan
                 profileList[ff].append(pp/norm*oversample)
 
-        # FiberTrace.fromProfile requires the rows to be increasing
-        order = np.argsort(yProfile, kind="stable")
-        yProfile = np.array(yProfile)[order]
-        return cls({ff: FiberProfile(radius, oversample, yProfile,
-                                     np.ma.masked_array([profileList[ff][ii] for ii in order])) for
+        return cls({ff: FiberProfile(radius, oversample, np.array(yProfile),
+                                     np.ma.masked_array(profileList[ff])) for
                     ff in fiberId}, identity, visitInfo, metadata)
 
     @property
@@ -684,156 +653,3 @@ class FiberProfileSet:
             indices = np.argpartition(np.abs(goodFibers - fiberId), np.arange(nearest))[:nearest]
             neighbors = goodFibers[indices]
             self[fiberId] = self.average(neighbors)
-
-
-def calculateRowWeights(imageList, centerList, normList, badBitmask) -> np.ndarray:
-    """Calculate the weight of each row in the swath profile fits
-
-    The swath fit weights each pixel by the square of the fiber's flux times
-    the inverse variance, and ignores masked pixels and fibers without a finite
-    flux. When the variance is dominated by the fiber's own photons, that is
-    proportional to the flux, so we approximate the weight of each row as the
-    sum over images and fibers of the flux, for fibers whose central pixel is
-    unmasked. Each fiber's flux is limited to ten times its median, so that a
-    few bad values can't dominate a swath.
-
-    Parameters
-    ----------
-    imageList : iterable of `lsst.afw.image.MaskedImage`
-        Images from which the profiles are measured.
-    centerList : iterable of `numpy.ndarray` of `float` with shape ``(Nfibers, Nrows)``
-        Center of each trace as a function of row, for each image.
-    normList : iterable of `numpy.ndarray` of `float` with shape ``(Nfibers, Nrows)``
-        Flux of each trace as a function of row, for each image.
-    badBitmask : `int`
-        Bitmask of mask planes to ignore.
-
-    Returns
-    -------
-    weight : `numpy.ndarray` of `float` with shape ``(Nrows,)``
-        Weight of each row.
-    """
-    height = imageList[0].getHeight()
-    width = imageList[0].getWidth()
-    weight = np.zeros(height, dtype=float)
-    rows = np.arange(height)
-    for image, centers, norm in zip(imageList, centerList, normList):
-        xx = np.rint(centers).astype(int)
-        inside = (xx >= 0) & (xx < width)
-        xx = np.clip(xx, 0, width - 1)
-        good = inside & np.isfinite(norm) & np.isfinite(centers)
-        good &= (image.mask.array[rows[np.newaxis, :], xx] & badBitmask) == 0
-        good &= np.isfinite(image.image.array[rows[np.newaxis, :], xx])
-        flux = np.where(good, np.asarray(norm, dtype=float), np.nan)
-        with np.errstate(invalid="ignore"):
-            limit = 10*np.nanmedian(flux, axis=1, keepdims=True)
-            flux = np.clip(flux, 0.0, np.where(np.isfinite(limit) & (limit > 0), limit, 0.0))
-        weight += np.nan_to_num(flux).sum(axis=0)
-    return weight
-
-
-def meanRow(weight: np.ndarray, yMin: int, yMax: int) -> float:
-    """Return the weighted mean row of a swath
-
-    Parameters
-    ----------
-    weight : `numpy.ndarray` of `float` with shape ``(Nrows,)``
-        Weight of each row, from `calculateRowWeights`.
-    yMin : `int`
-        First row of the swath (inclusive).
-    yMax : `int`
-        Last row of the swath (exclusive, as in ``fitSwathProfiles``).
-
-    Returns
-    -------
-    row : `float`
-        Weighted mean row; the middle of the swath if no row has any weight.
-    """
-    ww = weight[yMin:yMax]
-    total = ww.sum()
-    if not np.isfinite(total) or total <= 0:
-        return 0.5*(yMin + yMax - 1)
-    return float(np.sum(ww*np.arange(yMin, yMax))/total)
-
-
-def calculateEdgeSwaths(
-    rowWeight: np.ndarray,
-    bounds: np.ndarray,
-    minWeight: float,
-    minRowFlux: float = 0.1,
-    minLength: int = 20,
-) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]]]:
-    """Choose additional swaths near the edges of the detector, by weight
-
-    The regular swaths are ``(bounds[ii], bounds[ii + 2])``, interleaved by
-    half. Within the first half-swath (``bounds[0]`` to ``bounds[1]``) and the
-    last (``bounds[-2]`` to ``bounds[-1]``) we divide the rows into blocks,
-    working outwards from the inner boundary, each with at least half of
-    ``minWeight`` times the weight of the median regular swath and at least
-    ``minLength/2`` rows. Pairs of consecutive blocks form the additional
-    swaths, so these are also interleaved by half. Going outwards, we stop at
-    the first row whose weight is less than ``minRowFlux`` times the median
-    row's; a final block that is too light is merged into the previous one.
-
-    Parameters
-    ----------
-    rowWeight : `numpy.ndarray` of `float` with shape ``(Nrows,)``
-        Weight of each row, from `calculateRowWeights`.
-    bounds : `numpy.ndarray` of `int`
-        Bounds of the regular half-swaths.
-    minWeight : `float`
-        Minimum weight of an additional swath, as a fraction of the median
-        weight of the regular swaths.
-    minRowFlux : `float`, optional
-        Minimum weight of a row to be included, as a fraction of the median
-        row's weight.
-    minLength : `int`, optional
-        Minimum length of an additional swath, in rows.
-
-    Returns
-    -------
-    low, high : `list` of `tuple` (`int`, `int`)
-        Additional swaths (first row inclusive, last row exclusive, as for
-        ``fitSwathProfiles``) at the low and high ends of the detector, in
-        increasing order of row.
-    """
-    regular = [rowWeight[yMin:yMax].sum() for yMin, yMax in zip(bounds[:-2], bounds[2:])]
-    target = 0.5*minWeight*np.median(regular)  # for each block (half a swath)
-    rowMin = minRowFlux*np.median(rowWeight)
-    halfLength = max(1, int(np.ceil(0.5*minLength)))
-    if not np.isfinite(target) or target <= 0:
-        return [], []
-
-    def makeBlocks(rows):
-        """Divide ``rows`` (in order from the inner boundary outwards) into blocks
-
-        Returns a list of lists of rows, in the same order.
-        """
-        blocks = []
-        current = []
-        weight = 0.0
-        for yy in rows:
-            if rowWeight[yy] < rowMin:
-                break
-            current.append(yy)
-            weight += rowWeight[yy]
-            if weight >= target and len(current) >= halfLength:
-                blocks.append(current)
-                current = []
-                weight = 0.0
-        if current and blocks:
-            blocks[-1] += current  # too light for a block of its own
-        return blocks
-
-    def toSwaths(blocks):
-        """Convert pairs of consecutive blocks to swaths"""
-        swaths = []
-        for inner, outer in zip(blocks[:-1], blocks[1:]):
-            rows = inner + outer
-            swaths.append((min(rows), max(rows) + 1))
-        return sorted(swaths)
-
-    low = toSwaths(makeBlocks(range(bounds[1] - 1, bounds[0] - 1, -1)))
-    # Like the regular swaths, the last row is excluded
-    high = toSwaths(makeBlocks(range(bounds[-2], bounds[-1])))
-    return low, high
