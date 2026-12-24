@@ -45,6 +45,21 @@ class BuildFiberProfilesConfig(Config):
     centerFit = ConfigurableField(target=FitPolynomialTask, doc="Fit polynomial to trace centroids")
     badFibers = ListField(dtype=int, default=[], doc="Fibers to ignore (e.g., bad but not recorded as such")
     profileSwath = Field(dtype=float, default=300, doc="Length of swaths to use for calculating profile")
+    profileEdgeMinWeight = Field(
+        dtype=float,
+        default=0.25,
+        optional=True,
+        doc="Add shorter swaths within the first and last half-swath, each with at least this fraction of "
+        "the weight (fiber flux) of the median swath, so profiles are measured closer to the detector edges; "
+        "None for no additional swaths",
+    )
+    profileEdgeMinRowFlux = Field(
+        dtype=float,
+        default=0.1,
+        doc="Additional edge swaths stop at the first row (going outwards) whose weight is less than this "
+        "fraction of the median row's, so faint rows don't fit background errors into the profiles",
+    )
+    profileEdgeMinLength = Field(dtype=int, default=20, doc="Minimum length (rows) of additional edge swaths")
     profileRadius = Field(dtype=int, default=5, doc="Radius about the peak for profile")
     profileOversample = Field(dtype=int, default=10, doc="Oversample factor for profile")
     profileRejIter = Field(dtype=int, default=1, doc="Rejection iterations for profile")
@@ -277,6 +292,9 @@ class BuildFiberProfilesTask(Task):
             self.config.mask,
             exposureList[0].getInfo().getVisitInfo(),
             exposureList[0].getMetadata(),
+            edgeMinWeight=self.config.profileEdgeMinWeight,
+            edgeMinRowFlux=self.config.profileEdgeMinRowFlux,
+            edgeMinLength=self.config.profileEdgeMinLength,
         )
 
         replaceBadFibers(fiberId, profiles, normList)
@@ -340,6 +358,9 @@ class BuildFiberProfilesTask(Task):
                 self.config.mask,
                 exposureList[0].getInfo().getVisitInfo(),
                 exposureList[0].getMetadata(),
+                edgeMinWeight=self.config.profileEdgeMinWeight,
+                edgeMinRowFlux=self.config.profileEdgeMinRowFlux,
+                edgeMinLength=self.config.profileEdgeMinLength,
             )
 
             replaceBadFibers(fiberId, profiles, normList)
