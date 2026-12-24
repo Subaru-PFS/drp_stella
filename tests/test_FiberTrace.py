@@ -221,17 +221,24 @@ class FiberTraceTestCase(lsst.utils.tests.TestCase):
         self.assertSpectrumValues(spectrum, image=expectImage, variance=expectVariance,
                                   mask=expectMask, imageTol=1.0e-14, varianceTol=1.0e-6)
 
+    def normalizedTrace(self):
+        """Return the trace normalised to unit sum in each row"""
+        trace = self.trace.image.array.astype(float)
+        return trace/trace.sum(axis=1)[:, np.newaxis]
+
     def testConstructImage(self):
         """Test construction of image from the spectrum
 
-        Reverse process of extraction.
+        Reverse process of extraction: the flux is the amplitude of the trace
+        normalised to unit sum in each row.
         """
         spectrum = drpStella.Spectrum(self.fullDims.getY(), self.fiberId)
         spectrum.flux[self.xy0.getY():self.xy0.getY() + self.height] = 1.0
         image = self.fiberTrace.constructImage(spectrum, self.bbox)
         self.assertEqual(image.getBBox(), self.bbox)
 
-        expected = self.subimage.image.array
+        expected = self.normalizedTrace()
+        self.assertFloatsAlmostEqual(expected.sum(axis=1), 1.0, atol=1.0e-6)
         self.assertFloatsAlmostEqual(image[self.bbox, lsst.afw.image.PARENT].array, expected, atol=1.0e-7)
         image[self.bbox, lsst.afw.image.PARENT].set(0.0)
         self.assertFloatsEqual(image.array, 0.0)
@@ -255,7 +262,7 @@ class FiberTraceTestCase(lsst.utils.tests.TestCase):
         spectrum = drpStella.Spectrum(self.fullDims.getY(), self.fiberId)
         spectrum.flux[self.xy0.getY():self.xy0.getY() + self.height] = 1.0
         expected = lsst.afw.image.ImageF(lsst.geom.Box2I(lsst.geom.Point2I(0, 0), self.fullDims))
-        expected[self.bbox, lsst.afw.image.PARENT].array[:] = self.subimage.image.array
+        expected[self.bbox, lsst.afw.image.PARENT].array[:] = self.normalizedTrace()
 
         # Image containing the trace, and images with a different origin that partially overlap
         offset = lsst.geom.Extent2I(self.width//2, self.height//2)

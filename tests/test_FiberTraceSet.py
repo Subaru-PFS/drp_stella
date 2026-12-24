@@ -414,8 +414,8 @@ class FiberTraceSetTestCase(lsst.utils.tests.TestCase):
         for ii in (1, 2, 3, 4):  # Fibers whose traces and neighbors' overlaps are entirely in the sub-image
             self.assertFloatsAlmostEqual(sub[ii].norm, full[ii].norm[yStart:yStop], rtol=1.0e-6)
             self.assertFloatsAlmostEqual(sub[ii].flux, full[ii].flux[yStart:yStop], rtol=1.0e-5)
-            # The extracted flux is in units of the trace normalization
-            self.assertFloatsAlmostEqual(sub[ii].flux, flux*sub[ii].norm, rtol=1.0e-4)
+            # makeImage uses the same trace normalization as extraction, so we recover the input flux
+            self.assertFloatsAlmostEqual(sub[ii].flux, flux, rtol=1.0e-4)
 
 
 class TestMemory(lsst.utils.tests.MemoryTestCase):

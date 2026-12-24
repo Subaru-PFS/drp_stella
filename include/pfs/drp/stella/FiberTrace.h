@@ -64,6 +64,9 @@ class FiberTrace {
     /**
      * @brief Return an image containing the reconstructed 2D spectrum of the FiberTrace
      *
+     * The flux is in the units of the extraction (FiberTraceSet::extractSpectra): the model is
+     * flux*trace/sum(trace) in each row, with the sum over the pixels in the FIBERTRACE mask plane.
+     *
      * @param spectrum : 1D spectrum to reconstruct the 2D image from
      * @param bbox : bounding box of image
      */
@@ -75,6 +78,9 @@ class FiberTrace {
     /**
      * @brief Return an image containing the reconstructed 2D spectrum of the FiberTrace
      *
+     * The flux is in the units of the extraction (FiberTraceSet::extractSpectra): the model is
+     * flux*trace/sum(trace) in each row, with the sum over the pixels in the FIBERTRACE mask plane.
+     *
      * @param spectrum : 1D spectrum to reconstruct the 2D image from
      */
     std::shared_ptr<Image> constructImage(Spectrum const& spectrum) const {
@@ -83,6 +89,9 @@ class FiberTrace {
 
     /**
      * @brief Create an image containing the reconstructed 2D spectrum of the FiberTrace
+     *
+     * The flux is in the units of the extraction (FiberTraceSet::extractSpectra): the model is
+     * flux*trace/sum(trace) in each row, with the sum over the pixels in the FIBERTRACE mask plane.
      *
      * @param image : image into which to reconstruct trace
      * @param spectrum : 1D spectrum to reconstruct the 2D image from
@@ -94,6 +103,9 @@ class FiberTrace {
 
     /**
      * @brief Create an image containing the reconstructed 2D spectrum of the FiberTrace
+     *
+     * The flux is in the units of the extraction (FiberTraceSet::extractSpectra): the model is
+     * flux*trace/sum(trace) in each row, with the sum over the pixels in the FIBERTRACE mask plane.
      *
      * @param image : image into which to reconstruct trace
      * @param flux : flux values to use
