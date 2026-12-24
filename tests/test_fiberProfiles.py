@@ -82,7 +82,8 @@ class MaskedSwathTestCase(lsst.utils.tests.TestCase):
     def makeProfile(self, rows, sigmas, masks):
         """Make a FiberProfile with a Gaussian of the given width per swath"""
         radius, oversample = 5, 3
-        xx = (np.arange(2*int((radius + 1)*oversample + 0.5) + 1) - int((radius + 1)*oversample + 0.5))/oversample
+        center = int((radius + 1)*oversample + 0.5)
+        xx = (np.arange(2*center + 1) - center)/oversample
         profiles = np.array([np.exp(-0.5*(xx/ss)**2)/ss/np.sqrt(2*np.pi) for ss in sigmas])
         return FiberProfile(radius, oversample, np.array(rows, dtype=float),
                             np.ma.masked_array(profiles, mask=np.array(masks)))
@@ -98,7 +99,8 @@ class MaskedSwathTestCase(lsst.utils.tests.TestCase):
         rows = [100, 300, 500]
         sigmas = [1.5, 1.7, 1.9]
         size = 2*int(6*3 + 0.5) + 1
-        expected = self.makeProfile([rows[0], rows[2]], [sigmas[0], sigmas[2]], np.zeros((2, size), dtype=bool))
+        noMask = np.zeros((2, size), dtype=bool)
+        expected = self.makeProfile([rows[0], rows[2]], [sigmas[0], sigmas[2]], noMask)
         expectTrace = expected.makeFiberTrace(dims, lambda yy: np.full_like(yy, 24.3, dtype=float), 1)
         allMasked = np.ones(size, dtype=bool)
         threeGood = np.ones(size, dtype=bool)
