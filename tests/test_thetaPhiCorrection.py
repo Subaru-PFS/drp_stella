@@ -105,6 +105,26 @@ class ThetaPhiCorrectionTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(self.pfsArm.norm, self.norm*result.factor[:, None], rtol=1e-6)
         self.assertFloatsAlmostEqual(1 + self.pfsArm.notes.pfiCorrection, result.factor, rtol=1e-6)
 
+    def testSkyPlane(self):
+        """corrSky (gamma) multiplies spectra of the sky only, at every fiber (cobraHome included)"""
+        task = ThetaPhiCorrectionTask()
+        lamp = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, self.fine, "r")
+        self.assertFloatsEqual(lamp.corrSky, 1.0)                  # no gamma in the model
+        self.model.gamma["r"] = (6.6e-5, 9.8e-5)
+        lamp = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, self.fine, "r")
+        self.assertFloatsEqual(lamp.corrSky, 1.0)                  # a lamp:  not applied
+        sky = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, self.fine, "r", isSky=True)
+        x, y = self.pfsConfig.pfiCenter.T
+        plane = 1 + 6.6e-5*x + 9.8e-5*y
+        self.assertFloatsAlmostEqual(sky.corrSky, plane, rtol=1e-12)
+        self.assertFloatsAlmostEqual(sky.factor, lamp.factor*plane, rtol=1e-12)
+        self.assertFloatsAlmostEqual(sky.factor[:3], plane[:3], rtol=1e-12)    # cobraHome:  only corrSky
+        mm = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, None, "m", isSky=True)
+        self.assertFloatsAlmostEqual(mm.corrSky, plane, rtol=1e-12)            # m uses r's gamma
+        task.config.doSkyPlane = False
+        off = task.run(self.pfsArm, self.pfsConfig, self.model, self.home, self.fine, "r", isSky=True)
+        self.assertFloatsEqual(off.corrSky, 1.0)
+
     def testChecks(self):
         """A fine layer for another arm, or a fine layer or delta for another smooth model, is refused"""
         task = ThetaPhiCorrectionTask()

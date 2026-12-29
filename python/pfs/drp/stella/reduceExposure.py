@@ -542,7 +542,8 @@ class ReduceExposureTask(PipelineTask):
                     if thetaPhiModel is None or thetaPhiHome is None:
                         raise RuntimeError("thetaPhiModel and thetaPhiHome required but not provided")
                     thetaPhi = self.thetaPhiCorrection.run(
-                        pfsArm, pfsConfig, thetaPhiModel, thetaPhiHome, thetaPhiFine, dataId["arm"]
+                        pfsArm, pfsConfig, thetaPhiModel, thetaPhiHome, thetaPhiFine, dataId["arm"],
+                        isSky=not getLamps(exposure.getMetadata()),
                     )
                     thetaPhiFactor = thetaPhi.factor
                     pfsArm.metadata["PFS.THETAPHIMODEL.ID"] = thetaPhiModel.modelId

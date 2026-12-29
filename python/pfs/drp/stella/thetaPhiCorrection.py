@@ -70,6 +70,12 @@ class ThetaPhiCorrectionConfig(Config):
         doc="Arm whose alpha to use for an arm that has none of its own",
     )
     doFine = Field(dtype=bool, default=True, doc="Apply the fine layer (if provided)?")
+    doSkyPlane = Field(
+        dtype=bool,
+        default=True,
+        doc="Apply the model's plane across the PFI (gamma) to spectra of the sky?  It's what any screen "
+            "correction leaves of the sky's level relative to the quartz",
+    )
 
 
 class ThetaPhiCorrectionTask(Task):
@@ -78,9 +84,10 @@ class ThetaPhiCorrectionTask(Task):
     The fiberNorms are measured with the cobras at home, so a fiber anywhere else is corrected by
     ``corrThetaPhi`` (the smooth model, `pfs.datamodel.PfsThetaPhiModel`, with the run's cobraHome offset,
     `pfs.datamodel.PfsThetaPhiHome`) times ``corrFine`` (each fiber's
-    fine structure, `pfs.datamodel.PfsThetaPhiFine`);  both are 1 in the cobraHome state.  This task
-    calculates the factors;  `PfiCorrectionTask` applies them along with its own terms, and records the
-    total.
+    fine structure, `pfs.datamodel.PfsThetaPhiFine`);  both are 1 in the cobraHome state.  A spectrum of
+    the sky is also corrected by ``corrSky``, the model's plane across the PFI in the sky's level relative
+    to the quartz (whatever the cobra state).  This task calculates the factors;  `PfiCorrectionTask`
+    applies them along with its own terms, and records the total.
     """
 
     ConfigClass = ThetaPhiCorrectionConfig
@@ -96,6 +103,7 @@ class ThetaPhiCorrectionTask(Task):
         thetaPhiHome: PfsThetaPhiHome,
         thetaPhiFine: PfsThetaPhiFine | None,
         arm: str,
+        isSky: bool = False,
     ) -> Struct:
         """Calculate the corrections for the fibers of a pfsArm
 
@@ -114,14 +122,17 @@ class ThetaPhiCorrectionTask(Task):
             Each fiber's fine structure, for this arm;  must have been fitted against ``thetaPhiModel``.
         arm : `str`
             Arm of the spectra (selects alpha;  see ``armAlias``).
+        isSky : `bool`, optional
+            Are the spectra of the sky (rather than of a lamp)?  If so, and ``doSkyPlane``, ``corrSky`` is
+            applied.
 
         Returns
         -------
         factor : `numpy.ndarray` of `float`
             The product of the factors for each fiber of ``pfsArm``;  1 where it can't be calculated (no
             usable smooth model, no delta, or no angles), so that the fiber keeps its other corrections.
-        corrThetaPhi, corrFine : `numpy.ndarray` of `float`
-            The two factors;  NaN where they can't be calculated.
+        corrThetaPhi, corrFine, corrSky : `numpy.ndarray` of `float`
+            The three factors;  NaN where they can't be calculated (``corrSky`` is 1 unless applied).
         isCobraHome : `numpy.ndarray` of `bool`
             Was each fiber's cobra in the cobraHome state?
         noCorrection : `numpy.ndarray` of `bool`
@@ -144,7 +155,7 @@ class ThetaPhiCorrectionTask(Task):
             nans = np.full(len(fiberId), np.nan)
             self.metadata["numNoCorrection"] = len(fiberId)
             return Struct(
-                factor=ones, corrThetaPhi=nans, corrFine=nans.copy(), isCobraHome=isHome,
+                factor=ones, corrThetaPhi=nans, corrFine=nans.copy(), corrSky=nans.copy(), isCobraHome=isHome,
                 noCorrection=np.ones(len(fiberId), dtype=bool),
             )
 
@@ -158,7 +169,12 @@ class ThetaPhiCorrectionTask(Task):
                 raise RuntimeError(f"thetaPhiFine is for arm {thetaPhiFine.arm}, not {arm}")
             corrFine = thetaPhiFine.getCorrection(fiberId, theta, phi, isHome)
 
-        factor = corrThetaPhi*corrFine
+        corrSky = np.ones(len(fiberId))
+        if isSky and self.config.doSkyPlane:
+            xy = np.asarray(pfsConfig.pfiCenter, dtype=float)
+            corrSky = thetaPhiModel.getSkyPlane(xy[:, 0], xy[:, 1], arm)
+
+        factor = corrThetaPhi*corrFine*corrSky
         noCorrection = ~np.isfinite(factor)
         self.log.info(
             "theta/phi correction: %.4f +/- %.4f (%d fibers;  %d cobraHome;  %d not corrected)",
@@ -167,6 +183,6 @@ class ThetaPhiCorrectionTask(Task):
         self.metadata["numNoCorrection"] = int(noCorrection.sum())
         factor[noCorrection] = 1.0
         return Struct(
-            factor=factor, corrThetaPhi=corrThetaPhi, corrFine=corrFine, isCobraHome=isHome,
+            factor=factor, corrThetaPhi=corrThetaPhi, corrFine=corrFine, corrSky=corrSky, isCobraHome=isHome,
             noCorrection=noCorrection,
         )
