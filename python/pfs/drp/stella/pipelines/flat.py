@@ -147,7 +147,7 @@ class FlatDitherCombineTask(PfsCalibCombineTask):
         self.log.info("Extracted %d spectra", len(spectra))
 
         # We need to smooth the extracted spectra so the flat samples any deviations
-        mask = (spectra.getAllMasks() & combined.mask.getPlaneBitMask(["BAD", "SAT", "CR"])) != 0
+        mask = (spectra.getAllMasks() & combined.mask.getPlaneBitMask(["BAD", "SAT", "CR", "NO_DATA"])) != 0
         smoothWidth = self.config.smoothWidth
         flux = medianFilterColumns(spectra.getAllFluxes().T.copy(), mask.T.copy(), smoothWidth).T
         for ss, ff in zip(spectra, flux):
