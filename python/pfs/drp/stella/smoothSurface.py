@@ -387,7 +387,7 @@ def fitSmoothSurface(u, v, value, error, degree, *, domain=None, name="", errFlo
 
     residual = value - A @ coeffs
     r = residual[used]
-    chi2 = float(np.sum((r/error[used])**2))
+    chi2 = float(np.sum((r*weight[used])**2))  # with the errFloor used in the fit
     ndof = int(used.sum() - nCoeff)
     offsets = {f: ({} if refs[f] is None else {refs[f]: (0.0, 0.0)}) for f in groups}
     if columns:
