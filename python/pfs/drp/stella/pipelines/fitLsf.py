@@ -454,7 +454,12 @@ class FitLsfTask(PipelineTask):
                                   "(haloMaxPeak=%g): %s", len(tooBright), maxPeak, self.config.haloMaxPeak,
                                   ", ".join(f"{kk[0]} {kk[1]:.3f}"
                                             for kk in sorted(tooBright, key=lambda kk: kk[1])))
-                bright -= tooBright
+                if tooBright and tooBright == bright:
+                    self.log.warning("haloMaxPeak=%g would remove all %d catalogue lines with median "
+                                     "S/N >= %g; not applying it", self.config.haloMaxPeak, len(bright),
+                                     self.config.haloMinSN)
+                else:
+                    bright -= tooBright
             haloRows = [(key[0], ff) for key, ffs in free.fits.items() for ff in ffs
                         if isUsed(ff) and self.lineKey(ff) in bright]
             self.log.info("Fitting the halo to %d bright lines (%d catalogue lines with median S/N >= %g)",
