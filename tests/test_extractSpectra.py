@@ -394,6 +394,7 @@ class ExtractSpectraTestCase(lsst.utils.tests.TestCase):
         reference = fiberTraces.extractSpectra(image, cr, 0.2, 0.4, np.inf)
         for ii in (index, index + 1):
             self.assertTrue(spectra[ii].mask.array[0, row] & noData, msg=f"fiber {spectra[ii].fiberId}")
+            self.assertTrue(spectra[ii].mask.array[0, row] & cr, msg=f"fiber {spectra[ii].fiberId}")
             self.assertEqual(spectra[ii].flux[row], 0.0)
             self.assertEqual(spectra[ii].variance[row], 0.0)
         others = np.ones(synthConfig.height, dtype=bool)

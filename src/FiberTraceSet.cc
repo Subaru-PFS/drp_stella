@@ -335,6 +335,16 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
         auto const isMasked = [&](std::size_t jj) {
             return useTrace[jj] && model2Used[jj] < model2Total[jj];
         };
+        // A trace made NO_DATA here may have no masked pixels of its own: give it the bad bits of the
+        // masked traces (itself and its neighbours) that caused it, so its mask says why
+        auto const flagNoInformation = [&](std::size_t ii) {
+            noInformation[ii] = true;
+            for (std::size_t jj = (ii > 0 ? ii - 1 : 0); jj <= std::min(ii + 1, num - 1); ++jj) {
+                if (isMasked(jj)) {
+                    maskBadResult[ii] |= maskBadResult[jj] & badBitMask;
+                }
+            }
+        };
         std::vector<std::ptrdiff_t> check;  // traces for which we need (A^-1)_ii
         for (std::size_t ii = 0; ii < num; ++ii) {
             if (!useTrace[ii] || noInformation[ii]) continue;
@@ -351,7 +361,7 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
             double const inverseDiagonal = solved.second[kk];
             if (!std::isfinite(inverseDiagonal) || inverseDiagonal <= 0 ||
                 inverseDiagonal*model2Total[ii] > std::pow(maxErrorFactor, 2)) {
-                noInformation[ii] = true;
+                flagNoInformation(ii);
                 continue;
             }
             variances[ii] *= std::max(1.0, inverseDiagonal*model2Used[ii]);
@@ -361,7 +371,7 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
             // in the fit). A flux that predicts far more light in this trace's unmasked pixels than any of
             // them holds is nonsense.
             if (std::abs(solution[ii])*maxModel[ii] > maxErrorFactor*maxData[ii]) {
-                noInformation[ii] = true;
+                flagNoInformation(ii);
             }
         }
 
