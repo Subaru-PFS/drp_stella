@@ -10,6 +10,7 @@ from lsst.pipe.base import Task, Struct
 from lsst.afw.geom import SpanSet
 from lsst.afw.image import ExposureF, MaskedImageF
 from lsst.afw.display import Display
+from lsst.daf.base import DateTime
 
 from pfs.datamodel import FiberStatus, CalibIdentity, Identity
 from pfs.drp.stella.traces import findTracePeaks, centroidPeak, TracePeak
@@ -321,6 +322,7 @@ class BuildFiberProfilesTask(Task):
                             Identity(visit=-1, arm=identity.arm, spectrograph=identity.spectrograph)
                         ),
                         detectorMapList[jj],
+                        obsTime=exposureList[jj].visitInfo.date.toString(DateTime.TAI),
                     )
                 scattered.append(image)
 

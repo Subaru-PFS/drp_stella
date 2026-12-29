@@ -8,6 +8,7 @@ import scipy.signal as signal
 from lsst.pex.config import Config, ConfigDictField, DictField, Field, ListField
 from lsst.pipe.base import Task, Struct
 from lsst.afw.image import Image, ImageF, MaskedImage
+from pfs.datamodel import Identity
 
 from .FiberTraceContinued import FiberTrace
 from .FiberTraceSetContinued import FiberTraceSet
@@ -550,13 +551,69 @@ class GhostConfig(Config):
     )
     binSize = Field(dtype=int, default=16, doc="Binning (pixels) used to calculate the ghost")
     pad = Field(dtype=int, default=256, doc="Padding (binned pixels) around the detector")
+    scaleDates = ListField(
+        dtype=str,
+        default=[],
+        doc="Dates (ISO, increasing) at which scaleValues are given; the ghost's strength changes with time. "
+            "Empty means no time dependence",
+    )
+    scaleValues = ListField(
+        dtype=float,
+        default=[],
+        doc="Factor applied to amplitude at each of scaleDates; linearly interpolated in time, and held "
+            "constant before the first and after the last date",
+    )
 
-    def makeModel(self) -> GhostModel:
-        """Construct the ghost model"""
+    def validate(self):
+        super().validate()
+        if len(self.scaleDates) != len(self.scaleValues):
+            raise ValueError(
+                f"Ghost scaleDates ({len(self.scaleDates)}) and scaleValues ({len(self.scaleValues)}) "
+                "differ in length"
+            )
+        if len(self.scaleDates) > 1 and np.any(np.diff(self._scaleMjd()) <= 0):
+            raise ValueError(f"Ghost scaleDates are not increasing: {list(self.scaleDates)}")
+
+    def _scaleMjd(self) -> np.ndarray:
+        """Return scaleDates as MJD"""
+        from astropy.time import Time
+        return Time(list(self.scaleDates), scale="tai").mjd
+
+    def getScale(self, obsTime: str | None = None) -> float:
+        """Return the factor applied to the amplitude at a time
+
+        Parameters
+        ----------
+        obsTime : `str`, optional
+            Time of the observation (ISO). If not provided (or the datamodel's
+            ``Identity.defaultObsTime``), or if there are no ``scaleDates``,
+            the factor is unity.
+
+        Returns
+        -------
+        scale : `float`
+            Factor applied to the amplitude.
+        """
+        if not self.scaleDates or not obsTime or obsTime == Identity.defaultObsTime:
+            return 1.0
+        from astropy.time import Time
+        mjd = Time(obsTime, scale="tai").mjd
+        return float(np.interp(mjd, self._scaleMjd(), self.scaleValues))
+
+    def makeModel(self, obsTime: str | None = None) -> GhostModel:
+        """Construct the ghost model
+
+        Parameters
+        ----------
+        obsTime : `str`, optional
+            Time of the observation (ISO), used to scale the amplitude; see
+            ``scaleDates``.
+        """
+        scale = self.getScale(obsTime)
         return GhostModel(
             dx=self.dx, dy=self.dy, alphaX=self.alphaX, alphaY=self.alphaY, beta=self.beta,
             magX=self.magX, magY=self.magY, uNodes=tuple(self.uNodes), tNodes=tuple(self.tNodes),
-            amplitude=tuple(self.amplitude), binSize=self.binSize, pad=self.pad,
+            amplitude=tuple(scale*aa for aa in self.amplitude), binSize=self.binSize, pad=self.pad,
         )
 
 
@@ -710,7 +767,7 @@ class ScatteredLightConfig(Config):
             return attr[camera]
         return attr["default"]
 
-    def getModel(self, arm: str, spectrograph: int) -> ScatteredLightModel:
+    def getModel(self, arm: str, spectrograph: int, obsTime: str | None = None) -> ScatteredLightModel:
         """Get the scattered light model for a camera
 
         Parameters
@@ -719,6 +776,9 @@ class ScatteredLightConfig(Config):
             Arm of the spectrograph (``b``, ``r``, ``n``, ``m``).
         spectrograph : `int`
             Spectrograph number (1, 2, 3, 4).
+        obsTime : `str`, optional
+            Time of the observation (ISO); sets the strength of a ghost that
+            changes with time (``GhostConfig.scaleDates``).
 
         Returns
         -------
@@ -745,7 +805,7 @@ class ScatteredLightConfig(Config):
             innerRadius=self.getValue("innerRadius", camera),
             taperWidth=self.getValue("taperWidth", camera),
             scaleSource=self.getValue("scaleSource", camera),
-            ghost=self.ghost[camera].makeModel() if camera in self.ghost else None,
+            ghost=self.ghost[camera].makeModel(obsTime) if camera in self.ghost else None,
         )
 
 
@@ -753,7 +813,9 @@ class ScatteredLightTask(Task):
     ConfigClass = ScatteredLightConfig
     _DefaultName = "scatteredLight"
 
-    def run(self, image: MaskedImage, pfsArm: "PfsArm", detectorMap: "DetectorMap") -> Struct:
+    def run(
+        self, image: MaskedImage, pfsArm: "PfsArm", detectorMap: "DetectorMap", obsTime: str | None = None
+    ) -> Struct:
         """Subtract the scattered light in an image
 
         No subtraction is performed if the scattered light scale factor is zero.
@@ -771,13 +833,19 @@ class ScatteredLightTask(Task):
             Spectra from which to estimate the scattered light.
         detectorMap : `DetectorMap`
             Mapping of fiberId,wavelength to x,y.
+        obsTime : `str`, optional
+            Time of the observation (ISO), for a ghost whose strength changes
+            with time; defaults to ``pfsArm.identity.obsTime``.
 
         Returns
         -------
         model : `Image`
             Scattered light model image.
         """
-        model = self.config.getModel(pfsArm.identity.arm, pfsArm.identity.spectrograph)
+        identity = pfsArm.identity
+        if obsTime is None:
+            obsTime = getattr(identity, "obsTime", None)
+        model = self.config.getModel(identity.arm, identity.spectrograph, obsTime)
         self.metadata["top"] = float(model.top)
         self.metadata["bottom"] = float(model.bottom)
         if model.top == 0.0 and model.bottom == 0.0:

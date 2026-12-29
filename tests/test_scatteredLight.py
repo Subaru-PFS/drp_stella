@@ -146,6 +146,28 @@ class GhostTestCase(lsst.utils.tests.TestCase):
         self.assertIsNone(config.getModel("b", 1).ghost)
         self.assertEqual(config.getModel("b", 1).innerRadius, 0.0)
 
+    def testScaleDates(self):
+        """The ghost amplitude is interpolated in time, and held constant outside the dates"""
+        ghostConfig = GhostConfig()
+        ghostConfig.amplitude = [0.1, 0.2, 0.3, 0.4]
+        ghostConfig.scaleDates = ["2026-01-01", "2026-01-11"]
+        ghostConfig.scaleValues = [0.2, 1.0]
+        config = ScatteredLightConfig()
+        config.ghost["r4"] = ghostConfig
+        config.validate()
+        for obsTime, scale in (("2025-06-01T00:00:00", 0.2), ("2026-01-06T00:00:00", 0.6),
+                               ("2027-01-01T00:00:00", 1.0), (None, 1.0), ("UNKNOWN", 1.0)):
+            model = config.getModel("r", 4, obsTime)
+            expect = scale*np.array([0.1, 0.2, 0.3, 0.4])
+            self.assertFloatsAlmostEqual(np.array(model.ghost.amplitude), expect, rtol=1e-12)
+        ghostConfig.scaleValues = [1.0]
+        with self.assertRaises(ValueError):
+            ghostConfig.validate()
+        ghostConfig.scaleDates = ["2026-01-11", "2026-01-01"]
+        ghostConfig.scaleValues = [1.0, 0.2]
+        with self.assertRaises(ValueError):
+            ghostConfig.validate()
+
     def testBadAmplitude(self):
         """The number of amplitudes must match the nodes"""
         with self.assertRaises(ValueError):
