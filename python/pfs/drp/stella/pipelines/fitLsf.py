@@ -14,7 +14,7 @@ from lsst.pipe.base.connectionTypes import Output as OutputConnection
 
 from ..datamodel import PfsArm
 from ..DetectorMapContinued import DetectorMap
-from ..fitLsfLines import centroidZeroPoint, findBroadLines, measureLsfMany, pinnedCentres
+from ..fitLsfLines import MAX_HALO_FRAC, centroidZeroPoint, findBroadLines, measureLsfMany, pinnedCentres
 from ..gen3 import readDatasetRefs
 from ..lsfLine import LsfLineFlag, LsfLineSet
 from ..armLsf import ArmLsf, CUMULANT_NAMES, FiberSpline, addBlur
@@ -227,7 +227,7 @@ class FitLsfConfig(PipelineTaskConfig, pipelineConnections=FitLsfConnections):
     # --- smooth fits over the detector
     degrees = DictField(keytype=str, itemtype=str,
                         default=dict(centroid="2,3", radius="2,3", rms="3,4", S="2,3", K="2,2",
-                                     lam5="1,1", lam6="1,1", lorentz="2,3", haloFrac="1,2", haloWidth="1,2"),
+                                     lam5="1,1", lam6="1,1", lorentz="2,3", haloFrac="4,3", haloWidth="4,3"),
                         doc="Chebyshev degree 'dx,dy' of each parameter's smooth fit over the detector")
     groupBy = DictField(keytype=str, itemtype=str, default=dict(centroid="visit,fiberId", rms="visit,mtp",
                                                                 default="visit"),
@@ -870,8 +870,16 @@ class FitLsfTask(PipelineTask):
         if self.config.fitLorentz:
             params["lorentz"] = ([ff.lorentz for ff in fits], [ff.lorentzErr for ff in fits])
         if self.config.fitHalo:
-            params["haloFrac"] = ([ff.haloFrac for ff in fits], [ff.haloFracErr for ff in fits])
-            params["haloWidth"] = ([ff.haloWidth for ff in fits], [ff.haloWidthErr for ff in fits])
+            # Claude: a halo fit at its upper bound is a symptom of a core the model can't follow (e.g. r4's
+            # centre in 2026-09), not a measurement of the halo: keep it out of the halo surfaces
+            haloFrac = np.array([ff.haloFrac for ff in fits], dtype=float)
+            atBound = haloFrac >= MAX_HALO_FRAC*(1 - 1.0e-6)
+            if np.any(atBound) and (names is None or "haloFrac" in names):
+                self.log.info("Not using %d of %d halo fits at the bound haloFrac = %g in the halo surfaces",
+                              atBound.sum(), atBound.size, MAX_HALO_FRAC)
+            params["haloFrac"] = (np.where(atBound, np.nan, haloFrac), [ff.haloFracErr for ff in fits])
+            params["haloWidth"] = (np.where(atBound, np.nan, [ff.haloWidth for ff in fits]),
+                                   [ff.haloWidthErr for ff in fits])
 
         # Claude: a visit with too few catalogue lines gets no offset of its own (minVisitLines)
         numLines = defaultdict(set)

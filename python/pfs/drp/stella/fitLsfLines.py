@@ -27,7 +27,11 @@ import scipy.sparse
 from .lsfProfile import MAX_BLUR_ORDER, diskProfile, diskSigma
 
 __all__ = ("DiskLineFit", "fitDiskLine", "selectLsfLines", "findCompanions", "measureLsf", "measureLsfMany",
-           "lineCentroids", "clippedMean", "centroidZeroPoint", "pinnedCentres", "findBroadLines")
+           "lineCentroids", "clippedMean", "centroidZeroPoint", "pinnedCentres", "findBroadLines",
+           "MAX_HALO_FRAC")
+
+MAX_HALO_FRAC = 0.3
+"""Upper bound of a fitted ``haloFrac``"""
 
 
 def continuumBasis(lam, lamLo, lamHi, knotSpacing, order=3):
@@ -221,7 +225,7 @@ def fitDiskLine(wavelength, flux, variance, lam0, *, radius0=1.5, rms0=0.6, blur
         Hold the line's centre fixed at this position (pixels); its error is
         then reported as 0.
     fitHalo : `bool`
-        Add a halo: a fraction ``haloFrac`` (0..0.3) of the light in the disk
+        Add a halo: a fraction ``haloFrac`` (0..``MAX_HALO_FRAC``) of the light in the disk
         blurred by a broad Gaussian of rms ``haloWidth`` (1.5..20 x ``rms``)?
     fixHalo : (`float`, `float`), optional
         Include a halo with this ``(haloFrac, haloWidth)``, held fixed
@@ -340,7 +344,7 @@ def fitDiskLine(wavelength, flux, variance, lam0, *, radius0=1.5, rms0=0.6, blur
     lower = np.array([p0 - halfWindow, np.log(0.05), np.log(0.05)] + [-10.0]*nCum
                      + [0.0]*int(fitLorentz) + [0.0, np.log(1.5)]*int(fitHalo))[free]
     upper = np.array([p0 + halfWindow, np.log(10.0), np.log(10.0)] + [10.0]*nCum
-                     + [5.0]*int(fitLorentz) + [0.3, np.log(20.0)]*int(fitHalo))[free]
+                     + [5.0]*int(fitLorentz) + [MAX_HALO_FRAC, np.log(20.0)]*int(fitHalo))[free]
     x0 = np.array([p0, np.log(radius0), np.log(rms0)] + [0.0]*nCum + [0.05]*int(fitLorentz)
                   + [0.03, np.log(3.5)]*int(fitHalo))[free]
     x0 = np.clip(x0, lower + 1e-9, upper - 1e-9)        # strictly inside the bounds (for least_squares)
