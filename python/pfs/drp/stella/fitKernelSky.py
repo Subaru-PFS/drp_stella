@@ -11,7 +11,7 @@ from lsst.pipe.base import Task, Struct
 
 from pfs.datamodel import PfsConfig, PfsFiberArraySet
 from .focalPlaneFunction import (KernelOversampledSpline, bandedSelectedInverse, kernelDesign, kernelTap,
-                                 segmentEdges)
+                                 lineThroughputFactor, segmentEdges)
 from .subtractSky1d import subtractSky1d
 
 __all__ = ("FitKernelSkyModelConfig", "FitKernelSkyModelTask", "readFiberKernels", "subtractKernelSky")
@@ -38,9 +38,15 @@ class FiberKernels(dict):
     ``segments`` 0 for polynomial terms in the wavelength coordinate, or the
     number of segments (`kernelTap`);  ``wavelengthCoord`` ``(lambda0, halfWidth)``
     (nm) if the kernels' wavelength coordinate is fixed, ``t = (lambda - lambda0)/halfWidth``
-    for every fiber, else `None` (each fiber's own, from the model)"""
-    def __init__(self, *args, segments=0, wavelengthCoord=None, **kwargs):
+    for every fiber, else `None` (each fiber's own, from the model);
+    ``lineThroughput`` each fiber's line-throughput coefficients (`lineThroughputFactor`), by fiberId, with
+    ``lineThroughputWindow`` and ``lineThroughputPercentile``"""
+    def __init__(self, *args, segments=0, wavelengthCoord=None, lineThroughput=None, lineThroughputWindow=41,
+                 lineThroughputPercentile=20.0, **kwargs):
         super().__init__(*args, **kwargs)
+        self.lineThroughput = dict(lineThroughput or {})
+        self.lineThroughputWindow = int(lineThroughputWindow)
+        self.lineThroughputPercentile = float(lineThroughputPercentile)
         self.wavelengthCoord = None if wavelengthCoord is None else tuple(float(xx) for xx in wavelengthCoord)
         if isinstance(segments, dict):
             self.segments = dict(segments)
@@ -55,7 +61,9 @@ def readFiberKernels(filename: str) -> Dict[int, np.ndarray]:
     and one or more ``kernel_*`` arrays of shape ``(numFibers, 1 + order, 2H + 1)``,
     the kernel's constant part and its coefficients of the wavelength
     coordinate's powers (order 1:  linear), which are combined by their median. It is to become a calibration
-    product.
+    product. Optionally ``lineThroughput`` (``(numFibers, D)``, NaN where not measured), each fiber's line
+    throughput relative to its continuum (`lineThroughputFactor`), with ``lineThroughputWindow`` and
+    ``lineThroughputPercentile``.
 
     Parameters
     ----------
@@ -78,9 +86,18 @@ def readFiberKernels(filename: str) -> Dict[int, np.ndarray]:
     # rows at wavelength nodes (nm), interpolated linearly between them
     if "segmentNodes" in data.files:
         segments = dict(nodes=data["segmentNodes"])
+    lineThroughput = {}
+    if "lineThroughput" in data.files:
+        lineThroughput = {int(ff): cc for ff, cc in zip(data["fiberId"], data["lineThroughput"])
+                          if np.all(np.isfinite(cc))}
     result = FiberKernels(segments=segments,
                           wavelengthCoord=(data["wavelengthCoord"]
-                                           if "wavelengthCoord" in data.files else None))
+                                           if "wavelengthCoord" in data.files else None),
+                          lineThroughput=lineThroughput,
+                          lineThroughputWindow=(int(data["lineThroughputWindow"])
+                                                if "lineThroughputWindow" in data.files else 41),
+                          lineThroughputPercentile=(float(data["lineThroughputPercentile"])
+                                                    if "lineThroughputPercentile" in data.files else 20.0))
     numRejected = 0
     for fiberId, kernel in zip(data["fiberId"], kernels):
         norm = np.sum(kernel[0])
@@ -150,6 +167,9 @@ class FitKernelSkyModelConfig(Config):
     snModel = Field(dtype=float, default=5.0,
                     doc="Signal-to-noise of the model defining the pixels for the kernels' wavelength "
                         "coordinate")
+    doLineThroughput = Field(dtype=bool, default=True,
+                             doc="Apply each fiber's line throughput relative to its continuum, if the "
+                                 "kernel file has it (lineThroughputFactor):  in the fit and in the model")
 
 
 class FitKernelSkyModelTask(Task):
@@ -374,6 +394,22 @@ class FitKernelSkyModelTask(Task):
             tCoord = np.nan_to_num((wavelength - tMean[:, None])/tHalf[:, None])
         # The model with each sky fiber's kernel, with rejection
         rows = [(ii, kernelRows(ii, tCoord[ii])) for ii in skyIndex]
+        lineThroughput = getattr(kernels, "lineThroughput", {}) if self.config.doLineThroughput else {}
+        ltWindow = getattr(kernels, "lineThroughputWindow", 41)
+        ltPercentile = getattr(kernels, "lineThroughputPercentile", 20.0)
+        if lineThroughput:
+            # Each sky fiber's line throughput scales its rows:  the factor (1 + t phi) is set by the model
+            # without it (its line fraction phi), from a first fit
+            coeffs = solve(rows, np.ones(len(rows)), use)
+            scaled = []
+            for ii, KB in rows:
+                cc = lineThroughput.get(int(spectra.fiberId[ii]))
+                if cc is not None:
+                    factor = lineThroughputFactor(KB @ coeffs, wavelength[ii], cc, ltWindow, ltPercentile,
+                                                  covered[ii])
+                    KB = (sp.diags(factor) @ KB).tocsr()
+                scaled.append((ii, KB))
+            rows = scaled
         scales = np.ones(len(rows))
         fiberOK = np.ones(len(rows), dtype=bool)     # sky fibers still in the fit (see fiberRejThreshold)
         for iteration in range(self.config.rejIterations + 1):
@@ -468,15 +504,22 @@ class FitKernelSkyModelTask(Task):
         # each pixel column's median variance, so it is the model's own noise in the units of data/norm.  Only
         # its band is needed for the model's variance on any fiber
         covariance = bandedSelectedInverse(solve.normal) if self.config.doVariance else None
+        ltCoeffs = None
+        if lineThroughput:
+            degree = max(len(cc) for cc in lineThroughput.values())
+            ltCoeffs = np.array([lineThroughput.get(int(ff), np.full(degree, np.nan))
+                                 for ff in spectra.fiberId[haveKernel]]).reshape(haveKernel.sum(), degree)
         sky1d = KernelOversampledSpline(knots, coeffs, 3, spectra.fiberId[haveKernel],
                                         fiberKernels[haveKernel], tMean[haveKernel], tHalf[haveKernel], 0.0,
-                                        kernelStep, covariance, segments)
+                                        kernelStep, covariance, segments, ltCoeffs, ltWindow, ltPercentile)
         evaluated = sky1d.evaluate(wavelength, spectra.fiberId, np.zeros((numFibers, 2)), withVariance=False)
         model = np.where(evaluated.masks, np.nan, evaluated.values)
         fiberScales = np.full(numFibers, np.nan)
         fiberScales[skyIndex] = scales
-        self.log.info("Fit kernel sky model to %d sky fibers (%d with a kernel) of %s",
+        self.log.info("Fit kernel sky model to %d sky fibers (%d with a kernel, %d with a line throughput) "
+                      "of %s",
                       len(skyIndex), np.sum([int(ff) in kernels for ff in spectra.fiberId[skyIndex]]),
+                      np.sum([int(ff) in lineThroughput for ff in spectra.fiberId[skyIndex]]),
                       spectra.identity)
         # the common background in counts on every fiber (commonBackgroundOrder)
         commonBackground = None

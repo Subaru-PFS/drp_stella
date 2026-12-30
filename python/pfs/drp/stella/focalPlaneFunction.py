@@ -20,7 +20,7 @@ from pfs.drp.stella.datamodel import PfsFiberArraySet
 from pfs.drp.stella.interpolate import interpolate
 from pfs.utils.fiberids import FiberIds
 from scipy.interpolate import BSpline, InterpolatedUnivariateSpline, LSQUnivariateSpline, interp1d
-from scipy.ndimage import minimum_filter1d
+from scipy.ndimage import minimum_filter1d, percentile_filter, uniform_filter1d
 from scipy.stats import binned_statistic
 
 from .math import NormalizedPolynomial1D, NormalizedPolynomial2D, NormalizedPolynomialND
@@ -180,6 +180,51 @@ def windowVariance(basis, taps: np.ndarray, band: np.ndarray) -> np.ndarray:
     return variance
 
 
+def lineThroughputFactor(model: np.ndarray, wavelength: np.ndarray, coeffs: np.ndarray, window: int = 41,
+                         percentile: float = 20.0, good: Optional[np.ndarray] = None) -> np.ndarray:
+    """The factor applied to a fiber's sky model for its line throughput
+
+    The model's line part is scaled by ``1 + t(lambda)``, ``t`` a Legendre
+    series in ``(lambda - 800 nm)/170 nm``:  the factor is ``1 + t phi``,
+    ``phi = (model - cont)/model`` the line fraction of each pixel, ``cont``
+    the model's running ``percentile``-th percentile over ``window`` pixels,
+    smoothed by a ``window``-pixel boxcar (its continuum).
+
+    Parameters
+    ----------
+    model : `numpy.ndarray` of `float`, shape ``(M,)``
+        The fiber's sky model on its pixels.
+    wavelength : `numpy.ndarray` of `float`, shape ``(M,)``
+        Its wavelengths (nm).
+    coeffs : `numpy.ndarray` of `float`
+        Legendre coefficients of ``t``; non-finite:  no correction.
+    window : `int`
+        Width of the continuum's filters (pixels).
+    percentile : `float`
+        Percentile defining the continuum.
+    good : `numpy.ndarray` of `bool`, shape ``(M,)``, optional
+        Pixels whose model is usable (others are interpolated over).
+
+    Returns
+    -------
+    factor : `numpy.ndarray` of `float`, shape ``(M,)``
+        ``1 + t phi`` (1 where the model isn't usable).
+    """
+    coeffs = np.asarray(coeffs, dtype=float)
+    ok = np.isfinite(model) & np.isfinite(wavelength)
+    if good is not None:
+        ok &= good
+    factor = np.ones(len(model))
+    if not np.all(np.isfinite(coeffs)) or ok.sum() < window:
+        return factor
+    filled = np.interp(np.arange(len(model)), np.flatnonzero(ok), model[ok])
+    cont = uniform_filter1d(percentile_filter(filled, percentile, size=window), window)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        phi = np.where(ok & (filled > 0), np.clip((filled - cont)/filled, 0.0, 1.0), 0.0)
+    tt = np.polynomial.legendre.legval((np.where(ok, wavelength, 800.0) - 800.0)/170.0, coeffs)
+    return 1.0 + tt*phi
+
+
 if TYPE_CHECKING:
     import matplotlib
 
@@ -200,6 +245,7 @@ __all__ = (
     "KernelOversampledSpline",
     "kernelDesign",
     "kernelTaps",
+    "lineThroughputFactor",
     "windowVariance",
 )
 
@@ -2280,10 +2326,18 @@ class PfsKernelOversampledSpline(PfsFocalPlaneFunction):
     segments : `int`, optional
         If > 0, each kernel's rows are its values in that many equal segments
         of the wavelength coordinate (`kernelTap`), not polynomial terms.
+    lineThroughput : `numpy.ndarray` of `float`, shape ``(N, D)``, optional
+        Each fiber's line throughput relative to its continuum:  Legendre
+        coefficients (`lineThroughputFactor`); NaN:  none.
+    lineThroughputWindow : `int`, optional
+        Width (pixels) of the continuum's filters for ``lineThroughput``.
+    lineThroughputPercentile : `float`, optional
+        Percentile defining the continuum for ``lineThroughput``.
     """
 
     def __init__(self, knots, coeffs, splineOrder, fiberId, kernels, tMean, tHalf, defaultValue, step=0.0,
-                 covariance=None, segments=0):
+                 covariance=None, segments=0, lineThroughput=None, lineThroughputWindow=41,
+                 lineThroughputPercentile=20.0):
         self.knots = np.asarray(knots, dtype=float)
         self.coeffs = np.asarray(coeffs, dtype=float)
         self.splineOrder = int(splineOrder)
@@ -2300,19 +2354,34 @@ class PfsKernelOversampledSpline(PfsFocalPlaneFunction):
             self.segments = dict(segments)
         else:
             self.segments = int(segments) if np.ndim(segments) == 0 else tuple(float(ee) for ee in segments)
+        self.lineThroughput = (None if lineThroughput is None else
+                               np.asarray(lineThroughput, dtype=float).reshape(len(self.fiberId), -1))
+        self.lineThroughputWindow = int(lineThroughputWindow)
+        self.lineThroughputPercentile = float(lineThroughputPercentile)
 
     @classmethod
     def fromFits(cls, fits: astropy.io.fits.HDUList) -> "PfsKernelOversampledSpline":
         spline = fits["SPLINE"]
         fibers = fits["FIBERS"]
+        if "SEGMENTNODES" in fits:                    # kernel rows at wavelength nodes
+            segments = dict(nodes=np.asarray(fits["SEGMENTNODES"].data["nodes"][0], dtype=float))
+        elif "SEGMENTMAP" in fits:                    # kernel rows by wavelength intervals
+            segmentMap = fits["SEGMENTMAP"].data
+            segments = dict(edges=segmentMap["edges"][0], rows=segmentMap["rows"][0])
+        elif "SEGEDGES" in spline.header:
+            segments = [float(ee) for ee in spline.header["SEGEDGES"].split(",")]
+        else:
+            segments = int(spline.header.get("SEGMENTS", 0))
+        lineThroughput, ltWindow, ltPercentile = None, 41, 20.0
+        if "LINETHROUGHPUT" in fits:
+            hdu = fits["LINETHROUGHPUT"]
+            lineThroughput = hdu.data
+            ltWindow, ltPercentile = int(hdu.header["WINDOW"]), float(hdu.header["PCT"])
         return cls(spline.data["knots"][0], spline.data["coeffs"][0], spline.header["ORDER"],
                    fibers.data["fiberId"], fits["KERNELS"].data, fibers.data["tMean"], fibers.data["tHalf"],
                    float(spline.header["DEFAULT"]), float(spline.header.get("STEP", 0.0)),
-                   fits["COVARIANCE"].data if "COVARIANCE" in fits else None,
-                   (dict(edges=fits["SEGMENTMAP"].data["edges"][0], rows=fits["SEGMENTMAP"].data["rows"][0])
-                    if "SEGMENTMAP" in fits else
-                    [float(ee) for ee in spline.header["SEGEDGES"].split(",")] if "SEGEDGES" in spline.header
-                    else int(spline.header.get("SEGMENTS", 0))))
+                   fits["COVARIANCE"].data if "COVARIANCE" in fits else None, segments,
+                   lineThroughput, ltWindow, ltPercentile)
 
     def toFits(self) -> astropy.io.fits.HDUList:
         header = astropy.io.fits.Header()
@@ -2348,6 +2417,11 @@ class PfsKernelOversampledSpline(PfsFocalPlaneFunction):
             hdus.append(astropy.io.fits.BinTableHDU.from_columns(
                 [astropy.io.fits.Column("edges", format=f"{len(ee)}D", array=[ee]),
                  astropy.io.fits.Column("rows", format=f"{len(rr)}J", array=[rr])], name="SEGMENTMAP"))
+        if self.lineThroughput is not None:
+            ltHeader = astropy.io.fits.Header()
+            ltHeader["WINDOW"] = (self.lineThroughputWindow, "continuum filter width (pixels)")
+            ltHeader["PCT"] = (self.lineThroughputPercentile, "continuum percentile")
+            hdus.append(astropy.io.fits.ImageHDU(self.lineThroughput, header=ltHeader, name="LINETHROUGHPUT"))
         return astropy.io.fits.HDUList(hdus=hdus)
 
 
@@ -2461,6 +2535,13 @@ class KernelOversampledSpline(FocalPlaneFunction):
                     conv += taps[nn]*np.roll(spline[ii], shift)  # m(pixel - shift)
             values[ii] = np.where(cover, conv, values[ii])
             masks[ii] = ~cover
+        factors = np.ones_like(values)          # each fiber's line throughput (lineThroughputFactor)
+        if self.lineThroughput is not None:
+            for ii, ff in enumerate(fiberIds):
+                jj = self._index.get(int(ff))
+                if jj is not None:
+                    factors[ii] = self.lineFactor(jj, values[ii], wavelengths[ii], ~masks[ii])
+            values *= factors
         variances = np.zeros_like(values)
         if self.covariance is not None and withVariance:
             for ii, ff in enumerate(fiberIds):
@@ -2475,7 +2556,17 @@ class KernelOversampledSpline(FocalPlaneFunction):
                       if np.isfinite(self.tHalf[jj]) else 0.0)
                 taps = kernelTaps(self.kernels[jj], tt, self.segments, wavelengths[ii], len(wl))
                 variances[ii] = np.where(masks[ii], 0.0, windowVariance(basis, taps, self.covariance))
+            variances *= factors**2
         return Struct(values=values, masks=masks, variances=variances)
+
+    def lineFactor(self, index: int, model: np.ndarray, wavelength: np.ndarray,
+                   good: Optional[np.ndarray] = None) -> np.ndarray:
+        """The line-throughput factor (`lineThroughputFactor`) of the fiber at ``index`` in ``fiberId``,
+        for its model ``model`` (without the factor) on its pixels; 1 if it has none"""
+        if self.lineThroughput is None:
+            return np.ones(len(model))
+        return lineThroughputFactor(model, wavelength, self.lineThroughput[index], self.lineThroughputWindow,
+                                    self.lineThroughputPercentile, good)
 
     def designRows(self, wavelength: np.ndarray, fiberId: int):
         """The model on one fiber's pixels as a linear combination of the spline's coefficients
@@ -2499,6 +2590,22 @@ class KernelOversampledSpline(FocalPlaneFunction):
         jj = self._index.get(int(fiberId))
         if jj is None:
             return basis
+        rows = self._kernelRows(wavelength, jj, basis, lo, hi, wl)
+        if self.lineThroughput is not None:     # the factor, from the model without it, on the covered pixels
+            with np.errstate(invalid="ignore"):
+                inRange = np.isfinite(wavelength) & (wavelength >= lo) & (wavelength <= hi)
+            if self.step > 0:
+                covered = inRange & (wavelength - self.halfWidth*self.step >= lo) & (
+                    wavelength + self.halfWidth*self.step <= hi)
+            else:
+                covered = minimum_filter1d(inRange.astype(np.uint8), 2*self.halfWidth + 1, mode="constant",
+                                           cval=0) > 0
+            rows = sp.diags(self.lineFactor(jj, rows @ self.coeffs, wavelength, covered)) @ rows
+        return rows.tocsr()
+
+    def _kernelRows(self, wavelength, jj, basis, lo, hi, wl):
+        """`designRows` without the line-throughput factor, for the fiber at ``jj``"""
+        import scipy.sparse as sp
         kernel = self.kernels[jj]
         tt = (np.nan_to_num((wavelength - self.tMean[jj])/self.tHalf[jj])
               if np.isfinite(self.tHalf[jj]) else 0.0)
