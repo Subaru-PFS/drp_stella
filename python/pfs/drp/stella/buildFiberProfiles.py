@@ -316,13 +316,14 @@ class BuildFiberProfilesTask(Task):
 
                 image = imageList[jj].clone()
                 if self.config.doScatteredLight:
+                    date = exposureList[jj].visitInfo.date
                     self.scatteredLight.run(
                         image,
                         spectra.toPfsArm(
                             Identity(visit=-1, arm=identity.arm, spectrograph=identity.spectrograph)
                         ),
                         detectorMapList[jj],
-                        obsTime=exposureList[jj].visitInfo.date.toString(DateTime.TAI),
+                        obsTime=date.toString(DateTime.TAI) if date.isValid() else None,
                     )
                 scattered.append(image)
 

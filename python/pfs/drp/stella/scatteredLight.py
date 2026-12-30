@@ -38,6 +38,8 @@ def _hats(values: np.ndarray, nodes: np.ndarray) -> list[np.ndarray]:
     hats : `list` of `numpy.ndarray`
         Value of each basis function; they sum to unity.
     """
+    if len(nodes) == 1:
+        return [np.ones_like(values, dtype=float)]
     values = np.clip(values, nodes[0], nodes[-1])
     result = []
     for ii, node in enumerate(nodes):
@@ -50,6 +52,23 @@ def _hats(values: np.ndarray, nodes: np.ndarray) -> list[np.ndarray]:
             hat[select] = (nodes[ii + 1] - values[select])/(nodes[ii + 1] - node)
         result.append(hat)
     return result
+
+
+def _checkGhostNodes(uNodes, tNodes, amplitude):
+    """Check a ghost's amplitude nodes, raising `ValueError` if they are bad
+
+    The nodes must be strictly increasing (a single node means no
+    dependence), and there must be ``len(uNodes)*len(tNodes)`` amplitudes.
+    """
+    for name, nodes in (("uNodes", uNodes), ("tNodes", tNodes)):
+        if len(nodes) == 0:
+            raise ValueError(f"Ghost {name} is empty")
+        if np.any(np.diff(nodes) <= 0):
+            raise ValueError(f"Ghost {name} are not strictly increasing: {list(nodes)}")
+    if len(amplitude) != len(uNodes)*len(tNodes):
+        raise ValueError(
+            f"Ghost amplitude has {len(amplitude)} values; expected {len(uNodes)}*{len(tNodes)}"
+        )
 
 
 @dataclass
@@ -103,11 +122,7 @@ class GhostModel:
     pad: int = 256
 
     def __post_init__(self):
-        if len(self.amplitude) != len(self.uNodes)*len(self.tNodes):
-            raise ValueError(
-                f"Ghost amplitude has {len(self.amplitude)} values; expected "
-                f"{len(self.uNodes)}*{len(self.tNodes)}"
-            )
+        _checkGhostNodes(self.uNodes, self.tNodes, self.amplitude)
 
     @property
     def isNull(self) -> bool:
@@ -184,10 +199,18 @@ class GhostModel:
         grid = np.fft.irfft2(np.fft.rfft2(grid)*np.fft.rfft2(moffat), shape)
         grid /= binSize**2  # flux per pixel
 
-        # Interpolate to the pixels
-        rows = (np.arange(height) + 0.5)/binSize - 0.5 + pad
-        cols = (np.arange(width) + 0.5)/binSize - 0.5 + pad
-        return ndimage.map_coordinates(grid, np.meshgrid(rows, cols, indexing="ij"), order=1)
+        # Interpolate (bilinearly) to the pixels: the grid is separable, so
+        # interpolate along the rows and then along the columns, rather than
+        # building full-size coordinate arrays
+        def weights(num: int, size: int) -> tuple[np.ndarray, np.ndarray]:
+            coord = (np.arange(num) + 0.5)/binSize - 0.5 + pad
+            index = np.clip(np.floor(coord).astype(int), 0, size - 2)
+            return index, coord - index
+
+        yIndex, yFrac = weights(height, shape[0])
+        xIndex, xFrac = weights(width, shape[1])
+        grid = grid[yIndex]*(1 - yFrac)[:, np.newaxis] + grid[yIndex + 1]*yFrac[:, np.newaxis]
+        return np.ascontiguousarray(grid[:, xIndex]*(1 - xFrac) + grid[:, xIndex + 1]*xFrac)
 
 
 @dataclass
@@ -566,6 +589,7 @@ class GhostConfig(Config):
 
     def validate(self):
         super().validate()
+        _checkGhostNodes(self.uNodes, self.tNodes, self.amplitude)
         if len(self.scaleDates) != len(self.scaleValues):
             raise ValueError(
                 f"Ghost scaleDates ({len(self.scaleDates)}) and scaleValues ({len(self.scaleValues)}) "
@@ -848,8 +872,9 @@ class ScatteredLightTask(Task):
         model = self.config.getModel(identity.arm, identity.spectrograph, obsTime)
         self.metadata["top"] = float(model.top)
         self.metadata["bottom"] = float(model.bottom)
-        if model.top == 0.0 and model.bottom == 0.0:
-            self.log.warn("Scattered light model scale is zero; not subtracting")
+        noGhost = model.ghost is None or model.ghost.isNull
+        if model.top == 0.0 and model.bottom == 0.0 and noGhost:
+            self.log.warn("Scattered light model scale is zero and there is no ghost; not subtracting")
             self.metadata["modelMean"] = 0.0
             self.metadata["modelMax"] = 0.0
             return Struct(model=None)

@@ -1193,7 +1193,8 @@ class FitLsfTask(PipelineTask):
         wavelength = FiberSpline.fromFunction(fiberId, length, self.config.traceStep, detMap.findWavelength)
         metadata: Dict = dict(visits=[exp.visit for exp in exposures], lamps=[exp.lamps for exp in exposures],
                               config=self.config.toDict(),
-                              scatteredLight=asdict(self.config.scatteredLight.getModel(arm, spectrograph)))
+                              scatteredLight=asdict(self.config.scatteredLight.getModel(
+                                  arm, spectrograph, exposures[0].pfsArm.identity.obsTime)))
         fiberGroups = {}
         mtp = self.mtpGroups(fiberId)
         if any("mtp" in surface.offsets for surface in surfaces.values()):

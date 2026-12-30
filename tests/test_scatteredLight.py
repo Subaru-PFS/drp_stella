@@ -75,6 +75,21 @@ class ScatteredLightTestCase(lsst.utils.tests.TestCase):
         self.assertEqual(metadata["modelMax"], 0.0)
         self.assertFloatsEqual(self.image.image.array, 0.0)
 
+    def testGhostWithZeroScale(self):
+        """A ghost is subtracted even when the kernel's scale is zero"""
+        task = self.makeTask(top=0.0, bottom=0.0)
+        ghostConfig = GhostConfig()
+        ghostConfig.alphaX = ghostConfig.alphaY = 50.0
+        ghostConfig.amplitude = [0.01]*4
+        ghostConfig.binSize = 4
+        ghostConfig.pad = 64
+        task.config.ghost["r1"] = ghostConfig
+        model = task.run(self.image, self.pfsArm, self.detectorMap).model
+        self.assertIsNotNone(model)
+        self.assertGreater(task.metadata["modelMean"], 0.0)
+        meanImage = np.mean(self.image.image.array)
+        self.assertFloatsAlmostEqual(meanImage, -task.metadata["modelMean"], rtol=1.0e-5)
+
 
 class GhostTestCase(lsst.utils.tests.TestCase):
     """Tests of the ghost component of the scattered light model"""
@@ -169,9 +184,31 @@ class GhostTestCase(lsst.utils.tests.TestCase):
             ghostConfig.validate()
 
     def testBadAmplitude(self):
-        """The number of amplitudes must match the nodes"""
+        """The number of amplitudes must match the nodes, in the model and in the config"""
         with self.assertRaises(ValueError):
             GhostModel(uNodes=(-1.0, 0.0, 1.0), tNodes=(0.0, 1.0), amplitude=(0.0,)*4)
+        ghostConfig = GhostConfig()
+        ghostConfig.uNodes = [-1.0, 0.0, 1.0]
+        with self.assertRaises(ValueError):
+            ghostConfig.validate()
+
+    def testBadNodes(self):
+        """The nodes must be strictly increasing"""
+        for uNodes in ((1.0, -1.0), (0.0, 0.0), ()):
+            with self.assertRaises(ValueError):
+                GhostModel(uNodes=uNodes, tNodes=(0.0, 1.0), amplitude=(0.0,)*(2*len(uNodes)))
+        ghostConfig = GhostConfig()
+        ghostConfig.tNodes = [1.0, 0.0]
+        with self.assertRaises(ValueError):
+            ghostConfig.validate()
+
+    def testSingleNode(self):
+        """A single node means no dependence on that coordinate"""
+        ghost = GhostModel(alphaX=20.0, alphaY=20.0, beta=5.0, uNodes=(-1.0, 1.0), tNodes=(0.5,),
+                           amplitude=(0.1, 0.1), binSize=4, pad=64)
+        for yy, xx in ((100, 512), (900, 512)):
+            image = ghost.calculateImage(self.makeSource([(yy, xx)]))
+            self.assertFloatsAlmostEqual(image.sum(), 0.1, rtol=1.0e-3)
 
 
 class InnerRadiusTestCase(lsst.utils.tests.TestCase):
