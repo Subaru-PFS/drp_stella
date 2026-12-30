@@ -136,6 +136,11 @@ class FitKernelSkyModelConfig(Config):
                      doc="Mask planes to exclude from the fit")
     rejIterations = Field(dtype=int, default=2, doc="Rejection iterations")
     rejThreshold = Field(dtype=float, default=4.0, doc="Rejection threshold (sigma)")
+    initialRejThreshold = Field(dtype=float, default=30.0,
+                                doc="If > 0 (0:  none), a first rejection pass at this threshold (sigma) "
+                                    "before the rejIterations passes at rejThreshold, so that a wild "
+                                    "unmasked pixel (a slow proton of 1e5 e-) is removed without the good "
+                                    "pixels its ringing first model pushes past rejThreshold")
     fiberRejThreshold = Field(dtype=float, default=5.0,
                               doc="Reject sky fibers whose mean residual (chi) in the faint half of their "
                                   "pixels, or whose rms chi, is more than this many robust sigma from the "
@@ -152,6 +157,20 @@ class FitKernelSkyModelConfig(Config):
                            doc="Spacing of the kernels' taps in wavelength (nm) for each arm; absent or 0: "
                                "pixels")
     knotPhase = Field(dtype=float, default=0.0, doc="Phase of the knot grid, in units of the knot spacing")
+    componentFiles = DictField(keytype=str, itemtype=str, default={},
+                               doc="Fine-structure components for each arm (npz:  fine knots FULLKNOTS and, "
+                                   "per spectrograph, smN_U, components x coefficients on them):  the model "
+                                   "is a spline at oversample knots per pixel plus numComponents components, "
+                                   "each with its own amplitude;  absent:  none")
+    numComponents = Field(dtype=int, default=-1, doc="Number of componentFiles components used;  -1:  all")
+    lineShapeFiles = DictField(keytype=str, itemtype=str, default={},
+                               doc="Static line shapes for each arm (npz:  fine knots FULLKNOTS, and per "
+                                   "spectrograph the shapes' coefficients on them):  the model is a spline "
+                                   "at oversample knots per pixel plus one fixed shape per bright line, each "
+                                   "with its own amplitude;  absent:  none")
+    knotFiles = DictField(keytype=str, itemtype=str, default={},
+                          doc="Text file of the spline's interior knots (nm) for each arm, replacing the "
+                              "uniform grid (oversample, knotPhase);  absent or empty:  the uniform grid")
     doVariance = Field(dtype=bool, default=True,
                        doc="Calculate the model's variance (the band of the coefficients' covariance)?")
     minSkyFibers = Field(dtype=int, default=1, doc="Minimum number of usable sky fibers")
@@ -265,8 +284,63 @@ class FitKernelSkyModelTask(Task):
         spacing = np.round(dispersion/self.config.oversample, 5)  # the same for any subset of the fibers
         start = (np.floor(wlMin/spacing - self.config.knotPhase) + self.config.knotPhase)*spacing
         inner = np.arange(start, wlMax + 2*spacing, spacing)
+        knotFile = self.config.knotFiles.get(spectra.identity.arm, "")
+        shapeFile = self.config.lineShapeFiles.get(spectra.identity.arm, "")
+        shapes = np.load(shapeFile) if shapeFile else None
+        compFile = self.config.componentFiles.get(spectra.identity.arm, "")
+        if compFile:
+            if shapes is not None:
+                raise RuntimeError("Both lineShapeFiles and componentFiles")
+            shapes = np.load(compFile)
+        if shapes is not None:
+            knotFile = None
+        # non-uniform knots, fixed in wavelength;  one beyond each end of the data
+        if knotFile or shapes is not None:
+            allKnots = np.sort(np.loadtxt(knotFile, ndmin=1)) if knotFile else shapes["fullKnots"]
+            lo = max(np.searchsorted(allKnots, wlMin, side="right") - 1, 0)
+            hi = min(np.searchsorted(allKnots, wlMax, side="left") + 1, len(allKnots))
+            inner = allKnots[lo:hi]
+            if inner[0] > wlMin or inner[-1] < wlMax:
+                raise RuntimeError(f"Knots in {knotFile} ({allKnots[0]}..{allKnots[-1]}) don't cover "
+                                   f"the data ({wlMin}..{wlMax})")
         knots = np.concatenate(([inner[0]]*3, inner, [inner[-1]]*3))
         numCoeffs = len(knots) - 4
+        reparam = None  # coeffs = reparam @ theta:  a coarse spline and the static line shapes
+        if shapes is not None:
+            coarseSpacing = np.round(dispersion/self.config.oversample, 5)
+            cInner = np.arange(np.ceil(inner[0]/coarseSpacing)*coarseSpacing, inner[-1], coarseSpacing)
+            cInner = cInner[(cInner - inner[0] > 0.5*coarseSpacing)
+                            & (inner[-1] - cInner > 0.5*coarseSpacing)]
+            cInner = np.concatenate(([inner[0]], cInner, [inner[-1]]))
+            coarseKnots = np.concatenate(([cInner[0]]*3, cInner, [cInner[-1]]*3))
+            Q = coarseToFine(knots, coarseKnots)
+            sm = spectra.identity.spectrograph
+            if compFile:                # global components:  dense columns, so the solve is dense too
+                U = shapes[f"sm{sm}_U"]
+                if self.config.numComponents >= 0:
+                    U = U[:self.config.numComponents]
+                U = U[:, lo:lo + numCoeffs].astype(float)
+                U[:, :3] = 0
+                U[:, numCoeffs - 3:] = 0
+                reparam = sp.hstack([Q, sp.csr_matrix(U.T)]).tocsr()
+                self.log.debug("Components:  %d coarse coefficients, %d components", Q.shape[1], U.shape[0])
+        if shapes is not None and not compFile:
+            sm = spectra.identity.spectrograph
+            lineIdx, coefIdx, vals = (shapes[f"sm{sm}_{nn}"] for nn in ("line", "coef", "val"))
+            coefIdx = coefIdx - lo       # the shapes' coefficients are indexed on FULLKNOTS
+            inside = (coefIdx >= 3) & (coefIdx < numCoeffs - 3)
+            lines = np.unique(lineIdx)
+            whole = [ll for ll in lines if np.all(inside[lineIdx == ll])]
+            keep = np.isin(lineIdx, whole)
+            col = np.searchsorted(whole, lineIdx[keep])
+            G = sp.csr_matrix((vals[keep], (coefIdx[keep], col)), shape=(numCoeffs, len(whole)))
+            reparam = sp.hstack([Q, G]).tocsc()
+            # theta in wavelength order, so that its normal equations are banded
+            centre = np.array([np.mean(reparam.indices[reparam.indptr[jj]:reparam.indptr[jj + 1]])
+                               if reparam.indptr[jj + 1] > reparam.indptr[jj] else 0
+                               for jj in range(reparam.shape[1])])
+            reparam = reparam[:, np.argsort(centre, kind="stable")].tocsr()
+            self.log.debug("Line shapes:  %d coarse coefficients, %d lines", Q.shape[1], len(whole))
         wlMin, wlMax = inner[0], inner[-1]
         inRange = (wavelength >= wlMin) & (wavelength <= wlMax)
 
@@ -344,6 +418,21 @@ class FitKernelSkyModelTask(Task):
             AA = solve.stackedT @ weighted
             dd = np.nan_to_num(data[idx] - background[idx])
             bb = solve.stackedT @ (ww*ss*dd).ravel()
+            # (the reparameterised fits, componentFiles and knotFiles, don't fit the common background)
+            if reparam is not None and compFile:
+                from scipy.linalg import cho_factor, cho_solve
+                solve.fineNormal = AA
+                At = (reparam.T @ AA @ reparam).toarray()
+                At[np.diag_indices_from(At)] += 1e-9*At.diagonal().max()
+                solve.factor = cho_factor(At, lower=True)
+                return reparam @ cho_solve(solve.factor, reparam.T @ bb)
+            if reparam is not None:
+                solve.fineNormal = AA
+                AA = (reparam.T @ AA @ reparam).tocsr()
+                bb = reparam.T @ bb
+                AA = AA + 1e-9*AA.diagonal().max()*sp.eye(AA.shape[0])
+                solve.normal = AA
+                return reparam @ spsolve(AA.tocsc(), bb)
             AA = AA + 1e-9*AA.diagonal().max()*sp.eye(numCoeffs)
             # the last fit's normal matrix:  its inverse is the coefficients' covariance
             solve.normal = AA
@@ -412,7 +501,10 @@ class FitKernelSkyModelTask(Task):
             rows = scaled
         scales = np.ones(len(rows))
         fiberOK = np.ones(len(rows), dtype=bool)     # sky fibers still in the fit (see fiberRejThreshold)
-        for iteration in range(self.config.rejIterations + 1):
+        nInitial = 1 if self.config.initialRejThreshold > 0 else 0
+        nIterations = self.config.rejIterations + nInitial
+        for iteration in range(nIterations + 1):
+            threshold = self.config.initialRejThreshold if iteration < nInitial else self.config.rejThreshold
             coeffs = solve(rows, scales, use)
             faintMean = np.full(len(rows), np.nan)  # each fiber's mean chi in the faint half of its pixels
             rmsChi = np.full(len(rows), np.nan)
@@ -449,9 +541,9 @@ class FitKernelSkyModelTask(Task):
                         faint = inUse & (model_ <= np.median(model_[inUse]))
                         faintMean[nn] = np.mean(resid[faint])
                         rmsChi[nn] = np.sqrt(np.mean(resid[inUse]**2))
-                if iteration < self.config.rejIterations:
-                    use[ii] &= ~(np.abs(resid) > self.config.rejThreshold)
-            if iteration < self.config.rejIterations and self.config.fiberRejThreshold > 0:
+                if iteration < nIterations:
+                    use[ii] &= ~(np.abs(resid) > threshold)
+            if nInitial <= iteration < nIterations and self.config.fiberRejThreshold > 0:
                 # Sky fibers carrying light that isn't sky-shaped (an object, a bright neighbour) can't be
                 # described by a scaled sky:  reject them as a whole, robustly against the other sky fibers,
                 # and fit again
@@ -503,7 +595,31 @@ class FitKernelSkyModelTask(Task):
         # The coefficients' covariance:  the inverse of the normal equations, whose weights are the inverse of
         # each pixel column's median variance, so it is the model's own noise in the units of data/norm.  Only
         # its band is needed for the model's variance on any fiber
-        covariance = bandedSelectedInverse(solve.normal) if self.config.doVariance else None
+        if self.config.doVariance and reparam is not None and compFile:
+            from scipy.linalg import cho_solve
+            C = cho_solve(solve.factor, np.eye(reparam.shape[1]))
+            RC = np.asarray(reparam @ C)
+            coo = solve.fineNormal.tocoo()
+            wf = int(np.max(np.abs(coo.row - coo.col)))
+            covariance = np.zeros((wf + 1, numCoeffs))
+            for dd in range(wf + 1):
+                covariance[dd, :numCoeffs - dd] = np.asarray(
+                    reparam[:numCoeffs - dd].multiply(RC[dd:]).sum(axis=1)).ravel()
+        else:
+            covariance = bandedSelectedInverse(solve.normal) if self.config.doVariance else None
+        if covariance is not None and reparam is not None and not compFile:
+            # the fine coefficients' covariance R C_theta R^T, within the fine normal matrix's band
+            wt = covariance.shape[0] - 1
+            nt = covariance.shape[1]
+            Ct = sp.diags([covariance[dd, :nt - dd] for dd in range(wt + 1)], [-dd for dd in range(wt + 1)],
+                          shape=(nt, nt))
+            Ct = (Ct + sp.triu(Ct.T, 1)).tocsr()
+            Cf = (reparam @ Ct @ reparam.T).tocsr()
+            coo = solve.fineNormal.tocoo()
+            wf = int(np.max(np.abs(coo.row - coo.col)))
+            covariance = np.zeros((wf + 1, numCoeffs))
+            for dd in range(wf + 1):
+                covariance[dd, :numCoeffs - dd] = Cf.diagonal(-dd)
         ltCoeffs = None
         if lineThroughput:
             degree = max(len(cc) for cc in lineThroughput.values())
@@ -536,6 +652,23 @@ class FitKernelSkyModelTask(Task):
                       usedFraction=usedFraction,
                       commonBackground=commonBackground, commonCoeffs=solve.common,
                       rejectedFibers=rejectedFibers, tMean=tMean, tHalf=tHalf)
+
+
+def coarseToFine(fineKnots, coarseKnots, order=3, samples=6):
+    """The matrix Q taking a spline's coefficients on ``coarseKnots`` to the least-squares nearest spline
+    on ``fineKnots`` (exact when the coarse knots are among the fine ones);  sparse, shape
+    (len(fineKnots) - order - 1, len(coarseKnots) - order - 1)"""
+    inner = np.unique(fineKnots)
+    xx = np.concatenate([np.linspace(aa, bb, samples, endpoint=False)
+                         for aa, bb in zip(inner[:-1], inner[1:])] + [inner[-1:]])
+    xx = np.clip(xx, coarseKnots[order], coarseKnots[-order - 1])
+    Bf = BSpline.design_matrix(xx, fineKnots, order).tocsc()
+    Bc = BSpline.design_matrix(xx, coarseKnots, order).tocsc()
+    Q = spsolve((Bf.T @ Bf).tocsc(), (Bf.T @ Bc).tocsc())
+    Q = sp.csr_matrix(Q)
+    Q.data[np.abs(Q.data) < 1e-8] = 0
+    Q.eliminate_zeros()
+    return Q
 
 
 def subtractKernelSky(spectra: PfsFiberArraySet, pfsConfig: PfsConfig,
