@@ -247,6 +247,8 @@ __all__ = (
     "kernelTaps",
     "lineThroughputFactor",
     "windowVariance",
+    "PfsTabulatedPerFiber",
+    "TabulatedPerFiber",
 )
 
 
@@ -2621,3 +2623,128 @@ class KernelOversampledSpline(FocalPlaneFunction):
                                                self.splineOrder).tocsr()
             rows = term if rows is None else rows + term
         return rows.tocsr()
+
+
+class PfsTabulatedPerFiber(PfsFocalPlaneFunction):
+    """I/O for `TabulatedPerFiber` (prototype:  to move to the datamodel
+    package)
+
+    Parameters
+    ----------
+    fiberId : `numpy.ndarray` of `int`, shape ``(N,)``
+        Fibers with a tabulated function.
+    wavelength : `numpy.ndarray` of `float`, shape ``(N, M)``
+        Each fiber's wavelengths (nm), increasing along each row.
+    value : `numpy.ndarray` of `float`, shape ``(N, M)``
+        Each fiber's function at those wavelengths.
+    variance : `numpy.ndarray` of `float`, shape ``(N, M)``
+        Variance of ``value``.
+    mask : `numpy.ndarray` of `bool`, shape ``(N, M)``
+        Whether each value is invalid.
+    """
+
+    def __init__(self, fiberId, wavelength, value, variance, mask):
+        self.fiberId = np.asarray(fiberId, dtype=int)
+        self.wavelength = np.asarray(wavelength, dtype=float)
+        self.value = np.asarray(value, dtype=float)
+        self.variance = np.asarray(variance, dtype=float)
+        self.mask = np.asarray(mask, dtype=bool)
+        shape = (len(self.fiberId), self.wavelength.shape[-1])
+        for name in ("wavelength", "value", "variance", "mask"):
+            if getattr(self, name).shape != shape:
+                raise ValueError(f"{name} has shape {getattr(self, name).shape}, not {shape}")
+
+    @classmethod
+    def fromFits(cls, fits: astropy.io.fits.HDUList) -> "PfsTabulatedPerFiber":
+        return cls(fits["FIBERS"].data["fiberId"], fits["WAVELENGTH"].data, fits["VALUE"].data,
+                   fits["VARIANCE"].data, fits["MASK"].data.astype(bool))
+
+    def toFits(self) -> astropy.io.fits.HDUList:
+        fibers = astropy.io.fits.BinTableHDU.from_columns(
+            [astropy.io.fits.Column("fiberId", format="J", array=self.fiberId)], name="FIBERS")
+        hdus = [fibers,
+                astropy.io.fits.ImageHDU(self.wavelength, name="WAVELENGTH"),
+                astropy.io.fits.ImageHDU(self.value.astype(np.float32), name="VALUE"),
+                astropy.io.fits.ImageHDU(self.variance.astype(np.float32), name="VARIANCE"),
+                astropy.io.fits.ImageHDU(self.mask.astype(np.uint8), name="MASK")]
+        return astropy.io.fits.HDUList(hdus)
+
+
+class TabulatedPerFiber(FocalPlaneFunction):
+    """A function tabulated on each fiber's own wavelengths
+
+    For a model that isn't a smooth function of the focal plane, e.g. a sky
+    model computed fiber by fiber elsewhere (each SKY fiber's held-out model).
+    Evaluation interpolates linearly in wavelength along each fiber's table;
+    on the table's own wavelengths it returns the table. Fibers not in the
+    table, and wavelengths outside its range, get NaN and are masked; masked
+    entries mask the pixels they reach.
+
+    Parameters
+    ----------
+    fiberId : `numpy.ndarray` of `int`, shape ``(N,)``
+        Fibers with a tabulated function.
+    wavelength : `numpy.ndarray` of `float`, shape ``(N, M)``
+        Each fiber's wavelengths (nm), increasing along each row.
+    value : `numpy.ndarray` of `float`, shape ``(N, M)``
+        Each fiber's function at those wavelengths.
+    variance : `numpy.ndarray` of `float`, shape ``(N, M)``
+        Variance of ``value``.
+    mask : `numpy.ndarray` of `bool`, shape ``(N, M)``
+        Whether each value is invalid.
+    """
+
+    DamdClass = PfsTabulatedPerFiber
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._index = {int(ff): ii for ii, ff in enumerate(self.fiberId)}
+
+    @classmethod
+    def fitArrays(cls, *args, **kwargs) -> "TabulatedPerFiber":
+        """Not available:  a tabulated function is made from its table"""
+        raise NotImplementedError("Construct a TabulatedPerFiber from its table")
+
+    def evaluate(self, wavelengths: np.ndarray, fiberIds: np.ndarray, positions: np.ndarray) -> Struct:
+        """Evaluate the function for the provided fibers
+
+        Parameters
+        ----------
+        wavelengths : `numpy.ndarray` of shape ``(N, M)``
+            Wavelength arrays.
+        fiberIds : `numpy.ndarray` of `int` of shape ``(N,)``
+            Fiber identifiers.
+        positions : `numpy.ndarray` of shape ``(N, 2)``
+            Focal-plane positions (unused).
+
+        Returns
+        -------
+        values : `numpy.ndarray` of `float`, shape ``(N, M)``
+            Each fiber's function.
+        masks : `numpy.ndarray` of `bool`, shape ``(N, M)``
+            Indicates whether the value at each position is invalid.
+        variances : `numpy.ndarray` of `float`, shape ``(N, M)``
+            Variances for each position.
+        """
+        wavelengths = np.atleast_2d(np.asarray(wavelengths, dtype=float))
+        values = np.full(wavelengths.shape, np.nan)
+        variances = np.full(wavelengths.shape, np.nan)
+        masks = np.ones(wavelengths.shape, dtype=bool)
+        for ii, ff in enumerate(fiberIds):
+            jj = self._index.get(int(ff))
+            if jj is None:
+                continue
+            wl, wlTable = wavelengths[ii], self.wavelength[jj]
+            if wl.shape == wlTable.shape and np.array_equal(wl, wlTable):
+                values[ii] = self.value[jj]
+                variances[ii] = self.variance[jj]
+                masks[ii] = self.mask[jj] | ~np.isfinite(self.value[jj])
+                continue
+            good = np.isfinite(wlTable)
+            with np.errstate(invalid="ignore"):
+                inRange = np.isfinite(wl) & (wl >= wlTable[good].min()) & (wl <= wlTable[good].max())
+            values[ii] = np.where(inRange, np.interp(wl, wlTable[good], self.value[jj][good]), np.nan)
+            variances[ii] = np.where(inRange, np.interp(wl, wlTable[good], self.variance[jj][good]), np.nan)
+            maskInterp = np.interp(wl, wlTable[good], self.mask[jj][good].astype(float)) > 0
+            masks[ii] = ~inRange | maskInterp | ~np.isfinite(values[ii])
+        return Struct(values=values, masks=masks, variances=variances)
