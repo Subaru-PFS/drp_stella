@@ -70,11 +70,11 @@ class ThetaPhiCorrectionConfig(Config):
         doc="Arm whose alpha to use for an arm that has none of its own",
     )
     doFine = Field(dtype=bool, default=True, doc="Apply the fine layer (if provided)?")
-    doSkyPlane = Field(
+    doSkyCorrection = Field(
         dtype=bool,
         default=True,
-        doc="Apply the model's plane across the PFI (gamma) to spectra of the sky?  It's what any screen "
-            "correction leaves of the sky's level relative to the quartz",
+        doc="Apply the model's polynomial across the PFI (gamma) to spectra of the sky?  It's what any "
+            "screen correction leaves of the sky's level relative to the quartz",
     )
 
 
@@ -85,8 +85,8 @@ class ThetaPhiCorrectionTask(Task):
     ``corrThetaPhi`` (the smooth model, `pfs.datamodel.PfsThetaPhiModel`, with the run's cobraHome offset,
     `pfs.datamodel.PfsThetaPhiHome`) times ``corrFine`` (each fiber's
     fine structure, `pfs.datamodel.PfsThetaPhiFine`);  both are 1 in the cobraHome state.  A spectrum of
-    the sky is also corrected by ``corrSky``, the model's plane across the PFI in the sky's level relative
-    to the quartz (whatever the cobra state).  This task calculates the factors;  `PfiCorrectionTask`
+    the sky is also corrected by ``corrSky``, the model's polynomial across the PFI in the sky's level
+    relative to the quartz (whatever the cobra state).  This task calculates the factors;  `PfiCorrectionTask`
     applies them along with its own terms, and records the total.
     """
 
@@ -123,8 +123,8 @@ class ThetaPhiCorrectionTask(Task):
         arm : `str`
             Arm of the spectra (selects alpha;  see ``armAlias``).
         isSky : `bool`, optional
-            Are the spectra of the sky (rather than of a lamp)?  If so, and ``doSkyPlane``, ``corrSky`` is
-            applied.
+            Are the spectra of the sky (rather than of a lamp)?  If so, and ``doSkyCorrection``,
+            ``corrSky`` is applied.
 
         Returns
         -------
@@ -170,9 +170,9 @@ class ThetaPhiCorrectionTask(Task):
             corrFine = thetaPhiFine.getCorrection(fiberId, theta, phi, isHome)
 
         corrSky = np.ones(len(fiberId))
-        if isSky and self.config.doSkyPlane:
+        if isSky and self.config.doSkyCorrection:
             xy = np.asarray(pfsConfig.pfiCenter, dtype=float)
-            corrSky = thetaPhiModel.getSkyPlane(xy[:, 0], xy[:, 1], arm)
+            corrSky = thetaPhiModel.getSkyCorrection(xy[:, 0], xy[:, 1], arm)
 
         factor = corrThetaPhi*corrFine*corrSky
         noCorrection = ~np.isfinite(factor)
