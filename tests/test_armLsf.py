@@ -344,7 +344,7 @@ class LsfModelTestCase(lsst.utils.tests.TestCase):
         self.assertFloatsAlmostEqual(surface(0.0, 0.0), mean, atol=5.0e-3)
 
     def testZeroMeanOffsets(self):
-        """Claude: per-visit offsets fitted with a zero weighted mean; a visit with no weight has no offset"""
+        """Per-visit offsets fitted with a zero weighted mean; a visit with no weight has no offset"""
         rng = np.random.default_rng(54321)
         visits = np.repeat(["1", "2", "3", "4", "5"], [60, 50, 50, 50, 20])
         truth = {"1": 1.0, "2": 1.2, "3": 1.3, "4": 1.1}
@@ -366,6 +366,31 @@ class LsfModelTestCase(lsst.utils.tests.TestCase):
             self.assertFloatsAlmostEqual(surface(0.0, 0.0) + surface.getOffset("visit", vis), truth[vis],
                                          atol=5.0e-3)
             self.assertGreater(surface.offsets["visit"][vis][1], 0.0)
+
+    def testHaloBound(self):
+        """Halo fits that stop just below the bound count as at the bound"""
+        from pfs.drp.stella.fitLsfLines import MAX_HALO_FRAC
+        from pfs.drp.stella.pipelines.fitLsf import FitLsfTask
+        atBound = FitLsfTask.atHaloBound([0.05, MAX_HALO_FRAC - 0.01, MAX_HALO_FRAC - 4.0e-5, MAX_HALO_FRAC,
+                                          np.nan])
+        self.assertEqual(atBound.tolist(), [False, False, True, True, False])
+
+    def testSurfaceDegreeFallback(self):
+        """Too few lines for the requested degree: the degree is lowered, not an exception"""
+        from pfs.drp.stella.pipelines.fitLsf import FitLsfTask
+        task = FitLsfTask()
+        rng = np.random.default_rng(2092)
+        num = 12                                        # fewer than the 20 coefficients of degree (4, 3)
+        uu, vv = rng.uniform(-1, 1, (2, num))
+        value = 0.03 + 0.01*uu + rng.normal(0.0, 1.0e-4, num)
+        surface, used, _, degree = task.fitOneSurface(uu, vv, value, np.full(num, 1.0e-4), (4, 3),
+                                                      ((-1, 1), (-1, 1)), "haloFrac", {}, None)
+        self.assertLess((degree[0] + 1)*(degree[1] + 1), used.sum())
+        self.assertEqual(surface.degree, degree)
+        self.assertFloatsAlmostEqual(surface(0.5, 0.0), 0.035, atol=1.0e-3)
+        with self.assertRaises(RuntimeError):
+            task.fitOneSurface(uu[:1], vv[:1], value[:1], np.full(1, 1.0e-4), (4, 3), ((-1, 1), (-1, 1)),
+                               "haloFrac", {}, None)
 
     def testAddBlur(self):
         """Claude: cumulants add under convolution"""

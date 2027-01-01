@@ -438,11 +438,12 @@ class FitLsfTask(PipelineTask):
         haloSurfaces = {}
         haloRejected = {}
         fixHalos = None
+        maxHaloPeak = None              # peak above which lines aren't used for the halo (haloMaxPeak)
         if self.config.fitHalo:
             bright = {self.lineKey(ff) for ff in allFree if isUsed(ff)
                       and medianSN[self.lineKey(ff)] >= self.config.haloMinSN}
             if self.config.haloMaxPeak is not None:
-                # Claude: per catalogue line (a cut on each fibre's peak would select on the halo itself)
+                # per catalogue line (a cut on each fibre's peak would select on the halo itself)
                 peaks = defaultdict(list)
                 for ff in allFree:
                     if isUsed(ff):
@@ -460,6 +461,7 @@ class FitLsfTask(PipelineTask):
                                      self.config.haloMinSN)
                 else:
                     bright -= tooBright
+                    maxHaloPeak = maxPeak
             haloRows = [(key[0], ff) for key, ffs in free.fits.items() for ff in ffs
                         if isUsed(ff) and self.lineKey(ff) in bright]
             self.log.info("Fitting the halo to %d bright lines (%d catalogue lines with median S/N >= %g)",
@@ -475,8 +477,9 @@ class FitLsfTask(PipelineTask):
                 if not ffs:
                     continue
                 u, v = coords(np.array([ff.x for ff in ffs]), np.array([ff.y for ff in ffs]))
-                # Claude: each line gets its own visit's (and fibre group's) halo; the bare surface is the
-                # average lamp's (fitSurfaces), and pinning every lamp's lines to it biased K
+                # each line's halo is the surface plus its own visit's (and fibre group's) offset;
+                # the surface alone describes the average lamp (fitSurfaces), and fixing every lamp's lines
+                # to that average biased K
                 visit, fiberId = key
                 labels = dict(visit=visit, mtp=mtp[fiberId], connector=mtp[fiberId].split("-")[0])
                 frac = np.clip(haloSurfaces["haloFrac"].evaluate(u, v, **labels), 0.0, 1.0)
@@ -528,7 +531,7 @@ class FitLsfTask(PipelineTask):
 
         iis = None
         if iisExposures and self.config.doIisRadius:
-            iis = self.fitIisRadius(arm, iisExposures, surfaces, coords, detMap)
+            iis = self.fitIisRadius(arm, iisExposures, surfaces, coords, detMap, maxHaloPeak=maxHaloPeak)
 
         armLsf = self.makeModel(arm, spectrograph, exposures, surfaces, coords, zeroPoint,
                                 extraExposures=iisExposures)
@@ -823,6 +826,15 @@ class FitLsfTask(PipelineTask):
         perLamp = Counter(lamps.get(int(vv), vv) for vv in present)
         return {vv: 1.0/perLamp[lamps.get(int(vv), vv)] for vv in present}
 
+    @staticmethod
+    def atHaloBound(haloFrac):
+        """Which halo fits ran into the upper bound ``MAX_HALO_FRAC``
+
+        The fitter stays strictly inside its bounds, so a fit pinned against
+        the bound stops a little below it.
+        """
+        return np.asarray(haloFrac, dtype=float) >= MAX_HALO_FRAC - 1.0e-3
+
     def fitSurfaces(self, rows, coords, detMap, names=None, lamps=None):
         """Fit each parameter as a smooth function over the detector
 
@@ -870,10 +882,10 @@ class FitLsfTask(PipelineTask):
         if self.config.fitLorentz:
             params["lorentz"] = ([ff.lorentz for ff in fits], [ff.lorentzErr for ff in fits])
         if self.config.fitHalo:
-            # Claude: a halo fit at its upper bound is a symptom of a core the model can't follow (e.g. r4's
+            # a halo fit at its upper bound is a symptom of a core the model can't follow (e.g. r4's
             # centre in 2026-09), not a measurement of the halo: keep it out of the halo surfaces
             haloFrac = np.array([ff.haloFrac for ff in fits], dtype=float)
-            atBound = haloFrac >= MAX_HALO_FRAC*(1 - 1.0e-6)
+            atBound = self.atHaloBound(haloFrac)
             if np.any(atBound) and (names is None or "haloFrac" in names):
                 self.log.info("Not using %d of %d halo fits at the bound haloFrac = %g in the halo surfaces",
                               atBound.sum(), atBound.size, MAX_HALO_FRAC)
@@ -881,17 +893,24 @@ class FitLsfTask(PipelineTask):
             params["haloWidth"] = (np.where(atBound, np.nan, [ff.haloWidth for ff in fits]),
                                    [ff.haloWidthErr for ff in fits])
 
-        # Claude: a visit with too few catalogue lines gets no offset of its own (minVisitLines)
-        numLines = defaultdict(set)
-        for (visit, ff) in rows:
-            numLines[str(visit)].add(round(float(ff.catWavelength), 4))
-        thin = sorted(vv for vv, ll in numLines.items() if len(ll) < self.config.minVisitLines)
-        lampWeights = self.lampWeights([vv for vv in labels["visit"] if vv not in thin], lamps or {})
-        if thin:
-            self.log.info("Visits with fewer than %d catalogue lines lie on the average lamp's surfaces "
-                          "(no per-visit offsets): %s", self.config.minVisitLines,
-                          ", ".join(f"{vv} ({(lamps or {}).get(int(vv), '?')}, {len(numLines[vv])} line(s))"
-                                    for vv in thin))
+        catLines = np.array([round(float(ff.catWavelength), 4) for ff in fits])
+
+        def thinVisits(name, good):
+            """Visits with fewer than minVisitLines catalogue lines with usable values of ``name``
+
+            Those visits get no offset of their own, and lie on the average lamp's surface.
+            """
+            numLines = defaultdict(set)
+            for vv, ll in zip(labels["visit"][good], catLines[good]):
+                numLines[vv].add(ll)
+            thin = sorted(vv for vv in set(labels["visit"].tolist())
+                          if len(numLines.get(vv, ())) < self.config.minVisitLines)
+            if thin:
+                self.log.info("%s: visits with fewer than %d catalogue lines lie on the average lamp's "
+                              "surface (no per-visit offsets): %s", name, self.config.minVisitLines,
+                              ", ".join(f"{vv} ({(lamps or {}).get(int(vv), '?')}, "
+                                        f"{len(numLines.get(vv, ()))} line(s))" for vv in thin))
+            return thin
 
         surfaces = {}
         rejected = defaultdict(int)
@@ -921,6 +940,12 @@ class FitLsfTask(PipelineTask):
                     degree = supported
             factors = self.config.groupBy.get(name, self.config.groupBy.get("default", ""))
             groups = {ff: labels[ff] for ff in factors.split(",") if ff}
+            lampWeights = None
+            if "visit" in groups:
+                good = np.isfinite(np.asarray(value, dtype=float))
+                good &= np.isfinite(np.asarray(error, dtype=float))
+                thin = thinVisits(name, good)
+                lampWeights = self.lampWeights([vv for vv in labels["visit"] if vv not in thin], lamps or {})
             for factor in ("mtp", "connector"):
                 if factor in groups:
                     # Claude: each group needs several fibres, or its offset trades off against the x terms
@@ -933,22 +958,8 @@ class FitLsfTask(PipelineTask):
                                          "(minGroupFibers=%d; fiberStep=%d)", factor, name, numFibers,
                                          self.config.minGroupFibers, self.config.fiberStep)
                         del groups[factor]
-            errFloor = 0.0
-            for first in ((True, False) if name in self.config.scatterFloor else (False,)):
-                surface, used, residual = fitSmoothSurface(
-                    u, v, value, error, degree, domain=domain, name=name, errFloor=errFloor,
-                    nIter=self.config.nIter, nSigma=self.config.nSigma, groups=groups,
-                    zeroMean=dict(visit=lampWeights) if "visit" in groups else None,
-                )
-                if first:
-                    # Claude: the intrinsic scatter, from the inverse-variance fit: the residuals' robust
-                    # variance less the lines' typical statistical variance
-                    rr = np.asarray(residual)[used]
-                    scatter = 1.4826*np.median(np.abs(rr - np.median(rr)))
-                    statistical = np.median(np.asarray(error, dtype=float)[used]**2)
-                    errFloor = np.sqrt(max(0.0, scatter**2 - statistical))
-                    self.log.info("%s: intrinsic scatter %.4g (robust scatter %.4g), added to the errors in "
-                                  "quadrature", name, errFloor, scatter)
+            surface, used, residual, degree = self.fitOneSurface(u, v, value, error, degree, domain, name,
+                                                                 groups, lampWeights)
             if "visit" in groups:
                 self.log.info("%s: per-visit offsets about the average lamp: %s", name,
                               ", ".join(f"{vv} ({(lamps or {}).get(int(vv), '?')}) {off:+.3f}"
@@ -970,7 +981,81 @@ class FitLsfTask(PipelineTask):
                           degree, surface.nUsed, len(fits), surface.rms, surface.chi2/max(1, surface.ndof))
         return surfaces, rejected
 
-    def fitIisRadius(self, arm, iisExposures, surfaces, coords, detMap):
+    def fitOneSurface(self, u, v, value, error, degree, domain, name, groups, lampWeights):
+        """Fit one parameter's surface with `fitSmoothSurface`
+
+        If ``name`` is in ``scatterFloor`` the lines' intrinsic scatter,
+        measured from a first, inverse-variance, fit, is added to their errors
+        in quadrature and the surface refit. If there are too few lines for
+        the coefficients, the degree is lowered (the higher of the two first)
+        until there are enough.
+
+        Parameters
+        ----------
+        u, v, value, error : array-like
+            Positions, values and errors of the lines.
+        degree : (`int`, `int`)
+            Requested Chebyshev degree in (u, v).
+        domain : ((`float`, `float`), (`float`, `float`))
+            Ranges mapped onto [-1, 1].
+        name : `str`
+            Name of the parameter.
+        groups : `dict` [`str`, array-like]
+            Grouping factors (see `fitSmoothSurface`).
+        lampWeights : `dict` [`str`, `float`] or `None`
+            Weights of the visits, if ``groups`` has ``visit``.
+
+        Returns
+        -------
+        surface : `SmoothSurface`
+            The fit.
+        used : `numpy.ndarray` of `bool`
+            Lines used.
+        residual : `numpy.ndarray`
+            Residual of each line.
+        degree : (`int`, `int`)
+            The degree used.
+
+        Raises
+        ------
+        RuntimeError
+            If there are too few lines even for a constant.
+        """
+        while True:
+            try:
+                surface, used, residual = self._fitOneSurface(u, v, value, error, degree, domain, name,
+                                                              groups, lampWeights)
+                return surface, used, residual, degree
+            except RuntimeError as exc:     # too few lines for the coefficients
+                if tuple(degree) == (0, 0):
+                    raise
+                lower = (max(0, degree[0] - 1), degree[1]) if degree[0] >= degree[1] else \
+                    (degree[0], max(0, degree[1] - 1))
+                self.log.warning("Lowering the degree of the smooth fit of %s from %s to %s: %s",
+                                 name, degree, lower, exc)
+                degree = lower
+
+    def _fitOneSurface(self, u, v, value, error, degree, domain, name, groups, lampWeights):
+        """`fitOneSurface` at one degree; raises `RuntimeError` if there are too few lines"""
+        errFloor = 0.0
+        for first in ((True, False) if name in self.config.scatterFloor else (False,)):
+            surface, used, residual = fitSmoothSurface(
+                u, v, value, error, degree, domain=domain, name=name, errFloor=errFloor,
+                nIter=self.config.nIter, nSigma=self.config.nSigma, groups=groups,
+                zeroMean=dict(visit=lampWeights) if "visit" in groups else None,
+            )
+            if first:
+                # the intrinsic scatter, from the inverse-variance fit: the residuals' robust
+                # variance less the lines' typical statistical variance
+                rr = np.asarray(residual)[used]
+                scatter = 1.4826*np.median(np.abs(rr - np.median(rr)))
+                statistical = np.median(np.asarray(error, dtype=float)[used]**2)
+                errFloor = np.sqrt(max(0.0, scatter**2 - statistical))
+                self.log.info("%s: intrinsic scatter %.4g (robust scatter %.4g), added to the errors in "
+                              "quadrature", name, errFloor, scatter)
+        return surface, used, residual
+
+    def fitIisRadius(self, arm, iisExposures, surfaces, coords, detMap, maxHaloPeak=None):
         """Measure the engineering (IIS) fibres' disk radius relative to the science fibres'
 
         The IIS fibres have smaller cores than the PFI fibres, but share the
@@ -999,6 +1084,9 @@ class FitLsfTask(PipelineTask):
             Detector pixels to the frame of the surfaces.
         detMap : `DetectorMap`
             Mapping of fiberId,wavelength to x,y (for the detector's extent).
+        maxHaloPeak : `float`, optional
+            Catalogue lines with a larger median peak aren't used to measure
+            the IIS halo (as for the PFI halo surfaces; ``haloMaxPeak``).
 
         Returns
         -------
@@ -1102,6 +1190,21 @@ class FitLsfTask(PipelineTask):
                                       for jj, ff in enumerate(ffs)}
             haloFits = [ff for ffs in self.fitLines(iisExposures, fixShapes=fixShapes).fits.values()
                         for ff in ffs]
+            # the same selection as the PFI halo surfaces: no fits at the bound, and no catalogue lines
+            # whose median peak is above maxHaloPeak (per line, as a per-fibre cut would select on the halo)
+            nAll = len(haloFits)
+            tooBright = set()
+            if maxHaloPeak is not None:
+                peaks = defaultdict(list)
+                for ff in haloFits:
+                    peaks[self.lineKey(ff)].append(ff.peak)
+                tooBright = {key for key, pp in peaks.items() if np.nanmedian(pp) > maxHaloPeak}
+            haloFits = [ff for ff in haloFits
+                        if not self.atHaloBound(ff.haloFrac) and self.lineKey(ff) not in tooBright]
+            if len(haloFits) < nAll:
+                self.log.info("Not using %d of %d IIS halo fits (at the bound haloFrac = %g, or peak > %s)",
+                              nAll - len(haloFits), nAll, MAX_HALO_FRAC,
+                              "%.0f" % maxHaloPeak if maxHaloPeak is not None else "(no limit)")
             if len(haloFits) > 5:
                 u, v = coords(np.array([ff.x for ff in haloFits]), np.array([ff.y for ff in haloFits]))
                 pfiHalo = np.clip(surfaces["haloFrac"](u, v), 1.0e-4, None)

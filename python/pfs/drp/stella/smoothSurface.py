@@ -351,7 +351,7 @@ def fitSmoothSurface(u, v, value, error, degree, *, domain=None, name="", errFlo
             keepPoly &= (np.arange(A.shape[1]) % (degree[1] + 1)) != 0      # drop the v-independent terms
             columns += [(factor, str(g), (labels == g).astype(float)) for g in values]
         elif factor in zeroMean:
-            # Claude: sum-to-zero coding: offset[last] = -sum_g w_g offset_g/w_last, so the weighted mean is 0
+            # sum-to-zero coding: offset[last] = -sum_g w_g offset_g/w_last, so the weighted mean is 0
             refs[factor] = None
             weights = {str(g): float(zeroMean[factor].get(str(g), 0.0)) for g in values}
             weighted = [g for g in weights if weights[g] > 0]
