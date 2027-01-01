@@ -343,6 +343,55 @@ class LsfModelTestCase(lsst.utils.tests.TestCase):
         mean = (truth["1"] + 0.5*(truth["2"] + truth["3"]) + truth["4"])/3
         self.assertFloatsAlmostEqual(surface(0.0, 0.0), mean, atol=5.0e-3)
 
+    def testZeroMeanOffsets(self):
+        """Per-visit offsets fitted with a zero weighted mean; a visit with no weight has no offset"""
+        rng = np.random.default_rng(54321)
+        visits = np.repeat(["1", "2", "3", "4", "5"], [60, 50, 50, 50, 20])
+        truth = {"1": 1.0, "2": 1.2, "3": 1.3, "4": 1.1}
+        weights = {"1": 1.0, "2": 0.5, "3": 0.5, "4": 1.0}       # visit 5 (too few lines) has no weight
+        mean = sum(ww*truth[vis] for vis, ww in weights.items())/sum(weights.values())
+        truth["5"] = mean
+        uu, vv = rng.uniform(-1, 1, (2, visits.size))
+        value = np.array([truth[vis] for vis in visits]) + rng.normal(0.0, 0.01, visits.size)
+        surface, _, _ = fitSmoothSurface(uu, vv, value, np.full(visits.size, 0.01), 0,
+                                         domain=((-1, 1), (-1, 1)), groups=dict(visit=visits),
+                                         zeroMean=dict(visit=weights))
+        self.assertIsNone(surface.reference["visit"])
+        self.assertNotIn("5", surface.offsets["visit"])
+        self.assertEqual(surface.getOffset("visit", "5"), 0.0)
+        self.assertFloatsAlmostEqual(sum(ww*surface.getOffset("visit", vis) for vis, ww in weights.items()),
+                                     0.0, atol=1.0e-12)
+        self.assertFloatsAlmostEqual(surface(0.0, 0.0), mean, atol=3.0e-3)
+        for vis in weights:
+            self.assertFloatsAlmostEqual(surface(0.0, 0.0) + surface.getOffset("visit", vis), truth[vis],
+                                         atol=5.0e-3)
+            self.assertGreater(surface.offsets["visit"][vis][1], 0.0)
+
+    def testHaloBound(self):
+        """Halo fits that stop just below the bound count as at the bound"""
+        from pfs.drp.stella.fitLsfLines import MAX_HALO_FRAC
+        from pfs.drp.stella.pipelines.fitLsf import FitLsfTask
+        atBound = FitLsfTask.atHaloBound([0.05, MAX_HALO_FRAC - 0.01, MAX_HALO_FRAC - 4.0e-5, MAX_HALO_FRAC,
+                                          np.nan])
+        self.assertEqual(atBound.tolist(), [False, False, True, True, False])
+
+    def testSurfaceDegreeFallback(self):
+        """Too few lines for the requested degree: the degree is lowered, not an exception"""
+        from pfs.drp.stella.pipelines.fitLsf import FitLsfTask
+        task = FitLsfTask()
+        rng = np.random.default_rng(2092)
+        num = 12                                        # fewer than the 20 coefficients of degree (4, 3)
+        uu, vv = rng.uniform(-1, 1, (2, num))
+        value = 0.03 + 0.01*uu + rng.normal(0.0, 1.0e-4, num)
+        surface, used, _, degree = task.fitOneSurface(uu, vv, value, np.full(num, 1.0e-4), (4, 3),
+                                                      ((-1, 1), (-1, 1)), "haloFrac", {}, None)
+        self.assertLess((degree[0] + 1)*(degree[1] + 1), used.sum())
+        self.assertEqual(surface.degree, degree)
+        self.assertFloatsAlmostEqual(surface(0.5, 0.0), 0.035, atol=1.0e-3)
+        with self.assertRaises(RuntimeError):
+            task.fitOneSurface(uu[:1], vv[:1], value[:1], np.full(1, 1.0e-4), (4, 3), ((-1, 1), (-1, 1)),
+                               "haloFrac", {}, None)
+
     def testAddBlur(self):
         """Claude: cumulants add under convolution"""
         # A top hat of width w (variance w^2/12, kappa4 -w^4/120) convolved with a Gaussian of rms g
