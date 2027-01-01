@@ -259,7 +259,7 @@ class ExtractSpectraTestCase(lsst.utils.tests.TestCase):
         return np.sum(profile[unmasked]**2)/np.sum(profile**2), profile[unmasked].sum()
 
     def testMaxErrorFactor(self):
-        """Claude: a row whose unmasked pixels hold too little of the profile is NO_DATA
+        """A row whose unmasked pixels hold too little of the profile is NO_DATA
 
         A cosmic ray masking the core of a fiber's profile leaves only its far
         wings, whose estimate of the flux has a meaningless variance. If the
@@ -316,7 +316,7 @@ class ExtractSpectraTestCase(lsst.utils.tests.TestCase):
             self.assertEqual(spectrum.fiberId, fiberId)
 
     def testMaxErrorFactorNeighbours(self):
-        """Claude: adjacent fibers left degenerate by a mask are NO_DATA
+        """Adjacent fibers left degenerate by a mask are NO_DATA
 
         With closely spaced, overlapping profiles (6.2 pixels apart, FWHM 4,
         as in the b arm), a mask can leave two adjacent fibers with only a
