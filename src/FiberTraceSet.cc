@@ -80,7 +80,8 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
     lsst::afw::image::MaskedImage<ImageT, MaskT, VarianceT> const& image,
     MaskT badBitMask,
     float minFracMask,
-    float minFracImage
+    float minFracImage,
+    float maxErrorFactor
 ) const {
     std::size_t const num = size();
     std::size_t const height = image.getHeight();
@@ -95,9 +96,22 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
     ndarray::Array<MaskT, 1, 1> maskBadResult = ndarray::allocate(num);  // mask value if trace is bad
     ndarray::Array<double, 1, 1> vector = ndarray::allocate(num);  // least-squares: model dot data
 
-    // Variance of the flux for each trace. We use only the diagonal of the
-    // least-squares problem, neglecting covariances between traces.
+    // Variance of the flux for each trace. We use the diagonal of the
+    // least-squares problem, corrected for the covariances with neighbouring
+    // traces where pixels are masked (see below).
     ndarray::Array<double, 1, 1> variances = ndarray::allocate(num);
+
+    // Too little of the profile unmasked for a measurement? The trace stays in the least-squares fit (so its
+    // flux isn't attributed to its neighbours), but its row is reported as having no data.
+    ndarray::Array<bool, 1, 1> noInformation = ndarray::allocate(num);
+
+    // sum(model^2) over the unmasked pixels (the matrix diagonal) and over all pixels, for each trace
+    ndarray::Array<double, 1, 1> model2Used = ndarray::allocate(num);
+    ndarray::Array<double, 1, 1> model2Total = ndarray::allocate(num);
+
+    // Largest unmasked model value, and largest |data| + 5 sigma over the unmasked pixels, for each trace
+    ndarray::Array<double, 1, 1> maxModel = ndarray::allocate(num);
+    ndarray::Array<double, 1, 1> maxData = ndarray::allocate(num);
 
     auto const& dataImage = *image.getImage();
     auto const& dataMask = *image.getMask();
@@ -147,6 +161,11 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
         math::SymmetricSparseSquareMatrix matrix{num};  // least-squares matrix: model dot model
         vector.deep() = 0.0;
         variances.deep() = 0.0;
+        noInformation.deep() = false;
+        model2Used.deep() = 0.0;
+        model2Total.deep() = 0.0;
+        maxModel.deep() = 0.0;
+        maxData.deep() = 0.0;
 
         for (std::size_t ii = 0; ii < num; ++ii) {
             if (!useTrace[ii]) {
@@ -168,6 +187,7 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
             // variance of the un-weighted estimator when sigma varies over
             // the trace.
             double model2 = 0.0;  // model^2
+            double model2All = 0.0;  // model^2, including masked pixels: the information in the whole profile
             double model2Variance = 0.0;  // model^2*sigma^2
             double modelData = 0.0;  // model dot data
             double sumModel = 0.0;  // sum of model values
@@ -195,6 +215,7 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
                 if (isCore) {
                     maskCore |= maskValue;
                 }
+                model2All += std::pow(modelValue, 2);
                 if ((maskValue & badBitMask) || !std::isfinite(imageValue) || !std::isfinite(varianceValue) ||
                     varianceValue <= 0) {
                     maskBadResult[ii] |= maskValue;
@@ -208,6 +229,8 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
                 model2Variance += m2*varianceValue;
                 modelData += modelValue*imageValue;
                 sumModel += modelValue;
+                maxModel[ii] = std::max(maxModel[ii], modelValue);
+                maxData[ii] = std::max(maxData[ii], std::abs(imageValue) + 5.0*std::sqrt(varianceValue));
             }
             maskBadResult[ii] |= maskCore;
 
@@ -224,10 +247,21 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
                 maskResult[ii] |= suspect | maskCore;
                 maskBadResult[ii] |= suspect | maskCore;
             }
+            if (model2*std::pow(maxErrorFactor, 2) < model2All) {
+                // The unmasked pixels are in the far wings of the profile: the estimate has an error more
+                // than maxErrorFactor times that of an unmasked extraction, and means nothing
+                noInformation[ii] = true;
+                if (maskCore == 0) {
+                    maskCore = maskBadResult[ii];
+                }
+                maskBadResult[ii] |= maskCore;
+            }
 
             matrix.add(ii, ii, model2);
             variances[ii] = model2Variance/std::pow(model2, 2);
             vector[ii] = modelData;
+            model2Used[ii] = model2;
+            model2Total[ii] = model2All;
 
             if (ii >= num - 1) {
                 continue;
@@ -290,15 +324,67 @@ SpectrumSet FiberTraceSet<ImageT, MaskT, VarianceT>::extractSpectra(
             }
         }
 
+        // Masked pixels can leave neighbouring traces nearly degenerate: e.g., two adjacent fibres whose
+        // only unmasked pixels lie between them. Their joint solution is then meaningless (we have seen
+        // 1e18), although each trace on its own looks well determined. For traces with masked pixels, and
+        // their neighbours, use the diagonal of the inverse of the least-squares matrix, (A^-1)_ii, which
+        // includes the covariances with the neighbours, rather than 1/A_ii:
+        // * the noInformation test compares (A^-1)_ii with the 1/sum(model^2) of an unmasked extraction;
+        // * the variance is scaled by (A^-1)_ii*A_ii (exact for uniform pixel variances).
+        // For a trace without overlapping neighbours (A^-1)_ii = 1/A_ii, so neither changes.
+        auto const isMasked = [&](std::size_t jj) {
+            return useTrace[jj] && model2Used[jj] < model2Total[jj];
+        };
+        // A trace made NO_DATA here may have no masked pixels of its own: give it the bad bits of the
+        // masked traces (itself and its neighbours) that caused it, so its mask says why
+        auto const flagNoInformation = [&](std::size_t ii) {
+            noInformation[ii] = true;
+            for (std::size_t jj = (ii > 0 ? ii - 1 : 0); jj <= std::min(ii + 1, num - 1); ++jj) {
+                if (isMasked(jj)) {
+                    maskBadResult[ii] |= maskBadResult[jj] & badBitMask;
+                }
+            }
+        };
+        std::vector<std::ptrdiff_t> check;  // traces for which we need (A^-1)_ii
+        for (std::size_t ii = 0; ii < num; ++ii) {
+            if (!useTrace[ii] || noInformation[ii]) continue;
+            if (isMasked(ii) || (ii > 0 && isMasked(ii - 1)) || (ii + 1 < num && isMasked(ii + 1))) {
+                check.push_back(ii);
+            }
+        }
+
         // Solve least-squares and set results
-        ndarray::Array<double, 1, 1> solution = matrix.solve(vector);
+        auto const solved = matrix.solveWithInverseDiagonal(vector, check);
+        ndarray::Array<double, 1, 1> const& solution = solved.first;
+        for (std::size_t kk = 0; kk < check.size(); ++kk) {
+            std::size_t const ii = check[kk];
+            double const inverseDiagonal = solved.second[kk];
+            if (!std::isfinite(inverseDiagonal) || inverseDiagonal <= 0 ||
+                inverseDiagonal*model2Total[ii] > std::pow(maxErrorFactor, 2)) {
+                flagNoInformation(ii);
+                continue;
+            }
+            variances[ii] *= std::max(1.0, inverseDiagonal*model2Used[ii]);
+
+            // Even when the error looks acceptable, a fit that is nearly degenerate amplifies any mismatch
+            // between the profiles and the light under the mask (e.g., a neighbour that is NO_DATA but stays
+            // in the fit). A flux that predicts far more light in this trace's unmasked pixels than any of
+            // them holds is nonsense.
+            if (std::abs(solution[ii])*maxModel[ii] > maxErrorFactor*maxData[ii]) {
+                flagNoInformation(ii);
+            }
+        }
+
         for (std::size_t ii = 0; ii < num; ++ii) {
             auto value = solution[ii];
             auto variance = variances[ii];
             MaskT maskValue = maskResult[ii];
-            if (!useTrace[ii]) {
+            if (!useTrace[ii] || noInformation[ii]) {
                 maskValue = maskBadResult[ii];
                 variance = 0.0;
+            }
+            if (noInformation[ii]) {
+                value = 0.0;
             }
             if (!std::isfinite(value)) {
                 value = 0.0;
